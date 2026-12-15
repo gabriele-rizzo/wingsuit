@@ -11,6 +11,11 @@
 //!
 //! On each command the app's tips and the recipes of similar instructions are
 //! added to the model's context, so it doesn't have to explore again.
+//!
+//! An app (or website) can also be marked **Needs vision**: the fast brain had
+//! to hand a task over because the accessibility tree doesn't show what
+//! matters (a game board, a canvas). Next time commands there go straight to
+//! the smart brain instead of losing 2-4 s on fast steps that can't work.
 
 use std::path::PathBuf;
 
@@ -109,6 +114,8 @@ struct AppNotes {
     tips: Vec<String>,
     /// (instruction, steps)
     recipes: Vec<(String, String)>,
+    /// The accessibility tree isn't enough here: start with the smart brain.
+    vision: bool,
 }
 
 pub struct Memory {
@@ -143,7 +150,15 @@ impl Memory {
         for line in text.lines() {
             let l = line.trim();
             if l.starts_with("## ") {
-                section = if l.to_lowercase().contains("tip") { "tips" } else { "recipes" };
+                let h = l.to_lowercase();
+                section = if h.contains("tip") {
+                    "tips"
+                } else if h.contains("vision") {
+                    notes.vision = true;
+                    "vision"
+                } else {
+                    "recipes"
+                };
                 continue;
             }
             let Some(item) = l.strip_prefix("- ") else { continue };
@@ -172,7 +187,24 @@ impl Memory {
         for (i, steps) in &notes.recipes {
             s.push_str(&format!("- \"{i}\": {steps}\n"));
         }
+        if notes.vision {
+            s.push_str("\n## Needs vision\nThe accessibility tree doesn't show what matters here, so commands start with the smart brain (screenshots). Delete this section to undo.\n");
+        }
         let _ = std::fs::write(self.file(key), s);
+    }
+
+    /// Commands in this app should start with the smart brain.
+    pub fn needs_vision(&self, key: &str) -> bool {
+        self.load(key).vision
+    }
+
+    /// Remember that this app needs the smart brain.
+    pub fn mark_vision(&self, key: &str) {
+        let mut n = self.load(key);
+        if !n.vision {
+            n.vision = true;
+            self.save(key, &n);
+        }
     }
 
     pub fn learn_tip(&self, key: &str, tip: &str) {
@@ -304,6 +336,22 @@ mod tests {
             Some(vec!["click \"Sound\"".to_string(), "click \"Hard\"".to_string()])
         );
         assert!(m.replayable("chrome - solitaire", "pick easy mode").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remembers_apps_that_need_vision() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-memory-vision-{}", std::process::id()));
+        let m = Memory::at(dir.clone());
+        assert!(!m.needs_vision("chrome - sudoku.com"));
+        m.learn_tip("chrome - sudoku.com", "Number keys fill the selected cell.");
+        m.mark_vision("chrome - sudoku.com");
+        assert!(m.needs_vision("chrome - sudoku.com"));
+        // Survives other writes, and the rest of the file is kept.
+        m.learn_tip("chrome - sudoku.com", "The hint button is the light bulb.");
+        assert!(m.needs_vision("chrome - sudoku.com"));
+        assert_eq!(m.stats(), (1, 2, 0));
+        assert!(!m.needs_vision("chrome - youtube.com"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

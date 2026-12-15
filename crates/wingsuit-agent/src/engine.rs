@@ -130,7 +130,13 @@ enum Voice {
 enum Req {
     Turn { text: String, image: Option<Vec<u8>>, chunks: mpsc::UnboundedSender<String>, done: oneshot::Sender<Result<TurnResult>> },
     Rotate(oneshot::Sender<()>),
+    ThinkingCap(Option<u64>),
 }
+
+/// Thinking caps per turn (estimated tokens). Haiku thinks 100-300 tokens on
+/// ordinary steps; Sonnet once thought 6k tokens (45 s) before acting.
+const FAST_THINKING_CAP: u64 = 500;
+const SMART_THINKING_CAP: u64 = 1500;
 
 const SESSION_RULES: &str = "
 
@@ -152,12 +158,17 @@ struct Brain {
     last_turn: Option<Instant>,
     /// Rotate past this many tokens of history.
     budget: u64,
+    /// Normal thinking cap per turn.
+    cap: u64,
+    /// The cap is raised for the current command (it kept needing more).
+    cap_lifted: bool,
 }
 
 impl Brain {
-    async fn start(name: &'static str, model: String, system: String, effort: Option<String>, budget: u64) -> Result<Self> {
+    async fn start(name: &'static str, model: String, system: String, effort: Option<String>, budget: u64, cap: u64) -> Result<Self> {
         let binary = std::env::var_os("WINGSUIT_CLAUDE_PATH").map(PathBuf::from);
         let mut session = ClaudeSession::start(binary, &model, system, effort).await?;
+        session.thinking_cap = Some(cap);
         let interrupter = session.interrupter();
         let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
         tokio::spawn(async move {
@@ -171,10 +182,28 @@ impl Brain {
                         let _ = session.rotate().await;
                         let _ = done.send(());
                     }
+                    Req::ThinkingCap(cap) => session.thinking_cap = cap,
                 }
             }
         });
-        Ok(Self { name, tx, interrupter, screen: None, context: 0, last_turn: None, budget })
+        Ok(Self { name, tx, interrupter, screen: None, context: 0, last_turn: None, budget, cap, cap_lifted: false })
+    }
+
+    /// The task really needs reasoning (cut off twice): allow 4x for this command.
+    fn lift_cap(&mut self) {
+        self.cap_lifted = true;
+        let _ = self.tx.send(Req::ThinkingCap(Some(self.cap * 4)));
+    }
+
+    fn restore_cap(&mut self) {
+        if self.cap_lifted {
+            self.cap_lifted = false;
+            let _ = self.tx.send(Req::ThinkingCap(Some(self.cap)));
+        }
+    }
+
+    fn over_budget(&self) -> bool {
+        self.context > self.budget
     }
 
     fn send(&self, text: String, image: Option<Vec<u8>>) -> (mpsc::UnboundedReceiver<String>, oneshot::Receiver<Result<TurnResult>>) {
@@ -189,10 +218,10 @@ impl Brain {
         self.last_turn = Some(Instant::now());
     }
 
-    /// Fresh session when the history is big (re-read every turn) or the
-    /// 5-minute cache has expired anyway.
-    async fn maybe_rotate(&mut self) {
-        if self.last_turn.is_some_and(|t| self.context > self.budget || t.elapsed() > Duration::from_secs(270)) {
+    /// Fresh session when the history is big (re-read every turn), the
+    /// 5-minute cache has expired anyway, or `force` (and it has any history).
+    async fn maybe_rotate(&mut self, force: bool) {
+        if self.last_turn.is_some_and(|t| force || self.context > self.budget || t.elapsed() > Duration::from_secs(270)) {
             let (d, w) = oneshot::channel();
             let _ = self.tx.send(Req::Rotate(d));
             let _ = w.await;
@@ -224,18 +253,24 @@ struct Engine<'a> {
     smart: Brain,
     total: Usage,
     memory: crate::memory::Memory,
+    /// Recent commands and how they ended, recapped for the smart brain (its
+    /// session starts fresh for every command).
+    recent: VecDeque<String>,
 }
 
 impl<'a> Engine<'a> {
     async fn start(agent: &'a AgentArgs, target: &'a Target) -> Result<Engine<'a>> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
-        let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 12_000).await?;
-        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{SESSION_RULES}", prompt::SMART), Some(agent.smart_effort.clone()), 60_000).await?;
+        let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await?;
+        // The smart brain starts fresh for every command (old screenshots would
+        // be re-read on every step) and mid-command past 30k tokens; recent
+        // commands are recapped in text instead.
+        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{SESSION_RULES}", prompt::SMART), Some(agent.smart_effort.clone()), 30_000, SMART_THINKING_CAP).await?;
         let backend = Backend::new()?;
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         wingsuit_windows::stop::watch_keys();
-        Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default(), memory: crate::memory::Memory::default() })
+        Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default(), memory: crate::memory::Memory::default(), recent: VecDeque::new() })
     }
 
     /// Run remembered steps by element name, waiting (up to ~2.5 s each) for
@@ -426,7 +461,22 @@ impl<'a> Engine<'a> {
         let mut smart = !chromium && blank_main_area(&snap.snapshot);
         if smart {
             log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
+        } else if self.agent.memory && self.memory.needs_vision(&app) {
+            log!("[end+{:>4} ms]   {app} needs vision (remembered): using the smart brain", ms(Instant::now()));
+            smart = true;
         }
+        self.fast.restore_cap();
+        self.smart.restore_cap();
+        // The fast brain handed over with `escalate`: if the smart brain then
+        // finishes, remember that this app needs vision.
+        let mut fast_escalated = false;
+        // The last step did nothing (no action ran): the screen is as before,
+        // so the next smart step reuses the last screenshot instead of sending
+        // (and paying for) a new one.
+        let mut nothing_done = false;
+        let mut last_frame: Option<Frame> = None;
+        let mut summary: Option<String> = None;
+        let mut overthinks = 0usize;
         let mut expanded: HashSet<usize> = HashSet::new();
         let mut want_look = false;
         let mut history: Vec<String> = Vec::new();
@@ -461,12 +511,19 @@ impl<'a> Engine<'a> {
             let opts = RenderOptions { expanded: expanded.clone(), ..Default::default() };
 
             // Compose the message.
-            let first_for_brain = if smart { smart_steps == 0 } else { fast_steps == 0 };
+            // Past its budget mid-command, the smart brain continues in a fresh
+            // session with a recap of the steps so far.
+            let restart = smart && smart_steps > 0 && self.smart.over_budget();
+            if restart {
+                log!("[end+{:>4} ms]   smart brain: fresh session ({} tokens of history)", ms(Instant::now()), self.smart.context);
+            }
+            let first_for_brain = if smart { smart_steps == 0 || restart } else { fast_steps == 0 };
             let mut frame: Option<Frame> = None;
+            let mut send_image = false;
             let message = {
                 let brain = if smart { &mut self.smart } else { &mut self.fast };
                 if first_for_brain {
-                    brain.maybe_rotate().await;
+                    brain.maybe_rotate(smart).await;
                 }
                 let screen = if expanded.is_empty() {
                     brain.screen_message(&snap.snapshot, &opts).unwrap_or_else(|| "(The screen is unchanged since the last snapshot.)".into())
@@ -496,18 +553,33 @@ impl<'a> Engine<'a> {
                         snap.snapshot.window_title,
                         if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
                     ));
+                    if smart && smart_steps == 0 && !self.recent.is_empty() {
+                        m.push_str(&format!(
+                            "Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{}\n",
+                            self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
+                        ));
+                    }
                     if smart && !history.is_empty() {
-                        m.push_str(&format!("A quicker assistant already tried (without seeing the screen):\n{}\n", history.join("\n")));
+                        if restart {
+                            m.push_str(&format!("You already worked on this instruction (earlier screenshots are gone). Steps so far:\n{}\n", history.join("\n")));
+                        } else {
+                            m.push_str(&format!("A quicker assistant already tried (without seeing the screen):\n{}\n", history.join("\n")));
+                        }
                     }
                 } else {
                     m.push_str(&format!("Result of your last actions:\n{}\n", if step_log.is_empty() { "(no actions)".into() } else { step_log.join("\n") }));
                 }
                 m.push_str(&screen);
-                if smart || want_look {
+                if smart && !first_for_brain && nothing_done && !want_look && last_frame.is_some() {
+                    frame = last_frame.clone();
+                    m.push_str("\nNothing was done, so the screen is as in the last screenshot (no new one attached; pixel actions still use its coordinates). Reply with action lines now.");
+                } else if smart || want_look {
                     match vision::capture(snap.snapshot.root.rect) {
                         Ok(f) => {
                             m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
                             frame = Some(f);
+                            last_frame = frame.clone();
+                            send_image = true;
                         }
                         Err(e) => m.push_str(&format!("\n(No screenshot: {e:#})")),
                     }
@@ -522,7 +594,7 @@ impl<'a> Engine<'a> {
 
             let (mut rx, done_rx) = {
                 let brain = if smart { &self.smart } else { &self.fast };
-                brain.send(message, frame.as_ref().map(|f| f.png.clone()))
+                brain.send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))
             };
             if smart {
                 smart_steps += 1;
@@ -618,6 +690,7 @@ impl<'a> Engine<'a> {
                         halted: &mut halted,
                         switch: &mut switch,
                         learned: &mut learned,
+                        summary: &mut summary,
                     });
                 }
             }
@@ -637,6 +710,7 @@ impl<'a> Engine<'a> {
                     halted: &mut halted,
                     switch: &mut switch,
                     learned: &mut learned,
+                    summary: &mut summary,
                 });
             }
             let result = match done_rx.await.context("session stopped")? {
@@ -667,11 +741,23 @@ impl<'a> Engine<'a> {
                 stopped = true;
                 break;
             }
+            nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
             if rambled {
                 step_log.push("Your last reply was long prose with no actions and was cut off. Reply ONLY with action lines; think silently.".into());
                 if smart {
                     smart_steps = smart_steps.max(1);
                 }
+                continue;
+            }
+            if result.overthought && !interrupted {
+                overthinks += 1;
+                let brain = if smart { &mut self.smart } else { &mut self.fast };
+                log!("[end+{:>4} ms]   {brain_name} thought for over {} tokens without acting: cut off", ms(Instant::now()), if brain.cap_lifted { brain.cap * 4 } else { brain.cap });
+                // Twice in one command: this task needs the reasoning.
+                if overthinks >= 2 && !brain.cap_lifted {
+                    brain.lift_cap();
+                }
+                step_log.push("Your last reply spent too long thinking and was cut off before acting. Reply now with action lines; keep thinking short and decide one step at a time.".into());
                 continue;
             }
             if interrupted || result.interrupted {
@@ -742,11 +828,13 @@ impl<'a> Engine<'a> {
             if escalate && !smart {
                 log!("[end+{:>4} ms]   fast brain escalated: the smart brain (with vision) takes over", ms(Instant::now()));
                 smart = true;
+                fast_escalated = true;
             }
             if let (Some(exp), false) = (expectation, self.agent.dry_run) {
                 let since = last_action.unwrap_or_else(Instant::now);
                 if let Some(how) = win::verify(&exp, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since) {
                     log!("[end+{:>4} ms]   verified \"{exp}\" {how}", ms(Instant::now()));
+                    summary.get_or_insert(format!("done, \"{exp}\" appeared"));
                     finished = true;
                     break;
                 }
@@ -755,8 +843,10 @@ impl<'a> Engine<'a> {
             if self.agent.dry_run {
                 break;
             }
+            // (A confirmed click or a window switch may have run since the check above.)
+            nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
             // Let the UI settle after pixel actions (animations, page loads).
-            if smart {
+            if smart && !nothing_done {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             let target_window = self.backend.foreground_window().ok().filter(|fg| self.backend.same_process(fg, &window)).unwrap_or_else(|| window.clone());
@@ -779,6 +869,20 @@ impl<'a> Engine<'a> {
         if self.agent.memory && finished && !self.agent.dry_run && (smart_steps > 0 || fast_steps + smart_steps >= 2) {
             self.memory.record_recipe(&app, text, &history);
             log!("[end+{:>4} ms]   remembered how to do this in {app}", ms(Instant::now()));
+        }
+        if self.agent.memory && finished && !self.agent.dry_run && fast_escalated && !self.memory.needs_vision(&app) {
+            self.memory.mark_vision(&app);
+            log!("[end+{:>4} ms]   remembered: {app} needs vision (next time the smart brain starts)", ms(Instant::now()));
+        }
+        let outcome = match (&summary, finished, stopped) {
+            (Some(s), _, _) => s.clone(),
+            (None, true, _) => "done".into(),
+            (None, false, true) => "stopped by the user".into(),
+            (None, false, false) => "not finished".into(),
+        };
+        self.recent.push_back(format!("\"{text}\" -> {}", win::short(&outcome, 200)));
+        if self.recent.len() > 4 {
+            self.recent.pop_front();
         }
         log!(
             "--- first action {} ms, {}, {} fast + {} smart steps | total so far: {}",
@@ -809,6 +913,7 @@ impl<'a> Engine<'a> {
                 return;
             }
             Err(e) => {
+                log!("[end+{:>4} ms]   x {} (invalid: {e})", ms(Instant::now()), win::short(line, 90));
                 st.step_log.push(format!("{line} -> invalid ({e})"));
                 return;
             }
@@ -895,6 +1000,7 @@ impl<'a> Engine<'a> {
             }
             Ok(Outcome::Done(t)) => {
                 *st.done = true;
+                *st.summary = Some(format!("done: {t}"));
                 log!("[end+{:>4} ms]   done {t}", ms(at));
             }
             Err(e) => {
@@ -919,6 +1025,8 @@ struct StepState<'s> {
     halted: &'s mut bool,
     switch: &'s mut Option<(bool, String)>,
     learned: &'s mut Vec<String>,
+    /// How the command ended, for the recap of recent commands.
+    summary: &'s mut Option<String>,
 }
 
 /// Wait for the user's answer: the next spoken utterance in live mode, or a
@@ -1215,7 +1323,7 @@ pub async fn live_until(
                 // Prime the fast brain with the screen while the user talks.
                 if prime_due && plan.is_none() {
                     prime_due = false;
-                    engine.fast.maybe_rotate().await;
+                    engine.fast.maybe_rotate(false).await;
                     if let Some(screen) = engine.fast.screen_message(snap, &RenderOptions::default()) {
                         let (_rx, done) = engine.fast.send(format!("CONTEXT ONLY (the user is still speaking, don't act).\n{screen}"), None);
                         prime_pending = Some(done);

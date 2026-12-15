@@ -42,8 +42,7 @@ impl Interrupter {
     pub async fn interrupt(&self) {
         let stdin = self.stdin.lock().await.clone();
         let mut s = stdin.lock().await;
-        let msg = json!({ "type": "control_request", "request_id": "wingsuit-interrupt", "request": { "subtype": "interrupt" } });
-        let _ = s.write_all(format!("{msg}\n").as_bytes()).await;
+        let _ = s.write_all(format!("{}\n", interrupt_message()).as_bytes()).await;
         let _ = s.flush().await;
     }
 }
@@ -66,6 +65,11 @@ pub struct ClaudeSession {
     /// Claude Code reports `total_cost_usd` cumulatively per process; keep the
     /// last value to turn it into a per-turn figure.
     last_cumulative_cost: f64,
+    /// Interrupt a turn once its hidden thinking passes this many tokens.
+    /// Thinking can't be switched off from outside (`--effort low` is the
+    /// minimum and the model still decides how long to think), so long thinking
+    /// is cut off instead: one Sonnet turn thought 6k tokens (45 s) before acting.
+    pub thinking_cap: Option<u64>,
 }
 
 impl ClaudeSession {
@@ -76,7 +80,7 @@ impl ClaudeSession {
         let proc = spawn(&binary, &model, &system, effort.as_deref())?;
         let interrupter = Interrupter { stdin: Arc::new(Mutex::new(proc.stdin.clone())) };
         let spare = spawn(&binary, &model, &system, effort.as_deref()).ok();
-        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 16_000, turns: 0, last_cumulative_cost: 0.0, last_turn: std::time::Instant::now() })
+        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 16_000, turns: 0, last_cumulative_cost: 0.0, last_turn: std::time::Instant::now(), thinking_cap: None })
     }
 
     pub fn model(&self) -> &str {
@@ -137,9 +141,20 @@ impl ClaudeSession {
             s.flush().await?;
         }
         let mut usage = Usage::default();
+        let mut overthought = false;
         while let Some(line) = self.proc.lines.next_line().await? {
             let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
             match ev["type"].as_str() {
+                // Running estimate of the turn's hidden thinking.
+                Some("system") if ev["subtype"] == "thinking_tokens" => {
+                    let thought = ev["estimated_tokens"].as_u64().unwrap_or(0);
+                    if !overthought && self.thinking_cap.is_some_and(|cap| thought > cap) {
+                        overthought = true;
+                        let mut s = self.proc.stdin.lock().await;
+                        let _ = s.write_all(format!("{}\n", interrupt_message()).as_bytes()).await;
+                        let _ = s.flush().await;
+                    }
+                }
                 Some("stream_event") => {
                     let event = &ev["event"];
                     if let Some(text) = extract_text(event)? {
@@ -170,7 +185,7 @@ impl ClaudeSession {
                     if !interrupted {
                         self.context_tokens = usage.total_input() + usage.output;
                     }
-                    return Ok(TurnResult { usage, interrupted });
+                    return Ok(TurnResult { usage, interrupted: interrupted || overthought, overthought });
                 }
                 _ => {}
             }
@@ -182,6 +197,12 @@ impl ClaudeSession {
 pub struct TurnResult {
     pub usage: Usage,
     pub interrupted: bool,
+    /// Cut off by [`ClaudeSession::thinking_cap`] (also sets `interrupted`).
+    pub overthought: bool,
+}
+
+fn interrupt_message() -> Value {
+    json!({ "type": "control_request", "request_id": "wingsuit-interrupt", "request": { "subtype": "interrupt" } })
 }
 
 fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> Result<Proc> {
