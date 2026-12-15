@@ -512,7 +512,7 @@ impl Walk<'_> {
             // is "Edit field" by description and "42" by value).
             first_non_empty(&[&value_text, &title, &desc])
         } else {
-            first_non_empty(&[&title, &desc, if role == "Edit" { &placeholder } else { "" }, window_button(&subrole)])
+            first_non_empty(&[&title, &desc, if role == "Edit" { &placeholder } else { "" }, window_button(&subrole), input_name(&ax_role, &subrole)])
         };
         let name: String = if name.chars().count() > 200 { name.chars().take(200).collect::<String>() + "…" } else { name };
 
@@ -549,6 +549,18 @@ impl Walk<'_> {
             node.name = t;
         }
         Some(node)
+    }
+}
+
+/// Unlabeled text inputs (TextEdit's document) get a readable name, so the
+/// model doesn't call them by their role ("Edit"), which is also a menu.
+fn input_name(role: &str, subrole: &str) -> &'static str {
+    match (role, subrole) {
+        ("AXTextArea", _) => "Text area",
+        (_, "AXSearchField") => "Search field",
+        (_, "AXSecureTextField") => "Password field",
+        ("AXTextField", _) => "Text field",
+        _ => "",
     }
 }
 

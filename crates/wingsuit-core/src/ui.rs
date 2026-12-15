@@ -196,6 +196,14 @@ impl Snapshot {
             let id = t.id.ok_or("no target")?;
             return self.find(id).map(|_| Resolved { id, note: None }).ok_or_else(|| format!("#{id} is not in the snapshot"));
         };
+        // The model wrote the element's type as its name ("Edit"#452 for an
+        // unnamed `Edit #452`): the id is what it meant, not a menu named "Edit".
+        if let Some(n) = t.id.and_then(|id| self.find(id))
+            && n.name.trim().is_empty()
+            && normalize(&n.role) == name
+        {
+            return Ok(Resolved { id: n.id, note: None });
+        }
         let nodes = self.all();
         let role_ok = |n: &UiNode| t.role.as_deref().is_none_or(|r| n.role.eq_ignore_ascii_case(r));
         let pick = |cands: Vec<&UiNode>, how: &str| -> Option<Result<Resolved, String>> {
@@ -439,6 +447,22 @@ mod tests {
             text,
             "Window: Calculator\nWindow \"Calculator\" #0\n Text \"Display is 0\"\n Button \"One\" #3\n Button \"Two\" #4\n Button \"Clear entry\" #5\n Button \"Clear\" #6\n"
         );
+    }
+
+    #[test]
+    fn a_role_written_as_name_means_the_unnamed_element() {
+        let mut area = node(452, "Edit", "", vec![]);
+        area.editable = true;
+        let s = Snapshot {
+            window_title: "TextEdit".into(),
+            root: node(1, "Window", "TextEdit", vec![area, node(248, "MenuItem", "Edit", vec![])]),
+            node_count: 3,
+        };
+        let t = |name: &str, id: Option<usize>| crate::action::Target { id, name: Some(name.into()), role: None };
+        assert_eq!(s.resolve(&t("Edit", Some(452))).unwrap().id, 452);
+        // Without the id, or pointing at the menu, the name still means the menu.
+        assert_eq!(s.resolve(&t("Edit", None)).unwrap().id, 248);
+        assert_eq!(s.resolve(&t("Edit", Some(248))).unwrap().id, 248);
     }
 
     #[test]

@@ -92,7 +92,9 @@ id = "notepad-list"
 instruction = "write a shopping list with milk, eggs and bread, one per line"
 app = "Notepad"
 setup = ["key ctrl+n"]
-check = ["milk", "eggs", "bread"]
+# One per line: normalized, the lines read "milk eggs bread" (the sentence
+# typed literally, "milk, eggs and bread", doesn't pass).
+check = ["milk eggs bread"]
 tags = ["fast", "notepad"]
 
 [[task]]

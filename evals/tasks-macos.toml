@@ -8,12 +8,14 @@
 # windows, new Safari tabs, Calculator cleared). Nothing is saved or deleted.
 
 # ── Calculator (basic mode unless the task says otherwise) ──────────────────
+# Esc twice: the first only clears the entry ("9 × 4" -> "9 ×"), the second
+# clears everything.
 
 [[task]]
 id = "calc-add"
 instruction = "add 15 and 27"
 app = "Calculator"
-setup = ["key cmd+1", "key escape"]
+setup = ["key cmd+1", "key escape", "key escape"]
 check_exact = ["42"]
 tags = ["fast", "calculator"]
 
@@ -21,7 +23,7 @@ tags = ["fast", "calculator"]
 id = "calc-multiply"
 instruction = "compute 12 times 7"
 app = "Calculator"
-setup = ["key cmd+1", "key escape"]
+setup = ["key cmd+1", "key escape", "key escape"]
 check_exact = ["84"]
 tags = ["fast", "calculator"]
 
@@ -29,7 +31,7 @@ tags = ["fast", "calculator"]
 id = "calc-divide"
 instruction = "what is 250 divided by 5"
 app = "Calculator"
-setup = ["key cmd+1", "key escape"]
+setup = ["key cmd+1", "key escape", "key escape"]
 check_exact = ["50"]
 tags = ["fast", "calculator"]
 
@@ -37,7 +39,7 @@ tags = ["fast", "calculator"]
 id = "calc-subtract"
 instruction = "subtract 18 from 100"
 app = "Calculator"
-setup = ["key cmd+1", "key escape"]
+setup = ["key cmd+1", "key escape", "key escape"]
 check_exact = ["82"]
 tags = ["fast", "calculator"]
 
@@ -45,7 +47,7 @@ tags = ["fast", "calculator"]
 id = "calc-keys"
 instruction = "press 8, plus, 5, equals"
 app = "Calculator"
-setup = ["key cmd+1", "key escape"]
+setup = ["key cmd+1", "key escape", "key escape"]
 check_exact = ["13"]
 tags = ["reflex", "calculator"]
 
@@ -53,7 +55,7 @@ tags = ["reflex", "calculator"]
 id = "calc-clear"
 instruction = "clear the calculator"
 app = "Calculator"
-setup = ["key cmd+1", "key escape", "key 5", "key 5", "key 5"]
+setup = ["key cmd+1", "key escape", "key escape", "key 5", "key 5", "key 5"]
 check_absent = ["555"]
 tags = ["fast", "calculator"]
 
@@ -88,7 +90,9 @@ id = "text-list"
 instruction = "write a shopping list with milk, eggs and bread, one per line"
 app = "TextEdit"
 setup = ["key cmd+n"]
-check = ["milk", "eggs", "bread"]
+# One per line: normalized, the lines read "milk eggs bread" (the sentence
+# typed literally, "milk, eggs and bread", doesn't pass).
+check = ["milk eggs bread"]
 tags = ["fast", "textedit"]
 
 [[task]]

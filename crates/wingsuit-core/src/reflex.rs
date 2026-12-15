@@ -72,6 +72,12 @@ fn plan_one(text: &str, snap: &Snapshot, inherited: Verb) -> Option<(Verb, Actio
         if object.is_empty() {
             return None;
         }
+        // "write a shopping list…", "scrivi una mail…": something to compose,
+        // not text to type verbatim (that's "type …", or "write hello").
+        const COMPOSE_OPENERS: &[&str] = &["a", "an", "the", "some", "me", "un", "una", "uno", "il", "la", "lo", "le", "dei", "delle", "mi"];
+        if matches!(words[0].as_str(), "write" | "scrivi") && COMPOSE_OPENERS.contains(&object[0].as_str()) {
+            return None;
+        }
         // Type into the focused editable element (keep the original casing).
         let target = focused_editable(&snap.root)?;
         let typed = original_tail(text, object.len())?;
@@ -435,6 +441,14 @@ mod tests {
 
     fn ok(u: &str) -> Vec<String> {
         ids(&plan(u, &snap()).unwrap_or_else(|| panic!("no plan for {u:?}")))
+    }
+
+    #[test]
+    fn write_something_to_compose_goes_to_the_model() {
+        assert!(plan("write a shopping list with milk, eggs and bread, one per line", &snap()).is_none());
+        assert!(plan("scrivi una mail a Marco", &snap()).is_none());
+        assert_eq!(ok("write hello world"), ["type#9:hello world"]);
+        assert_eq!(ok("type a quick note"), ["type#9:a quick note"]);
     }
 
     #[test]
