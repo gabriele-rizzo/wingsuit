@@ -11,7 +11,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use wingsuit_core::ui::RenderOptions;
-use wingsuit_core::{Action, parse_line};
+use wingsuit_core::{Action, ParseError, parse_line};
 use wingsuit_providers::{ChatRequest, ClaudeAgent, Provider, Usage};
 
 #[derive(Parser)]
@@ -38,6 +38,16 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Show the agent cursor touring a window's controls (no model calls).
+    Demo {
+        #[command(flatten)]
+        target: Target,
+        /// Milliseconds between targets.
+        #[arg(long, default_value_t = 450)]
+        interval: u64,
+    },
+    /// Put the mouse cursor back if a crash left it hidden.
+    RestoreCursor,
     /// Measure snapshot speed and size for every visible top-level window.
     Bench {
         /// Snapshots per window.
@@ -70,6 +80,12 @@ enum Command {
         /// fresh request, so cache writes were paid but never read (measured ~30% cheaper off).
         #[arg(long)]
         cache: bool,
+        /// Don't show the agent cursor (and don't hide yours).
+        #[arg(long)]
+        no_overlay: bool,
+        /// Pause this many ms after moving the agent cursor, before acting, so you can follow it.
+        #[arg(long, default_value_t = 0)]
+        pace: u64,
     },
 }
 
@@ -133,13 +149,19 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Tree { target } => win::tree(&target),
         Command::Bench { runs } => win::bench(runs),
-        Command::Do { instruction, target, provider, model, base_url, max_steps, dry_run, effort, cache } => {
+        Command::Demo { target, interval } => win::demo(&target, interval),
+        Command::RestoreCursor => {
+            wingsuit_windows::overlay::restore_system_cursor();
+            Ok(())
+        }
+        Command::Do { instruction, target, provider, model, base_url, max_steps, dry_run, effort, cache, no_overlay, pace } => {
             let mut provider = build_provider(provider, model, base_url)?;
             if let Provider::ClaudeAgent(agent) = &mut provider {
                 agent.effort = Some(effort);
                 agent.prompt_caching = cache;
             }
-            win::run(&instruction, &target, provider, max_steps, dry_run).await
+            let opts = win::RunOptions { max_steps, dry_run, overlay: !no_overlay, pace };
+            win::run(&instruction, &target, provider, opts).await
         }
     }
 }
@@ -173,6 +195,31 @@ mod win {
         print!("{}", snap.snapshot.render(RenderOptions::default()));
         eprintln!("\n{} elements captured in {ms} ms", snap.snapshot.node_count);
         Ok(())
+    }
+
+    pub fn demo(target: &Target, interval: u64) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let snap = backend.snapshot(&window)?;
+        let mut stops = Vec::new();
+        collect_actionable(&snap.snapshot.root, &mut stops);
+        let overlay = wingsuit_windows::overlay::Overlay::start()?;
+        for n in stops.iter().step_by((stops.len() / 8).max(1)).take(8) {
+            eprintln!("looking at {}", wingsuit_core::ui::label(n));
+            let (x, y) = n.rect.center();
+            overlay.look_at(x, y);
+            std::thread::sleep(std::time::Duration::from_millis(interval));
+        }
+        overlay.idle();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        Ok(())
+    }
+
+    fn collect_actionable<'a>(n: &'a wingsuit_core::UiNode, out: &mut Vec<&'a wingsuit_core::UiNode>) {
+        if (n.actionable || n.editable) && !n.rect.is_empty() {
+            out.push(n);
+        }
+        n.children.iter().for_each(|c| collect_actionable(c, out));
     }
 
     pub fn bench(runs: usize) -> Result<()> {
@@ -211,12 +258,11 @@ mod win {
         Ok(())
     }
 
-    fn action_target(a: &Action) -> Option<usize> {
-        match a {
-            Action::Click(id) | Action::DoubleClick(id) | Action::RightClick(id) | Action::Focus(id) => Some(*id),
-            Action::Type { id, .. } | Action::Set { id, .. } => Some(*id),
-            _ => None,
+    fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
+        if n.focused && !n.rect.is_empty() && n.children.is_empty() {
+            return Some(n.rect);
         }
+        n.children.iter().find_map(focused_rect)
     }
 
     fn short(s: &str, n: usize) -> String {
@@ -241,8 +287,35 @@ mod win {
         p
     }
 
-    pub async fn run(instruction: &str, target: &Target, provider: Provider, max_steps: usize, dry_run: bool) -> Result<()> {
+    pub struct RunOptions {
+        pub max_steps: usize,
+        pub dry_run: bool,
+        pub overlay: bool,
+        pub pace: u64,
+    }
+
+    pub async fn run(instruction: &str, target: &Target, provider: Provider, opts: RunOptions) -> Result<()> {
+        let RunOptions { max_steps, dry_run, pace, .. } = opts;
         let backend = Backend::new()?;
+        let overlay = if opts.overlay {
+            match wingsuit_windows::overlay::Overlay::start() {
+                Ok(o) => Some(o),
+                Err(e) => {
+                    eprintln!("overlay unavailable: {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let look = |rect: wingsuit_core::Rect| {
+            if let Some(o) = &overlay
+                && !rect.is_empty()
+            {
+                let (x, y) = rect.center();
+                o.look_at(x, y);
+            }
+        };
         let client = reqwest::Client::builder().pool_idle_timeout(None).build()?;
         let t0 = Instant::now();
         let ms = |t: Instant| t.duration_since(t0).as_millis();
@@ -266,6 +339,8 @@ mod win {
             }
             let snap = backend.snapshot(&window)?;
             let tree = snap.snapshot.render(RenderOptions::default());
+            // Show where the agent is looking while the model thinks: the focused element, else the window.
+            look(focused_rect(&snap.snapshot.root).unwrap_or(snap.snapshot.root.rect));
             eprintln!(
                 "[{:>5} ms] step {step}: snapshot {} elements, {} chars in {} ms",
                 ms(Instant::now()),
@@ -285,47 +360,75 @@ mod win {
                 let mut handle_line = |line: &str, done: &mut bool| {
                     let Some(parsed) = parse_line(line) else { return };
                     let at = Instant::now();
-                    match parsed {
+                    let action = match parsed {
+                        Ok(a) => a,
+                        // Prose despite the rules: show it, don't act on it or feed it back.
+                        Err(ParseError::Prose) => {
+                            eprintln!("[{:>5} ms]   ~ ignored prose: {}", ms(at), short(line, 90));
+                            return;
+                        }
                         Err(e) => {
                             eprintln!("[{:>5} ms]   ! {line}  ({e})", ms(at));
                             log.push(format!("step {step}: {line} -> invalid ({e})"));
+                            return;
                         }
-                        Ok(action) => {
-                            first_action_at.get_or_insert(at);
-                            let target = action_target(&action).map(|id| backend.describe(&snap, id));
-                            let line = match &target {
-                                Some(t) => format!("{line}  [{t}]"),
-                                None => line.to_string(),
-                            };
-                            let line = line.as_str();
-                            let result = if dry_run {
-                                Ok(match &action {
-                                    Action::Done(t) => Outcome::Done(t.clone()),
-                                    Action::Say(t) => Outcome::Say(t.clone()),
-                                    _ => Outcome::Ok,
-                                })
-                            } else {
-                                backend.execute(&snap, &action)
-                            };
-                            let took = at.elapsed().as_millis();
-                            match result {
-                                Ok(Outcome::Ok) => {
-                                    eprintln!("[{:>5} ms]   > {line}  ({took} ms)", ms(at));
-                                    log.push(format!("step {step}: {line} -> ok"));
+                    };
+                    first_action_at.get_or_insert(at);
+
+                    // Resolve the target: the name wins over a mismatching id.
+                    let mut target_id = None;
+                    let mut shown = line.to_string();
+                    if let Some(t) = action.target() {
+                        match snap.snapshot.resolve(t) {
+                            Ok(r) => {
+                                target_id = Some(r.id);
+                                if let Some(n) = snap.snapshot.find(r.id) {
+                                    shown = format!("{line}  -> {}", wingsuit_core::ui::label(n));
                                 }
-                                Ok(Outcome::Say(t)) => {
-                                    println!("wingsuit: {t}");
-                                    log.push(format!("step {step}: said {t}"));
-                                }
-                                Ok(Outcome::Done(t)) => {
-                                    *done = true;
-                                    eprintln!("[{:>5} ms]   done {t}", ms(at));
-                                }
-                                Err(e) => {
-                                    eprintln!("[{:>5} ms]   x {line}  ({e:#})", ms(at));
-                                    log.push(format!("step {step}: {line} -> FAILED: {e:#}"));
+                                if let Some(note) = r.note {
+                                    shown.push_str(&format!("  ({note})"));
                                 }
                             }
+                            Err(e) => {
+                                eprintln!("[{:>5} ms]   x {line}  ({e})", ms(at));
+                                log.push(format!("step {step}: {line} -> FAILED: {e}"));
+                                return;
+                            }
+                        }
+                    }
+
+                    if let Some(n) = target_id.and_then(|id| snap.snapshot.find(id)) {
+                        look(n.rect);
+                        if pace > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(pace));
+                        }
+                    }
+                    let result = if dry_run {
+                        Ok(match &action {
+                            Action::Done(t) => Outcome::Done(t.clone()),
+                            Action::Say(t) => Outcome::Say(t.clone()),
+                            _ => Outcome::Ok,
+                        })
+                    } else {
+                        backend.execute(&snap, &action, target_id)
+                    };
+                    let took = at.elapsed().as_millis();
+                    match result {
+                        Ok(Outcome::Ok) => {
+                            eprintln!("[{:>5} ms]   > {shown}  ({took} ms)", ms(at));
+                            log.push(format!("step {step}: {shown} -> ok"));
+                        }
+                        Ok(Outcome::Say(t)) => {
+                            println!("wingsuit: {t}");
+                            log.push(format!("step {step}: said {t}"));
+                        }
+                        Ok(Outcome::Done(t)) => {
+                            *done = true;
+                            eprintln!("[{:>5} ms]   done {t}", ms(at));
+                        }
+                        Err(e) => {
+                            eprintln!("[{:>5} ms]   x {shown}  ({e:#})", ms(at));
+                            log.push(format!("step {step}: {shown} -> FAILED: {e:#}"));
                         }
                     }
                 };
@@ -354,6 +457,11 @@ mod win {
                 finished = true;
                 break;
             }
+            if dry_run {
+                // Nothing was executed, so another step would just repeat this one.
+                eprintln!("dry run: stopping after one step");
+                break;
+            }
             // Follow focus into dialogs/new windows the target app opened, but never
             // into another app (e.g. the terminal that launched us).
             if let Ok(fg) = backend.foreground_window()
@@ -361,6 +469,12 @@ mod win {
             {
                 window = fg;
             }
+        }
+
+        if let Some(o) = overlay {
+            o.idle();
+            std::thread::sleep(std::time::Duration::from_millis(450)); // let it fade
+            drop(o); // restores your cursor
         }
 
         eprintln!("\n--- timeline ---");

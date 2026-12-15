@@ -1,0 +1,388 @@
+//! The agent's cursor: a translucent, animated circle that glides to whatever
+//! the agent is looking at, pulses when it acts, and fades out when idle.
+//!
+//! While it is visible the real mouse cursor is hidden (system cursors swapped
+//! for a blank one) so there is only ever one pointer on screen. Moving the
+//! mouse yourself hands control back: the circle fades and your cursor returns.
+//!
+//! The system cursors are restored when the overlay fades out, when it is
+//! dropped, on Ctrl+C and on panic. If the process is killed hard, run
+//! `wingsuit restore-cursor` (or sign out) to get the cursor back.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SelectObject,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, MSG, OCR_APPSTARTING,
+    OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
+    OCR_UP, OCR_WAIT, PM_REMOVE, PeekMessageW, RegisterClassW, SPI_SETCURSORS, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::w;
+
+/// Base size of the overlay window at 96 DPI.
+const BASE_SIZE: i32 = 72;
+/// Fade out after this long without a new target.
+const IDLE_AFTER: Duration = Duration::from_millis(1600);
+const FRAME: Duration = Duration::from_millis(15);
+
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+enum Cmd {
+    Look(i32, i32),
+    Idle,
+    Quit,
+}
+
+/// Handle to the overlay thread. Dropping it fades the circle out, restores
+/// the cursor and joins the thread.
+pub struct Overlay {
+    tx: Sender<Cmd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Overlay {
+    pub fn start() -> Result<Self> {
+        install_safety_nets();
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("wingsuit-overlay".into())
+            .spawn(move || match Painter::new() {
+                Ok(p) => {
+                    let _ = ready_tx.send(Ok(()));
+                    p.run(rx);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                }
+            })?;
+        ready_rx.recv().context("overlay thread died")??;
+        Ok(Self { tx, thread: Some(thread) })
+    }
+
+    /// Glide to a screen point (physical pixels) and pulse there.
+    pub fn look_at(&self, x: i32, y: i32) {
+        let _ = self.tx.send(Cmd::Look(x, y));
+    }
+
+    /// Start fading out now instead of waiting for the idle timeout.
+    pub fn idle(&self) {
+        let _ = self.tx.send(Cmd::Idle);
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let _ = self.tx.send(Cmd::Quit);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        restore_system_cursor();
+    }
+}
+
+/// Put the user's cursors back (reloads the current cursor scheme).
+pub fn restore_system_cursor() {
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    CURSOR_HIDDEN.store(false, Ordering::SeqCst);
+}
+
+fn hide_system_cursor() {
+    if CURSOR_HIDDEN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // 32x32 monochrome cursor: AND mask all 1s (keep screen), XOR all 0s = invisible.
+    let and = [0xFFu8; 128];
+    let xor = [0u8; 128];
+    for id in [
+        OCR_NORMAL, OCR_IBEAM, OCR_HAND, OCR_WAIT, OCR_APPSTARTING, OCR_CROSS, OCR_UP, OCR_SIZEALL, OCR_SIZENWSE,
+        OCR_SIZENESW, OCR_SIZEWE, OCR_SIZENS, OCR_NO,
+    ] {
+        unsafe {
+            // SetSystemCursor takes ownership, so each id needs its own copy.
+            if let Ok(blank) = CreateCursor(None, 0, 0, 32, 32, and.as_ptr().cast(), xor.as_ptr().cast()) {
+                let _ = SetSystemCursor(blank, id);
+            }
+        }
+    }
+}
+
+fn install_safety_nets() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_system_cursor();
+            prev(info);
+        }));
+        unsafe extern "system" fn on_ctrl(_: u32) -> windows::core::BOOL {
+            restore_system_cursor();
+            false.into() // let the default handler end the process
+        }
+        unsafe {
+            let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), true);
+        }
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+struct Painter {
+    hwnd: HWND,
+    size: i32,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: HGDIOBJ,
+    old: HGDIOBJ,
+    pixels: *mut u32,
+}
+
+impl Painter {
+    fn new() -> Result<Self> {
+        unsafe {
+            // Physical-pixel coordinates, matching UI Automation's rectangles.
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(wndproc),
+                hInstance: hinstance,
+                lpszClassName: w!("WingsuitOverlay"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("WingsuitOverlay"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                BASE_SIZE,
+                BASE_SIZE,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )?;
+            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+            let size = BASE_SIZE * dpi / 96;
+
+            let screen = GetDC(None);
+            let mem_dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size,
+                    biHeight: -size, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bitmap: HGDIOBJ = dib.into();
+            let old = SelectObject(mem_dc, bitmap);
+            Ok(Self { hwnd, size, mem_dc, bitmap, old, pixels: bits.cast() })
+        }
+    }
+
+    fn run(self, rx: Receiver<Cmd>) {
+        let mut pos = (0.0f32, 0.0f32);
+        let mut target = pos;
+        let mut alpha = 0.0f32;
+        let mut want_visible = false;
+        let mut last_look = Instant::now();
+        let mut arrived_at = Instant::now();
+        let mut shown = false;
+        let mut last_cursor = cursor_pos();
+        let start = Instant::now();
+        let mut prev = Instant::now();
+        let mut quitting = false;
+
+        loop {
+            for cmd in rx.try_iter() {
+                match cmd {
+                    Cmd::Look(x, y) => {
+                        if alpha < 0.05 {
+                            // Appear where the user's cursor is, then glide away from it.
+                            let (cx, cy) = cursor_pos();
+                            pos = (cx as f32, cy as f32);
+                        }
+                        target = (x as f32, y as f32);
+                        want_visible = true;
+                        last_look = Instant::now();
+                        arrived_at = Instant::now() + Duration::from_millis(180);
+                        hide_system_cursor();
+                    }
+                    Cmd::Idle => want_visible = false,
+                    Cmd::Quit => {
+                        want_visible = false;
+                        quitting = true;
+                    }
+                }
+            }
+            if rx.try_recv().is_err() && quitting && alpha <= 0.0 {
+                break;
+            }
+
+            // The user moved the mouse (not to where we are clicking): hand back control.
+            let cur = cursor_pos();
+            let moved = (cur.0 - last_cursor.0).abs() + (cur.1 - last_cursor.1).abs() > 3;
+            let ours = (cur.0 as f32 - target.0).abs() < 4.0 && (cur.1 as f32 - target.1).abs() < 4.0;
+            if moved && !ours && want_visible {
+                want_visible = false;
+                restore_system_cursor();
+            }
+            last_cursor = cur;
+            if want_visible && last_look.elapsed() > IDLE_AFTER {
+                want_visible = false;
+            }
+
+            let now = Instant::now();
+            let dt = now.duration_since(prev).as_secs_f32();
+            prev = now;
+            let k = 1.0 - (-dt * 16.0).exp(); // critically damped glide, ~200 ms
+            pos.0 += (target.0 - pos.0) * k;
+            pos.1 += (target.1 - pos.1) * k;
+            let fade_speed = if want_visible { 6.0 } else { 3.0 };
+            alpha = (alpha + if want_visible { dt * fade_speed } else { -dt * fade_speed }).clamp(0.0, 1.0);
+
+            if alpha <= 0.0 {
+                if shown {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+                    }
+                    shown = false;
+                    restore_system_cursor();
+                }
+            } else {
+                let t = start.elapsed().as_secs_f32();
+                // A ripple right after arriving, then a gentle breathing ring.
+                let since_arrival = now.saturating_duration_since(arrived_at).as_secs_f32();
+                let ripple = if now >= arrived_at && since_arrival < 0.45 { since_arrival / 0.45 } else { -1.0 };
+                self.paint(t, ripple);
+                self.present(pos, alpha);
+                if !shown {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    shown = true;
+                }
+            }
+
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(FRAME);
+        }
+        restore_system_cursor();
+    }
+
+    /// Draw the circle into the DIB as premultiplied BGRA.
+    fn paint(&self, t: f32, ripple: f32) {
+        let s = self.size as f32;
+        let c = s / 2.0;
+        let scale = s / BASE_SIZE as f32;
+        let breathe = (t * 3.2).sin() * 0.5 + 0.5;
+        let core_r = (11.0 + breathe * 1.5) * scale;
+        let ring_r = core_r + 2.0 * scale;
+        let (r, g, b) = (90.0f32, 160.0f32, 255.0f32);
+        let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.size * self.size) as usize) };
+        for y in 0..self.size {
+            for x in 0..self.size {
+                let dx = x as f32 + 0.5 - c;
+                let dy = y as f32 + 0.5 - c;
+                let d = (dx * dx + dy * dy).sqrt();
+                // soft translucent core
+                let mut a = smooth(core_r + 1.0, core_r - 1.0, d) * 0.38;
+                // crisp ring
+                a = a.max((1.0 - ((d - ring_r).abs() / (1.4 * scale))).clamp(0.0, 1.0) * 0.85);
+                // expanding ripple when it arrives somewhere
+                if ripple >= 0.0 {
+                    let rr = ring_r + ripple * 18.0 * scale;
+                    let ra = (1.0 - ((d - rr).abs() / (1.6 * scale))).clamp(0.0, 1.0) * (1.0 - ripple) * 0.7;
+                    a = a.max(ra);
+                }
+                let a8 = (a * 255.0) as u32;
+                px[(y * self.size + x) as usize] = (a8 << 24)
+                    | (((r * a) as u32) << 16)
+                    | (((g * a) as u32) << 8)
+                    | ((b * a) as u32);
+            }
+        }
+    }
+
+    fn present(&self, pos: (f32, f32), alpha: f32) {
+        let half = self.size / 2;
+        let dst = POINT { x: pos.0 as i32 - half, y: pos.1 as i32 - half };
+        let size = SIZE { cx: self.size, cy: self.size };
+        let src = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (alpha * 255.0) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                None,
+                Some(&dst),
+                Some(&size),
+                Some(self.mem_dc),
+                Some(&src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+        }
+    }
+}
+
+impl Drop for Painter {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+fn smooth(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    (p.x, p.y)
+}

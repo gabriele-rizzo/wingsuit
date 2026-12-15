@@ -33,6 +33,9 @@ cargo build --release
 # Snapshot speed and size for every open window (no model calls)
 .\target\release\wingsuit.exe bench
 
+# See the agent cursor tour a window (no model calls)
+.\target\release\wingsuit.exe demo --window Calculator
+
 # Carry out an instruction with your Claude subscription (default backend)
 .\target\release\wingsuit.exe do "compute 12 times 7" --window Calculator
 

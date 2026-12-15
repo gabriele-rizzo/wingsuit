@@ -3,6 +3,8 @@
 
 #![cfg(windows)]
 
+pub mod overlay;
+
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -37,6 +39,12 @@ pub struct WindowSnapshot {
 
 impl Backend {
     pub fn new() -> Result<Self> {
+        // Physical pixels everywhere: UIA rectangles, mouse input and the overlay agree.
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
         Ok(Self { automation: UIAutomation::new().context("initialising UI Automation")? })
     }
 
@@ -99,7 +107,24 @@ impl Backend {
     }
 
     /// Snapshot the whole subtree of `window` with a single cross-process call.
+    ///
+    /// Chromium-based windows (Chrome, Edge, Electron apps) only build the web
+    /// content's accessibility tree once an accessibility client shows up, and
+    /// can switch it off again when idle. If the page area is still empty, give
+    /// it a moment and read again.
     pub fn snapshot(&self, window: &UIElement) -> Result<WindowSnapshot> {
+        let mut snap = self.snapshot_once(window)?;
+        let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
+        let mut tries = 0;
+        while chromium && !has_web_content(&snap.snapshot.root) && tries < 8 {
+            std::thread::sleep(Duration::from_millis(100));
+            snap = self.snapshot_once(window)?;
+            tries += 1;
+        }
+        Ok(snap)
+    }
+
+    fn snapshot_once(&self, window: &UIElement) -> Result<WindowSnapshot> {
         let req = self.automation.create_cache_request()?;
         for p in [
             UIProperty::Name,
@@ -134,35 +159,25 @@ impl Backend {
         Ok(WindowSnapshot { snapshot, window: window.clone(), elements })
     }
 
-    /// `Button "Seven"`: what an id pointed to, for logs and the model's action history.
-    pub fn describe(&self, snap: &WindowSnapshot, id: usize) -> String {
-        fn find(node: &UiNode, id: usize) -> Option<&UiNode> {
-            if node.id == id {
-                return Some(node);
-            }
-            node.children.iter().find_map(|c| find(c, id))
-        }
-        match find(&snap.snapshot.root, id) {
-            Some(n) if n.name.trim().is_empty() => n.role.clone(),
-            Some(n) => format!("{} \"{}\"", n.role, n.name.trim().chars().take(60).collect::<String>()),
-            None => "unknown element".into(),
-        }
-    }
-
-    pub fn execute(&self, snap: &WindowSnapshot, action: &Action) -> Result<Outcome> {
-        let el = |id: usize| snap.elements.get(id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"));
+    /// Run an action. `target` is the element id already resolved from the
+    /// action's target (see [`wingsuit_core::Snapshot::resolve`]).
+    pub fn execute(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>) -> Result<Outcome> {
+        let el = || {
+            let id = target.ok_or_else(|| anyhow!("action has no resolved target"))?;
+            snap.elements.get(id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
+        };
         match action {
-            Action::Click(id) => click(el(*id)?)?,
-            Action::DoubleClick(id) => mouse().double_click(&center(el(*id)?)?)?,
-            Action::RightClick(id) => mouse().right_click(&center(el(*id)?)?)?,
-            Action::Focus(id) => el(*id)?.set_focus()?,
-            Action::Type { id, text } => {
-                let e = el(*id)?;
+            Action::Click(_) => click(el()?)?,
+            Action::DoubleClick(_) => mouse().double_click(&center(el()?)?)?,
+            Action::RightClick(_) => mouse().right_click(&center(el()?)?)?,
+            Action::Focus(_) => el()?.set_focus()?,
+            Action::Type { text, .. } => {
+                let e = el()?;
                 e.set_focus()?;
                 Keyboard::default().send_text(text)?;
             }
-            Action::Set { id, text } => {
-                let e = el(*id)?;
+            Action::Set { text, .. } => {
+                let e = el()?;
                 let value: UIValuePattern = e.get_pattern().context("element has no Value pattern; use type")?;
                 value.set_value(text)?;
             }
@@ -176,6 +191,11 @@ impl Backend {
         }
         Ok(Outcome::Ok)
     }
+}
+
+/// A Chromium page with content: a Document that has children.
+fn has_web_content(node: &UiNode) -> bool {
+    (node.role == "Document" && !node.children.is_empty()) || node.children.iter().any(has_web_content)
 }
 
 /// Instant mouse: the library default animates the cursor for 500 ms and waits

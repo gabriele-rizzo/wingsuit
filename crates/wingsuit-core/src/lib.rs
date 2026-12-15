@@ -8,5 +8,5 @@
 pub mod action;
 pub mod ui;
 
-pub use action::{Action, ParseError, parse_line};
-pub use ui::{Rect, Snapshot, UiNode};
+pub use action::{Action, ParseError, Target, parse_line};
+pub use ui::{Rect, Resolved, Snapshot, UiNode};

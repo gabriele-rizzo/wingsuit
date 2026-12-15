@@ -6,3 +6,5 @@
 - Never send secret/password field contents to a provider. Never read, store or forward Claude.ai/ChatGPT session tokens; subscription backends must go through the provider's own client and sign-in flow.
 - Don't call any feature "Claude Code" (Anthropic branding rules); use "Claude Agent".
 - Latency is a feature: every change to the agent loop should keep or improve the `wingsuit do` timeline.
+- The overlay hides the system cursor via SetSystemCursor. Any code path that can exit while it is hidden must restore it (overlay::restore_system_cursor); keep the Drop, panic-hook and Ctrl+C restores intact.
+- Element targets are name + id; Snapshot::resolve trusts the name. Keep prompt, parser (action.rs) and resolver (ui.rs) consistent.
