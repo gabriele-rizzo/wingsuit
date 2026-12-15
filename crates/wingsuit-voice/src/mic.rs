@@ -10,9 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use sherpa_onnx::LinearResampler;
-
-use crate::SAMPLE_RATE;
+use crate::{Resampler, SAMPLE_RATE};
 
 /// A running microphone. Samples arrive on `rx`; dropping it stops capture.
 pub struct Mic {
@@ -62,12 +60,12 @@ fn open(tx: Sender<Vec<f32>>, glitches: Arc<AtomicUsize>) -> Result<(cpal::Strea
     let channels = supported.channels() as usize;
     let rate = supported.sample_rate();
     let config = supported.config();
-    let resampler = if rate as i32 == SAMPLE_RATE { None } else { LinearResampler::create(rate as i32, SAMPLE_RATE) };
+    let mut resampler = if rate as i32 == SAMPLE_RATE { None } else { Resampler::new(rate) };
 
-    let mono = move |data: &[f32]| -> Vec<f32> {
+    let mut mono = move |data: &[f32]| -> Vec<f32> {
         let m: Vec<f32> = data.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
-        match &resampler {
-            Some(r) => r.resample(&m, false),
+        match &mut resampler {
+            Some(r) => r.process(&m, false),
             None => m,
         }
     };

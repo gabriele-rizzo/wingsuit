@@ -14,7 +14,6 @@ pub mod prompt;
 pub mod route;
 pub mod wake;
 
-#[cfg(windows)]
 pub mod audio;
 #[cfg(windows)]
 pub mod engine;

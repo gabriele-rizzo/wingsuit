@@ -1,16 +1,23 @@
 [package]
 name = "wingsuit-voice"
-description = "Wingsuit voice input: microphone capture, VAD and local speech recognition."
+description = "Wingsuit voice input: microphone capture, VAD and on-device speech recognition."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+cpal = "0.18"
+
+# Windows/Linux: Parakeet + Silero VAD through sherpa-onnx, downloaded on first use.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 reqwest = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true, features = ["fs"] }
 sherpa-onnx = "2"
-cpal = "0.18"
 bzip2 = "0.6"
 tar = "0.4"
+
+# macOS: Apple's built-in recognizer, nothing to download.
+[target.'cfg(target_os = "macos")'.dependencies]
+wingsuit-macos = { path = "../wingsuit-macos" }

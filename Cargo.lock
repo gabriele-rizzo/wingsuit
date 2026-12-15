@@ -3774,6 +3774,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "31a17b77a21a02f480e364d98169d1ffff4d510db7fbd968bcc1f7a501decef9"
 
 [[package]]
+name = "hound"
+version = "3.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
+
+[[package]]
 name = "html5ever"
 version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5415,6 +5421,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "libc",
  "objc2 0.6.5",
  "objc2-core-audio",
@@ -5430,7 +5437,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13a380031deed8e99db00065c45937da434ca987c034e13b87e4441f9e4090be"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
  "objc2-foundation 0.3.2",
 ]
 
@@ -5537,6 +5547,20 @@ checksum = "e5d563b38d2b97209f8e861173de434bd0214cf020e3423a52624cd1d989f006"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-core-media"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05ec576860167a15dd9fce7fbee7512beb4e31f532159d3482d1f9c6caedf31d"
+dependencies = [
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-video",
 ]
 
 [[package]]
@@ -5677,6 +5701,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "709fe137109bd1e8b5a99390f77a7d8b2961dafc1a1c5db8f2e60329ad6d895a"
 dependencies = [
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-speech"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f9eb609f9d2a25e0f8b76954f3acaa58348ce2a91285fe867643b2224ac4d263"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-avf-audio",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -9770,11 +9807,11 @@ name = "wingsuit-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hound",
  "laya-onnx",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "sherpa-onnx",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "uiautomation",
@@ -9807,7 +9844,6 @@ dependencies = [
  "anyhow",
  "clap",
  "reqwest 0.13.5",
- "sherpa-onnx",
  "tokio",
  "uiautomation",
  "wingsuit-agent",
@@ -9830,9 +9866,14 @@ name = "wingsuit-macos"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "core-foundation",
  "core-graphics",
  "libc",
+ "objc2 0.6.5",
+ "objc2-avf-audio",
+ "objc2-foundation 0.3.2",
+ "objc2-speech",
  "wingsuit-core",
 ]
 
@@ -9861,6 +9902,7 @@ dependencies = [
  "sherpa-onnx",
  "tar",
  "tokio",
+ "wingsuit-macos",
 ]
 
 [[package]]

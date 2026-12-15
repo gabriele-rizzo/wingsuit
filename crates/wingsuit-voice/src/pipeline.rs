@@ -1,43 +1,47 @@
-//! From samples to timed speech events.
+//! From samples to timed speech events: Parakeet + Silero VAD (Windows/Linux).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use sherpa_onnx::{SileroVadModelConfig, VadModelConfig, VoiceActivityDetector};
+use anyhow::{Context, Result, bail};
+use sherpa_onnx::{
+    OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+};
 
-use crate::{SAMPLE_RATE, Transcriber, models::ModelPaths};
+use crate::{MAX_SPEECH, Mode, PipelineConfig, SAMPLE_RATE, VoiceEvent, models};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Voice activity detection decides when you start and stop.
-    Vad,
-    /// Push-to-talk: the caller says when the turn ends (key released).
-    PushToTalk,
+/// Parakeet speech-to-text.
+pub struct Transcriber {
+    recognizer: OfflineRecognizer,
 }
 
-#[derive(Debug, Clone)]
-pub struct PipelineConfig {
-    pub mode: Mode,
-    /// Re-transcribe the in-progress utterance this often (0 = no partials).
-    pub partial_every: Duration,
-    /// Silence that ends an utterance in VAD mode.
-    pub min_silence: Duration,
-    pub threads: i32,
-}
+impl Transcriber {
+    pub fn new(paths: &models::ModelPaths, threads: i32) -> Result<Self> {
+        let s = |p: &std::path::Path| Some(p.to_string_lossy().into_owned());
+        let mut config = OfflineRecognizerConfig::default();
+        config.model_config.transducer = OfflineTransducerModelConfig {
+            encoder: s(&paths.encoder),
+            decoder: s(&paths.decoder),
+            joiner: s(&paths.joiner),
+        };
+        config.model_config.tokens = s(&paths.tokens);
+        config.model_config.num_threads = threads;
+        config.model_config.provider = Some("cpu".into());
+        let recognizer = OfflineRecognizer::create(&config).context("loading Parakeet (run `wingsuit voice setup`?)")?;
+        Ok(Self { recognizer })
+    }
 
-impl Default for PipelineConfig {
-    fn default() -> Self {
-        Self { mode: Mode::Vad, partial_every: Duration::from_millis(500), min_silence: Duration::from_millis(300), threads: 4 }
+    /// Transcribe 16 kHz mono samples. Returns the text and how long decoding took.
+    pub fn transcribe(&self, samples: &[f32]) -> (String, Duration) {
+        let t = Instant::now();
+        let stream = self.recognizer.create_stream();
+        stream.accept_waveform(SAMPLE_RATE, samples);
+        self.recognizer.decode(&stream);
+        let text = stream.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default();
+        (text, t.elapsed())
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum VoiceEvent {
-    SpeechStart { at: Instant },
-    Partial { text: String, at: Instant, decode: Duration },
-    Final { text: String, at: Instant, decode: Duration, audio: Duration },
-}
 
 pub struct Pipeline {
     config: PipelineConfig,
@@ -54,8 +58,12 @@ pub struct Pipeline {
 const PREROLL: usize = (SAMPLE_RATE as usize) * 2 / 5;
 
 impl Pipeline {
-    pub fn new(paths: &ModelPaths, config: PipelineConfig) -> Result<Self> {
-        let transcriber = Transcriber::new(paths, config.threads)?;
+    pub fn new(config: PipelineConfig) -> Result<Self> {
+        let paths = models::paths();
+        if !paths.installed() {
+            bail!("speech models missing: run `wingsuit voice setup` first");
+        }
+        let transcriber = Transcriber::new(&paths, config.threads)?;
         let vad = match config.mode {
             Mode::Vad => {
                 let vad_config = VadModelConfig {
@@ -65,7 +73,7 @@ impl Pipeline {
                         min_silence_duration: config.min_silence.as_secs_f32(),
                         min_speech_duration: 0.15,
                         window_size: 512,
-                        max_speech_duration: 20.0,
+                        max_speech_duration: MAX_SPEECH.as_secs_f32(),
                     },
                     sample_rate: SAMPLE_RATE,
                     num_threads: 1,

@@ -174,8 +174,12 @@ enum Command {
         /// How long to listen to the mic, seconds.
         #[arg(long, default_value_t = 15)]
         seconds: u64,
+        /// Speech language, e.g. "it-IT" or "it". Windows detects it on its
+        /// own; macOS defaults to the system language.
+        #[arg(long)]
+        language: Option<String>,
     },
-    /// Voice model management.
+    /// Speech-to-text setup.
     Voice {
         #[command(subcommand)]
         command: VoiceCommand,
@@ -184,8 +188,11 @@ enum Command {
 
 #[derive(Subcommand)]
 enum VoiceCommand {
-    /// Download the speech models (~490 MB, once).
+    /// Get speech-to-text ready: downloads the models on Windows (~490 MB,
+    /// once); on macOS asks for the speech recognition permission.
     Setup,
+    /// List the languages speech-to-text understands.
+    Languages,
 }
 
 #[derive(clap::Args, Clone)]
@@ -253,6 +260,10 @@ struct AgentArgs {
     /// %APPDATA%\wingsuit\route-log.jsonl, to retrain the decision model.
     #[arg(long)]
     route_log: bool,
+    /// Speech language, e.g. "it-IT" or "it". Windows detects it on its own;
+    /// macOS defaults to the system language.
+    #[arg(long)]
+    language: Option<String>,
     /// Act without the LLM only above this Laya confidence.
     #[arg(long, default_value_t = 0.9)]
     laya_act_at: f64,
@@ -290,6 +301,7 @@ impl AgentArgs {
                 ..Default::default()
             }),
             route_log: self.route_log,
+            language: self.language.clone(),
         }
     }
 
@@ -363,11 +375,20 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
     #[cfg(target_os = "macos")]
+    if matches!(cli.command, Command::Listen { .. } | Command::Voice { .. }) {
+        wingsuit_macos::speech::become_responsible();
+    }
+    #[cfg(target_os = "macos")]
     match cli.command {
         Command::Tree { target } => mac::tree(&target),
         Command::Act { line, target } => mac::act(&line, &target),
         Command::Bench { runs } => mac::bench(runs),
-        _ => anyhow::bail!("on macOS only tree, act and bench work so far"),
+        Command::Listen { file, ptt, partial_ms, silence_ms, seconds, language } => {
+            voice::listen(file, ptt, partial_ms, silence_ms, seconds, language.as_deref())
+        }
+        Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
+        Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
+        _ => anyhow::bail!("on macOS only tree, act, bench, listen and voice work so far"),
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -438,10 +459,11 @@ async fn main() -> Result<()> {
             };
             wingsuit_agent::eval::run(&opts, &agent.config()).await.map(|_| ())
         }
-        Command::Listen { file, ptt, partial_ms, silence_ms, seconds } => {
-            voice::listen(file, ptt, partial_ms, silence_ms, seconds)
+        Command::Listen { file, ptt, partial_ms, silence_ms, seconds, language } => {
+            voice::listen(file, ptt, partial_ms, silence_ms, seconds, language.as_deref())
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
+        Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
     }
 }
 
@@ -1021,16 +1043,61 @@ mod win {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod voice {
     pub(crate) use wingsuit_agent::audio::{load_wav, pipeline, play_file};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::*;
-    use wingsuit_voice::{Mode, SAMPLE_RATE, VoiceEvent, models};
+    use wingsuit_voice::{Mode, SAMPLE_RATE, VoiceEvent};
 
+    /// Push-to-talk key held? (Right Ctrl; not wired on macOS yet.)
+    fn push_to_talk_down() -> bool {
+        #[cfg(windows)]
+        return wingsuit_windows::push_to_talk_down();
+        #[cfg(not(windows))]
+        return false;
+    }
+
+    /// macOS: nothing to download; ask for the permission and check the
+    /// system language works on-device.
+    #[cfg(target_os = "macos")]
     pub async fn setup() -> Result<()> {
+        use wingsuit_macos::speech;
+        eprintln!("macOS has speech recognition built in: nothing to download.");
+        speech::authorize()?;
+        let r = speech::Recognizer::new(None, &[])?;
+        eprintln!("speech recognition allowed; system language {} works on-device", r.language());
+        eprintln!("other languages: `wingsuit voice languages`, then --language <tag>");
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn languages() -> Result<()> {
+        let all = wingsuit_macos::speech::languages();
+        let (ready, missing): (Vec<_>, Vec<_>) = all.into_iter().partition(|(_, on_device)| *on_device);
+        let ids = |v: &[(String, bool)]| v.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(" ");
+        println!("on-device, ready ({}):\n  {}", ready.len(), ids(&ready));
+        if !missing.is_empty() {
+            println!(
+                "known but not installed ({}): turn on Dictation for the language in System Settings > Keyboard\n  {}",
+                missing.len(),
+                ids(&missing)
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn languages() -> Result<()> {
+        println!("Parakeet detects the language on its own: bg cs da de el en es et fi fr hr hu it lt lv mt nl pl pt ro ru sk sl sv uk");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub async fn setup() -> Result<()> {
+        use wingsuit_voice::models;
         let paths = models::paths();
         if paths.installed() {
             eprintln!("models already installed in {}", models::models_dir().display());
@@ -1102,9 +1169,14 @@ mod voice {
         }
     }
 
-    pub fn listen(file: Option<PathBuf>, ptt: bool, partial_ms: u64, silence_ms: u64, seconds: u64) -> Result<()> {
+    pub fn listen(file: Option<PathBuf>, ptt: bool, partial_ms: u64, silence_ms: u64, seconds: u64, language: Option<&str>) -> Result<()> {
+        if cfg!(not(windows)) && ptt && file.is_none() {
+            anyhow::bail!("push-to-talk from the mic isn't wired on macOS yet: drop --ptt (voice activity detection) or use --file");
+        }
         let mode = if ptt { Mode::PushToTalk } else { Mode::Vad };
-        let mut p = pipeline(mode, partial_ms, silence_ms)?;
+        let mut p = pipeline(mode, partial_ms, silence_ms, language)?;
+        #[cfg(target_os = "macos")]
+        eprintln!("language: {}", p.language());
         let origin = Instant::now();
         match file {
             Some(path) => {
@@ -1126,7 +1198,7 @@ mod voice {
                 let mut meter = Meter::new();
                 while origin.elapsed() < Duration::from_secs(seconds) {
                     let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(50)) else { continue };
-                    let down = ptt && wingsuit_windows::push_to_talk_down();
+                    let down = ptt && push_to_talk_down();
                     meter.feed(&chunk, if !ptt { "listening" } else if down { "RECORDING (Right Ctrl held)" } else { "hold Right Ctrl to talk" });
                     if ptt {
                         if down {
@@ -1157,12 +1229,13 @@ mod voice {
         Ok(())
     }
 
+    #[cfg(windows)]
     pub async fn live(file: Option<PathBuf>, target: &Target, agent: &AgentArgs) -> Result<()> {
         let provider = agent.provider()?;
         // Start Claude Code / open the connection while the user is still talking.
         let client = reqwest::Client::new();
         provider.prewarm(&client).await;
-        let mut p = pipeline(Mode::PushToTalk, 400, 300)?;
+        let mut p = pipeline(Mode::PushToTalk, 400, 300, agent.language.as_deref())?;
         let origin = Instant::now();
 
         let (text, speech_end) = match file {

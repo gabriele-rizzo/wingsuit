@@ -1,9 +1,12 @@
 //! Voice input for Wingsuit, fully on-device.
 //!
-//! - [`models`]: downloads NVIDIA Parakeet TDT 0.6B v3 (25 European languages,
-//!   int8, ~490 MB) and Silero VAD on first use.
-//! - [`Transcriber`]: speech-to-text with Parakeet through sherpa-onnx (statically
-//!   linked, no extra DLLs).
+//! - Windows/Linux: NVIDIA Parakeet TDT 0.6B v3 (25 European languages, detected
+//!   automatically, int8, ~490 MB) and Silero VAD through sherpa-onnx
+//!   (statically linked). [`models`] downloads them on first use.
+//! - macOS: Apple's built-in recognizer (Speech framework, on-device only) and
+//!   an energy-based voice activity detector. Nothing to download; the
+//!   language is picked with [`PipelineConfig::language`] (default: the
+//!   system language).
 //! - [`Pipeline`]: turns a stream of 16 kHz samples into timed events: speech
 //!   start, partial transcripts while you talk, and a final transcript when you
 //!   stop (VAD) or release push-to-talk.
@@ -12,46 +15,109 @@
 //! No audio ever leaves the machine.
 
 pub mod mic;
+#[cfg(not(target_os = "macos"))]
 pub mod models;
+#[cfg(not(target_os = "macos"))]
 mod pipeline;
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(any(target_os = "macos", test))]
+mod resample;
+#[cfg(any(target_os = "macos", test))]
+mod vad;
 
-pub use pipeline::{Mode, Pipeline, PipelineConfig, VoiceEvent};
+#[cfg(target_os = "macos")]
+pub use apple::Pipeline;
+#[cfg(not(target_os = "macos"))]
+pub use pipeline::{Pipeline, Transcriber};
 
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
-use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig};
-
 pub const SAMPLE_RATE: i32 = 16_000;
 
-/// Parakeet speech-to-text.
-pub struct Transcriber {
-    recognizer: OfflineRecognizer,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Voice activity detection decides when you start and stop.
+    Vad,
+    /// Push-to-talk: the caller says when the turn ends (key released).
+    PushToTalk,
 }
 
-impl Transcriber {
-    pub fn new(paths: &models::ModelPaths, threads: i32) -> Result<Self> {
-        let s = |p: &std::path::Path| Some(p.to_string_lossy().into_owned());
-        let mut config = OfflineRecognizerConfig::default();
-        config.model_config.transducer = OfflineTransducerModelConfig {
-            encoder: s(&paths.encoder),
-            decoder: s(&paths.decoder),
-            joiner: s(&paths.joiner),
-        };
-        config.model_config.tokens = s(&paths.tokens);
-        config.model_config.num_threads = threads;
-        config.model_config.provider = Some("cpu".into());
-        let recognizer = OfflineRecognizer::create(&config).context("loading Parakeet (run `wingsuit voice setup`?)")?;
-        Ok(Self { recognizer })
+#[derive(Debug, Clone)]
+pub struct PipelineConfig {
+    pub mode: Mode,
+    /// Partial transcripts at most this often (0 = no partials).
+    pub partial_every: Duration,
+    /// Silence that ends an utterance in VAD mode.
+    pub min_silence: Duration,
+    /// Decoder threads (Parakeet).
+    pub threads: i32,
+    /// Speech language as a BCP 47 tag or bare language ("it-IT", "it").
+    /// macOS: `None` = the system language. Parakeet detects the language
+    /// itself and ignores this.
+    pub language: Option<String>,
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Vad,
+            partial_every: Duration::from_millis(500),
+            min_silence: Duration::from_millis(300),
+            threads: 4,
+            language: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    SpeechStart { at: Instant },
+    Partial { text: String, at: Instant, decode: Duration },
+    Final { text: String, at: Instant, decode: Duration, audio: Duration },
+}
+
+/// Longest utterance in VAD mode before it's cut and transcribed.
+pub(crate) const MAX_SPEECH: Duration = Duration::from_secs(20);
+
+/// Whether speech-to-text can run without setup: models downloaded
+/// (Windows/Linux) or the speech recognition permission granted (macOS).
+pub fn ready() -> bool {
+    #[cfg(target_os = "macos")]
+    return wingsuit_macos::speech::authorized();
+    #[cfg(not(target_os = "macos"))]
+    return models::paths().installed();
+}
+
+/// Resample a whole clip to 16 kHz.
+pub fn resample(samples: &[f32], from_rate: u32) -> Vec<f32> {
+    if from_rate as i32 == SAMPLE_RATE {
+        return samples.to_vec();
+    }
+    match Resampler::new(from_rate) {
+        Some(mut r) => r.process(samples, true),
+        None => samples.to_vec(),
+    }
+}
+
+/// Streaming resampler to 16 kHz: sherpa-onnx's where it's linked, a small
+/// built-in one on macOS.
+pub(crate) struct Resampler {
+    #[cfg(not(target_os = "macos"))]
+    inner: sherpa_onnx::LinearResampler,
+    #[cfg(target_os = "macos")]
+    inner: resample::Resampler,
+}
+
+impl Resampler {
+    pub(crate) fn new(from_rate: u32) -> Option<Self> {
+        #[cfg(not(target_os = "macos"))]
+        return sherpa_onnx::LinearResampler::create(from_rate as i32, SAMPLE_RATE).map(|inner| Self { inner });
+        #[cfg(target_os = "macos")]
+        return resample::Resampler::new(from_rate, SAMPLE_RATE as u32).map(|inner| Self { inner });
     }
 
-    /// Transcribe 16 kHz mono samples. Returns the text and how long decoding took.
-    pub fn transcribe(&self, samples: &[f32]) -> (String, Duration) {
-        let t = Instant::now();
-        let stream = self.recognizer.create_stream();
-        stream.accept_waveform(SAMPLE_RATE, samples);
-        self.recognizer.decode(&stream);
-        let text = stream.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default();
-        (text, t.elapsed())
+    pub(crate) fn process(&mut self, samples: &[f32], last: bool) -> Vec<f32> {
+        self.inner.resample(samples, last)
     }
 }

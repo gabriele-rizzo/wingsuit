@@ -1,39 +1,39 @@
-//! Speech pipeline helpers: model loading, WAV playback as a fake mic.
+//! Speech pipeline helpers: loading the recognizer, WAV playback as a fake mic.
 
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use wingsuit_voice::{Mode, Pipeline, PipelineConfig, SAMPLE_RATE, VoiceEvent, models};
+use wingsuit_voice::{Mode, Pipeline, PipelineConfig, SAMPLE_RATE, VoiceEvent};
 
-pub fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64) -> Result<Pipeline> {
-    let paths = models::paths();
-    if !paths.installed() {
-        anyhow::bail!("speech models missing: run `wingsuit voice setup` first");
-    }
+/// `language`: BCP 47 tag or bare language ("it-IT", "it"); `None` = automatic
+/// (Parakeet) or the system language (macOS).
+pub fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64, language: Option<&str>) -> Result<Pipeline> {
     let t = Instant::now();
-    let p = Pipeline::new(
-        &paths,
-        PipelineConfig {
-            mode,
-            partial_every: Duration::from_millis(partial_ms),
-            min_silence: Duration::from_millis(silence_ms),
-            ..Default::default()
-        },
-    )?;
+    let p = Pipeline::new(PipelineConfig {
+        mode,
+        partial_every: Duration::from_millis(partial_ms),
+        min_silence: Duration::from_millis(silence_ms),
+        language: language.map(str::to_string),
+        ..Default::default()
+    })?;
     eprintln!("speech model loaded in {} ms", t.elapsed().as_millis());
     Ok(p)
 }
 
 /// A WAV as 16 kHz mono, plus where speech really ends (last loud sample).
 pub fn load_wav(path: &std::path::Path) -> Result<(Vec<f32>, Duration)> {
-    let wave = sherpa_onnx::Wave::read(&path.to_string_lossy()).context("reading WAV")?;
-    let samples = if wave.sample_rate() == SAMPLE_RATE {
-        wave.samples().to_vec()
-    } else {
-        sherpa_onnx::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE)
-            .context("resampler")?
-            .resample(wave.samples(), true)
+    let mut wav = hound::WavReader::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let spec = wav.spec();
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => wav.samples::<f32>().collect::<Result<_, _>>()?,
+        hound::SampleFormat::Int => {
+            let scale = (1u64 << (spec.bits_per_sample - 1)) as f32;
+            wav.samples::<i32>().map(|s| s.map(|s| s as f32 / scale)).collect::<Result<_, _>>()?
+        }
     };
+    let channels = spec.channels.max(1) as usize;
+    let mono: Vec<f32> = raw.chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
+    let samples = wingsuit_voice::resample(&mono, spec.sample_rate);
     let last = samples.iter().rposition(|s| s.abs() > 0.02).unwrap_or(samples.len());
     Ok((samples, Duration::from_secs_f32(last as f32 / SAMPLE_RATE as f32)))
 }

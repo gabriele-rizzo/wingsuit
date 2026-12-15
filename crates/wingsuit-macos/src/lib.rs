@@ -9,6 +9,7 @@
 
 pub mod ax;
 pub mod input;
+pub mod speech;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

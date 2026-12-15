@@ -100,7 +100,7 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
     });
 
     // Voice: speech-to-text on recordings (synthesized with Windows' own voice when missing).
-    let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300)?) } else { None };
+    let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300, agent.language.as_deref())?) } else { None };
     let audio_dir = opts.out_dir.parent().unwrap_or(Path::new(".")).join("audio");
 
     let total_runs = suite.tasks.len() * opts.runs.max(1);

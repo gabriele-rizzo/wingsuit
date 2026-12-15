@@ -1316,7 +1316,9 @@ pub async fn live_until(
     // detection); otherwise only while push-to-talk is held.
     // Wake mode: partials every 250 ms so "Hey Wingsuit" is caught quickly, and
     // 500 ms of silence ends a sentence.
-    let mut pipeline = if wake_word { voice::pipeline(Mode::Vad, 250, 500)? } else { voice::pipeline(Mode::PushToTalk, 400, 300)? };
+    let language = agent.language.as_deref();
+    let mut pipeline =
+        if wake_word { voice::pipeline(Mode::Vad, 250, 500, language)? } else { voice::pipeline(Mode::PushToTalk, 400, 300, language)? };
     std::thread::Builder::new().name("wingsuit-voice".into()).spawn(move || {
         let send = |v: Voice| {
             let _ = voice_tx.send(v);

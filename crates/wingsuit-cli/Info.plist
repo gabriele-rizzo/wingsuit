@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.wingsuit.cli</string>
+	<key>CFBundleName</key>
+	<string>wingsuit</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Wingsuit turns what you say into commands. Recognition runs on this Mac; audio never leaves it.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Wingsuit listens for your voice commands.</string>
+</dict>
+</plist>

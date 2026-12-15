@@ -37,6 +37,9 @@ pub struct AgentConfig {
     /// Append finished LLM-run commands to %APPDATA%\wingsuit\route-log.jsonl
     /// (instruction, control names, steps) to retrain the decision model.
     pub route_log: bool,
+    /// Speech language (BCP 47 or bare language, e.g. "it-IT", "it"). `None`:
+    /// Parakeet detects it (Windows); macOS uses the system language.
+    pub language: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -57,6 +60,7 @@ impl Default for AgentConfig {
             memory: true,
             route: None,
             route_log: false,
+            language: None,
         }
     }
 }

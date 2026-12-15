@@ -1,6 +1,6 @@
 [package]
 name = "wingsuit-macos"
-description = "macOS backend for Wingsuit: accessibility snapshots and actions."
+description = "macOS backend for Wingsuit: accessibility snapshots, actions and speech recognition."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,9 @@ anyhow = { workspace = true }
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["elcapitan"] }
 libc = "0.2"
+# Speech-to-text with Apple's on-device recognizer (Speech framework).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSEnumerator", "NSError", "NSLocale", "NSOperation", "NSSet", "NSString"] }
+objc2-speech = "0.3"
+objc2-avf-audio = { version = "0.3", features = ["AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
+block2 = "0.6"
