@@ -324,40 +324,30 @@ impl Painter {
         restore_system_cursor();
     }
 
-    /// Draw the circle into the DIB as premultiplied BGRA: a soft white core,
-    /// a crisp white ring with a faint dark outline (visible on white windows),
-    /// and an expanding ripple on arrival.
+    /// Draw the cursor into the DIB as premultiplied BGRA: a borderless,
+    /// soft-edged translucent white dot that breathes slightly, plus a faint
+    /// expanding glow when it arrives somewhere.
     fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32) {
         let s = self.size as f32;
         let scale = s / BASE_SIZE as f32;
         let (cx, cy) = (s / 2.0 + fx, s / 2.0 + fy);
         let breathe = (t * 3.0).sin() * 0.5 + 0.5;
-        let core_r = (7.0 + breathe * 0.8) * scale;
-        let ring_r = core_r + 1.2 * scale;
-        let ring_w = 1.1 * scale;
+        let r = (8.0 + breathe * 0.8) * scale;
+        let feather = 1.6 * scale;
         let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.size * self.size) as usize) };
         for y in 0..self.size {
             for x in 0..self.size {
                 let dx = x as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
                 let d = (dx * dx + dy * dy).sqrt();
-                // white layers: core + ring (+ ripple)
-                let core = smooth(core_r + 0.8, core_r - 0.8, d) * 0.28;
-                let ring = (1.0 - ((d - ring_r).abs() / ring_w)).clamp(0.0, 1.0) * 0.95;
-                let mut white = core.max(ring);
+                let mut a = smooth(r + feather, r - feather, d) * 0.55;
                 if ripple >= 0.0 {
-                    let rr = ring_r + ripple * 14.0 * scale;
-                    let ra = (1.0 - ((d - rr).abs() / (1.2 * scale))).clamp(0.0, 1.0) * (1.0 - ripple) * 0.6;
-                    white = white.max(ra);
+                    // soft filled glow growing outwards, no edge line
+                    let gr = r + ripple * 12.0 * scale;
+                    a = a.max(smooth(gr + feather * 2.0, gr - feather * 2.0, d) * (1.0 - ripple) * 0.25);
                 }
-                // dark outline just outside the ring, for contrast on light backgrounds
-                let shadow = (1.0 - ((d - (ring_r + ring_w + 0.6 * scale)).abs() / (1.3 * scale))).clamp(0.0, 1.0) * 0.30;
-                // composite white over shadow (premultiplied)
-                let a = white + shadow * (1.0 - white);
-                let v = white * 255.0; // premultiplied white; shadow contributes black
                 let a8 = (a * 255.0).round() as u32;
-                let c8 = v.round() as u32;
-                px[(y * self.size + x) as usize] = (a8 << 24) | (c8 << 16) | (c8 << 8) | c8;
+                px[(y * self.size + x) as usize] = (a8 << 24) | (a8 << 16) | (a8 << 8) | a8;
             }
         }
     }
