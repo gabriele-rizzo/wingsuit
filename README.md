@@ -91,6 +91,24 @@ Measured on Windows 11 with `haiku`: first action 1.1-1.4 s after the command,
 Speech never leaves the machine. Parakeet v3 covers 25 European languages
 including Italian.
 
+## Desktop app
+
+`wingsuit-app` (GPUI + gpui-component, dark UI):
+
+- **Onboarding** (first launch): Welcome -> Claude (checks Claude Code is
+  installed and signed in, opens `claude auth login` if not) -> Microphone
+  (live level) -> Speech (one-time Parakeet download with progress) ->
+  Activation (record a push-to-talk shortcut, toggle "Hey Wingsuit") -> Try
+  it -> Done.
+- **Tray:** after onboarding the app lives in the tray (white dot): Open,
+  Pause/Resume listening, Quit; closing the window keeps it listening.
+- **Home:** live status (listening / heard / last action / question), push-to-
+  talk shortcut, wake word, safety switches, recent activity.
+- **Activation glow:** dithered, iridescent halftone dots sweep in from the
+  screen edges when Wingsuit starts listening, breathe while you talk,
+  shimmer while it works (`wingsuit glow-demo` shows it).
+- Settings live in `%APPDATA%\wingsuit\settings.json`.
+
 ## Layout
 
 | Crate | Purpose |
@@ -99,6 +117,8 @@ including Italian.
 | `wingsuit-windows` | UI Automation snapshot (one cached call), action execution, live UI events, agent cursor overlay |
 | `wingsuit-providers` | Streaming backends with usage reporting: Claude Agent (your subscription), Anthropic API, any OpenAI-compatible server |
 | `wingsuit-voice` | Microphone capture, Silero VAD, Parakeet speech-to-text (sherpa-onnx, statically linked), model download |
+| `wingsuit-agent` | The engine shared by CLI and app: reflex layer, fast/smart brains, voice runtime, wake word, events |
+| `wingsuit-app` | Desktop app: onboarding, settings, tray (GPUI) |
 | `wingsuit-cli` | The `wingsuit` binary |
 
 ## Roadmap

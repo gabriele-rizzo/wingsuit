@@ -10,4 +10,15 @@ name = "wingsuit-app"
 path = "src/main.rs"
 
 [dependencies]
+wingsuit-agent = { path = "../wingsuit-agent" }
 gpui-kit = "1"
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+wingsuit-windows = { path = "../wingsuit-windows" }
+wingsuit-voice = { path = "../wingsuit-voice" }
+tray-icon = "0.28"
+windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse"] }

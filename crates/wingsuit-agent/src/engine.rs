@@ -674,6 +674,18 @@ pub async fn ask(text: &str, target: &Target, agent: &AgentArgs) -> Result<()> {
 
 /// `wingsuit live`: continuous voice control.
 pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target, agent: &AgentArgs) -> Result<()> {
+    live_until(files, activation, target, agent, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+}
+
+/// Like [`live`], until `stop` is set (the app pauses or restarts it).
+pub async fn live_until(
+    files: Vec<PathBuf>,
+    activation: &Activation,
+    target: &Target,
+    agent: &AgentArgs,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let stop_worker = stop.clone();
     let prime = activation.prime;
     let ptt_keys = activation.ptt_keys.clone();
     let mut engine = Engine::start(agent, target).await?;
@@ -729,6 +741,10 @@ pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target,
         let mut woke_now = false;
         let mut awaiting_until: Option<Instant> = None;
         loop {
+            if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
+                send(Voice::End);
+                return;
+            }
             let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
             let ptt = wingsuit_windows::keys_down(&ptt_keys);
             if ptt || held {
