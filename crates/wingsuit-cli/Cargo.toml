@@ -9,6 +9,10 @@ license.workspace = true
 name = "wingsuit"
 path = "src/main.rs"
 
+[features]
+# In-process decision model (Laya on ONNX Runtime): --laya-model <dir>.
+laya = ["wingsuit-agent/laya"]
+
 [dependencies]
 wingsuit-core = { path = "../wingsuit-core" }
 wingsuit-providers = { path = "../wingsuit-providers" }

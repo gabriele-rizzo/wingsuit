@@ -34,6 +34,9 @@ pub struct AgentConfig {
     pub memory: bool,
     /// Decision model (Laya) between app memory and the brains; `None` = off.
     pub route: Option<crate::route::RouteConfig>,
+    /// Append finished LLM-run commands to %APPDATA%\wingsuit\route-log.jsonl
+    /// (instruction, control names, steps) to retrain the decision model.
+    pub route_log: bool,
 }
 
 impl Default for AgentConfig {
@@ -53,6 +56,7 @@ impl Default for AgentConfig {
             pace: 0,
             memory: true,
             route: None,
+            route_log: false,
         }
     }
 }

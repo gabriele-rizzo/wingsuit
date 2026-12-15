@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! cargo run -p wingsuit-agent --example route_bench -- [URL] [--save answers.json]
+//! cargo run --release -p wingsuit-agent --features laya --example route_bench -- --model <onnx dir>
 //! cargo run -p wingsuit-agent --example route_bench -- --load answers.json
 //! ```
 //!
@@ -15,10 +16,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use wingsuit_agent::route::{self, DeciderConfig, Route, RouteConfig};
+use wingsuit_agent::route::{self, DeciderConfig, Route, RouteConfig, Router};
 use wingsuit_core::action::Action;
-use wingsuit_core::ui::{Snapshot, UiNode};
-use wingsuit_providers::decider::{Answer, Decider, Decision};
+use wingsuit_core::ui::Snapshot;
+use wingsuit_providers::decider::{Answer, Decision};
 
 #[derive(Deserialize)]
 struct Cases {
@@ -48,25 +49,7 @@ struct Saved {
 }
 
 fn snapshot(app: &App) -> Snapshot {
-    let children: Vec<UiNode> = app
-        .controls
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let (role, name) = c.split_once(": ").unwrap_or(("Button", c));
-            UiNode {
-                id: i + 1,
-                role: role.into(),
-                name: name.into(),
-                enabled: true,
-                actionable: role != "Edit",
-                editable: role == "Edit",
-                ..Default::default()
-            }
-        })
-        .collect();
-    let n = children.len() + 1;
-    Snapshot { window_title: app.title.clone(), root: UiNode { role: "Window".into(), name: app.title.clone(), children, ..Default::default() }, node_count: n }
+    route::synthetic_snapshot(&app.title, app.controls.iter().map(|c| c.split_once(": ").unwrap_or(("Button", c))))
 }
 
 fn to_saved(say: &str, ms: f64, d: &Decision) -> Saved {
@@ -140,16 +123,21 @@ async fn main() -> Result<()> {
     if let Some(path) = flag("--load") {
         saved = serde_json::from_str(&std::fs::read_to_string(path)?)?;
     } else {
-        let decider = Decider::new(DeciderConfig { url: url.clone(), timeout_ms: 30_000, ..Default::default() });
-        let client = reqwest::Client::new();
-        decider.prewarm(&client).await;
+        let router = Router::new(RouteConfig {
+            model_dir: flag("--model").map(Into::into),
+            threads: flag("--threads").and_then(|t| t.parse().ok()),
+            decider: DeciderConfig { url: url.clone(), timeout_ms: 30_000, ..Default::default() },
+            ..Default::default()
+        })?;
+        println!("backend: {}", router.label());
+        router.prewarm().await;
         for c in &cases.case {
             let app = cases.apps.get(&c.app).with_context(|| format!("no app {}", c.app))?;
             let snap = snapshot(app);
             let cands = route::shortlist(&c.say, &snap, 12);
             let (state, qs) = route::request(&c.say, &snap, &cands);
             let t = Instant::now();
-            let d = decider.decide(&client, &state, &qs).await.with_context(|| format!("case {:?}", c.say))?;
+            let d = router.ask(state, qs).await.with_context(|| format!("case {:?}", c.say))?;
             saved.push(to_saved(&c.say, t.elapsed().as_secs_f64() * 1000.0, &d));
         }
         if let Some(path) = flag("--save") {

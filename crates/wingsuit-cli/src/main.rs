@@ -245,6 +245,14 @@ struct AgentArgs {
     /// Bearer key for the decision model server.
     #[arg(long, env = "LAYA_API_KEY", hide_env_values = true)]
     laya_key: Option<String>,
+    /// Exported (fine-tuned) Laya ONNX checkpoint to run in-process instead of
+    /// a server. Needs a build with --features laya.
+    #[arg(long, env = "WINGSUIT_LAYA_MODEL")]
+    laya_model: Option<std::path::PathBuf>,
+    /// Log finished LLM-run commands (instruction, control names, steps) to
+    /// %APPDATA%\wingsuit\route-log.jsonl, to retrain the decision model.
+    #[arg(long)]
+    route_log: bool,
     /// Act without the LLM only above this Laya confidence.
     #[arg(long, default_value_t = 0.9)]
     laya_act_at: f64,
@@ -271,11 +279,17 @@ impl AgentArgs {
             yes: self.yes,
             pace: self.pace,
             memory: !self.no_memory,
-            route: self.laya_url.as_ref().map(|url| wingsuit_agent::route::RouteConfig {
-                decider: wingsuit_agent::route::DeciderConfig { url: url.clone(), api_key: self.laya_key.clone(), ..Default::default() },
+            route: (self.laya_url.is_some() || self.laya_model.is_some()).then(|| wingsuit_agent::route::RouteConfig {
+                model_dir: self.laya_model.clone(),
+                decider: wingsuit_agent::route::DeciderConfig {
+                    url: self.laya_url.clone().unwrap_or_else(|| wingsuit_agent::route::DeciderConfig::default().url),
+                    api_key: self.laya_key.clone(),
+                    ..Default::default()
+                },
                 act_at: self.laya_act_at,
                 ..Default::default()
             }),
+            route_log: self.route_log,
         }
     }
 

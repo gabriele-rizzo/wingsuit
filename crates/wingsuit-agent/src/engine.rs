@@ -14,12 +14,16 @@
 //!                 executor + agent cursor
 //! ```
 //!
-//! A command goes: reflex layer (no model) -> app memory -> decision model
-//! (Laya, optional: one-click commands, or "needs vision") -> fast brain (accessibility tree,
+//! A command goes: reflex layer (no model) -> app memory -> fast brain (accessibility tree,
 //! one or two steps) -> smart brain when needed: the fast brain says
 //! `escalate` (the tree can't show what's needed, or the app must be
 //! explored) or the task isn't done after two fast steps. The smart brain gets
 //! screenshots, uses pixel actions, and works in an act -> look -> adjust loop.
+//!
+//! The decision model (Laya, optional) runs alongside the fast brain's first
+//! turn: if it confidently answers "one click on X" before the brain acts, the
+//! brain is interrupted and X is clicked; "needs vision" hands over to the
+//! smart brain. It never delays the brain.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -286,7 +290,7 @@ pub(crate) struct Engine<'a> {
     /// the command stops instead of waiting).
     interactive: bool,
     /// Decision model (Laya) between app memory and the brains.
-    router: Option<crate::route::Router>,
+    router: Option<std::sync::Arc<crate::route::Router>>,
 }
 
 impl<'a> Engine<'a> {
@@ -305,7 +309,13 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         wingsuit_windows::stop::watch_keys();
-        let router = agent.route.clone().map(crate::route::Router::new);
+        let router = match agent.route.clone().map(crate::route::Router::new).transpose() {
+            Ok(r) => r.map(std::sync::Arc::new),
+            Err(e) => {
+                log!("decision model off: {e:#}");
+                None
+            }
+        };
         if let Some(r) = &router {
             r.prewarm().await;
             log!("decision model: {}", r.label());
@@ -530,28 +540,24 @@ impl<'a> Engine<'a> {
             }
         }
 
-        // 1d. Decision model: one forward pass, no tokens. It clicks a
-        // control for a one-click command, or sends the task straight to the
-        // smart brain when it needs vision. Unsure, slow or down: carry on.
-        let mut needs_vision = false;
-        if !self.agent.no_reflex
+        // 1d. Decision model, raced against the fast brain's first turn (see
+        // the module docs): it answers in one forward pass, no tokens.
+        let mut laya = if !self.agent.no_reflex
             && let Some(router) = &self.router
         {
-            match router.route(text, &snap.snapshot).await {
-                Ok(crate::route::Route::Act(plan)) => {
-                    log!("[end+{:>4} ms] decision model: {} (no LLM)", ms(Instant::now()), plan.summary);
-                    let (first, ok) = self.run_plan(&snap, &plan, t0);
-                    emit(AgentEvent::Finished { finished: true, stopped: false });
-                    return Ok(report("decide", first, ok, if ok { "done" } else { "an action failed" }, Usage::default(), vec![plan.summary.clone()]));
-                }
-                Ok(crate::route::Route::Smart(why)) => {
-                    log!("[end+{:>4} ms]   decision model: {why}", ms(Instant::now()));
-                    needs_vision = true;
-                }
-                Ok(crate::route::Route::Pass(why)) => log!("[end+{:>4} ms]   decision model: pass ({why})", ms(Instant::now())),
-                Err(e) => log!("[end+{:>4} ms]   decision model unavailable: {e:#}", ms(Instant::now())),
-            }
-        }
+            let (tx, rx) = oneshot::channel();
+            let (router, snapshot, utterance) = (router.clone(), snap.snapshot.clone(), text.to_string());
+            tokio::spawn(async move {
+                let _ = tx.send(router.route(&utterance, &snapshot).await);
+            });
+            Some(rx)
+        } else {
+            None
+        };
+        // What the decision model won with, if it answered before the brain acted.
+        let mut laya_won: Option<crate::route::Route> = None;
+        // The screen the command started from, for the route log.
+        let start_snapshot = self.agent.route_log.then(|| snap.snapshot.clone());
 
         // 2. Fast brain, then the smart one if needed. A window whose main
         // area is blank to the accessibility tree (canvas, game, 3D view) goes
@@ -559,10 +565,8 @@ impl<'a> Engine<'a> {
         // (Not for browsers/Electron apps: their own controls are readable, so the
         // fast brain tries first and escalates by itself if the page needs vision.)
         let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
-        let mut smart = needs_vision || (!chromium && blank_main_area(&snap.snapshot));
-        if needs_vision {
-            log!("[end+{:>4} ms]   using the smart brain (vision)", ms(Instant::now()));
-        } else if smart {
+        let mut smart = !chromium && blank_main_area(&snap.snapshot);
+        if smart {
             log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
         } else if self.agent.memory && self.memory.needs_vision(&app) {
             log!("[end+{:>4} ms]   {app} needs vision (remembered): using the smart brain", ms(Instant::now()));
@@ -761,10 +765,31 @@ impl<'a> Engine<'a> {
                     let brain = if smart { &self.smart } else { &self.fast };
                     brain.interrupter.interrupt().await;
                 }
+                // The decision model answered: take over only if the brain hasn't acted yet.
+                if let Some(rx) = laya.as_mut() {
+                    if first_action.is_some() || smart {
+                        laya = None;
+                    } else if let Ok(answer) = rx.try_recv() {
+                        laya = None;
+                        match answer {
+                            Ok(route @ (crate::route::Route::Act(_) | crate::route::Route::Smart(_))) => {
+                                log!("[end+{:>4} ms]   decision model answered first: {route:?}", ms(Instant::now()));
+                                laya_won = Some(route);
+                                let brain = if smart { &self.smart } else { &self.fast };
+                                brain.interrupter.interrupt().await;
+                            }
+                            Ok(crate::route::Route::Pass(why)) => log!("[end+{:>4} ms]   decision model: pass ({why})", ms(Instant::now())),
+                            Err(e) => log!("[end+{:>4} ms]   decision model unavailable: {e:#}", ms(Instant::now())),
+                        }
+                    }
+                }
                 if chunk.as_deref() == Some(TICK) {
                     continue;
                 }
                 let Some(chunk) = chunk else { break };
+                if laya_won.is_some() {
+                    continue; // drain the interrupted reply
+                }
                 reply_chars += chunk.len();
                 if !rambled && !interrupted && step_log.is_empty() && !done && reply_chars > 1200 {
                     rambled = true;
@@ -798,7 +823,7 @@ impl<'a> Engine<'a> {
                     });
                 }
             }
-            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty());
+            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty() && laya_won.is_none());
             if let Some(line) = tail {
                 self.handle_line(&line, &snap, frame.as_ref(), t0, &mut StepState {
                     step_log: &mut step_log,
@@ -830,6 +855,20 @@ impl<'a> Engine<'a> {
                 self.smart.record(&result.usage);
             } else {
                 self.fast.record(&result.usage);
+            }
+            match laya_won.take() {
+                Some(crate::route::Route::Act(plan)) => {
+                    log!("[end+{:>4} ms] decision model: {} (brain interrupted)", ms(Instant::now()), plan.summary);
+                    let (first, ok) = self.run_plan(&snap, &plan, t0);
+                    emit(AgentEvent::Finished { finished: true, stopped: false });
+                    return Ok(report("decide", first, ok, if ok { "done" } else { "an action failed" }, self.total.since(&usage_before), vec![plan.summary.clone()]));
+                }
+                Some(_) => {
+                    log!("[end+{:>4} ms]   needs vision: the smart brain takes over", ms(Instant::now()));
+                    smart = true;
+                    continue;
+                }
+                None => {}
             }
             if self.agent.memory {
                 for tip in learned.drain(..) {
@@ -1011,6 +1050,24 @@ impl<'a> Engine<'a> {
             log!("    {p}");
         }
         emit(AgentEvent::Finished { finished, stopped });
+        if let Some(start) = &start_snapshot
+            && finished
+            && !stopped
+            && blocked.is_none()
+            && !self.agent.dry_run
+        {
+            let entry = crate::route::LogEntry::new(text, start, if smart_steps > 0 { "smart" } else { "fast" }, &history);
+            let path = self.memory.dir().parent().map(|p| p.join("route-log.jsonl")).unwrap_or_else(|| "route-log.jsonl".into());
+            let written = serde_json::to_string(&entry).map_err(anyhow::Error::from).and_then(|line| {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+                writeln!(f, "{line}")?;
+                Ok(())
+            });
+            if let Err(e) = written {
+                log!("[end+{:>4} ms]   couldn't write the route log: {e:#}", ms(Instant::now()));
+            }
+        }
         let mut r = report(if smart_steps > 0 { "smart" } else { "fast" }, first_action, finished, &outcome, self.total.since(&usage_before), history);
         r.fast_steps = fast_steps;
         r.smart_steps = smart_steps;

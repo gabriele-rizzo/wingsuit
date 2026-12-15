@@ -43,7 +43,8 @@ pub enum Question {
 }
 
 impl Question {
-    fn to_json(&self) -> Value {
+    /// The `/v1/systemone` (and `laya-train`) JSON for this question.
+    pub fn to_json(&self) -> Value {
         match self {
             Question::Choice { instructions, options } => {
                 let criteria: Map<String, Value> = options.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
