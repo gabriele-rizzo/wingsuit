@@ -32,11 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-/// Base size of the overlay window at 96 DPI.
-const BASE_SIZE: i32 = 72;
+/// Base size of the overlay window at 96 DPI (room for the ripple).
+const BASE_SIZE: i32 = 56;
 /// Fade out after this long without a new target.
 const IDLE_AFTER: Duration = Duration::from_millis(1600);
-const FRAME: Duration = Duration::from_millis(15);
+/// Fallback frame time when compositor sync isn't available.
+const FRAME: Duration = Duration::from_millis(8);
+/// Spring stiffness (rad/s) of the glide; critically damped, settles in ~250 ms.
+const OMEGA: f32 = 18.0;
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -208,6 +211,7 @@ impl Painter {
 
     fn run(self, rx: Receiver<Cmd>) {
         let mut pos = (0.0f32, 0.0f32);
+        let mut vel = (0.0f32, 0.0f32);
         let mut target = pos;
         let mut alpha = 0.0f32;
         let mut want_visible = false;
@@ -227,6 +231,7 @@ impl Painter {
                             // Appear where the user's cursor is, then glide away from it.
                             let (cx, cy) = cursor_pos();
                             pos = (cx as f32, cy as f32);
+                            vel = (0.0, 0.0);
                         }
                         target = (x as f32, y as f32);
                         want_visible = true;
@@ -259,11 +264,20 @@ impl Painter {
             }
 
             let now = Instant::now();
-            let dt = now.duration_since(prev).as_secs_f32();
+            let dt = now.duration_since(prev).as_secs_f32().min(0.05);
             prev = now;
-            let k = 1.0 - (-dt * 16.0).exp(); // critically damped glide, ~200 ms
-            pos.0 += (target.0 - pos.0) * k;
-            pos.1 += (target.1 - pos.1) * k;
+            // Critically damped spring: eases in and out, never overshoots.
+            // Integrated in small sub-steps so it stays stable at any frame rate.
+            let steps = ((dt / 0.004).ceil() as usize).max(1);
+            let h = dt / steps as f32;
+            for _ in 0..steps {
+                let ax = OMEGA * OMEGA * (target.0 - pos.0) - 2.0 * OMEGA * vel.0;
+                let ay = OMEGA * OMEGA * (target.1 - pos.1) - 2.0 * OMEGA * vel.1;
+                vel.0 += ax * h;
+                vel.1 += ay * h;
+                pos.0 += vel.0 * h;
+                pos.1 += vel.1 * h;
+            }
             let fade_speed = if want_visible { 6.0 } else { 3.0 };
             alpha = (alpha + if want_visible { dt * fade_speed } else { -dt * fade_speed }).clamp(0.0, 1.0);
 
@@ -280,8 +294,12 @@ impl Painter {
                 // A ripple right after arriving, then a gentle breathing ring.
                 let since_arrival = now.saturating_duration_since(arrived_at).as_secs_f32();
                 let ripple = if now >= arrived_at && since_arrival < 0.45 { since_arrival / 0.45 } else { -1.0 };
-                self.paint(t, ripple);
-                self.present(pos, alpha);
+                // Whole pixels move the window; the fraction shifts the drawing,
+                // so slow movement glides instead of stepping pixel by pixel.
+                let fx = pos.0 - pos.0.floor();
+                let fy = pos.1 - pos.1.floor();
+                self.paint(t, ripple, fx, fy);
+                self.present((pos.0.floor(), pos.1.floor()), alpha);
                 if !shown {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -297,46 +315,55 @@ impl Painter {
                     DispatchMessageW(&msg);
                 }
             }
-            std::thread::sleep(FRAME);
+            // Wait for the next compositor frame: smooth at the monitor's refresh
+            // rate (Windows' default sleep granularity is ~15.6 ms, which stutters).
+            if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
+                std::thread::sleep(FRAME);
+            }
         }
         restore_system_cursor();
     }
 
-    /// Draw the circle into the DIB as premultiplied BGRA.
-    fn paint(&self, t: f32, ripple: f32) {
+    /// Draw the circle into the DIB as premultiplied BGRA: a soft white core,
+    /// a crisp white ring with a faint dark outline (visible on white windows),
+    /// and an expanding ripple on arrival.
+    fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32) {
         let s = self.size as f32;
-        let c = s / 2.0;
         let scale = s / BASE_SIZE as f32;
-        let breathe = (t * 3.2).sin() * 0.5 + 0.5;
-        let core_r = (11.0 + breathe * 1.5) * scale;
-        let ring_r = core_r + 2.0 * scale;
-        let (r, g, b) = (90.0f32, 160.0f32, 255.0f32);
+        let (cx, cy) = (s / 2.0 + fx, s / 2.0 + fy);
+        let breathe = (t * 3.0).sin() * 0.5 + 0.5;
+        let core_r = (7.0 + breathe * 0.8) * scale;
+        let ring_r = core_r + 1.2 * scale;
+        let ring_w = 1.1 * scale;
         let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.size * self.size) as usize) };
         for y in 0..self.size {
             for x in 0..self.size {
-                let dx = x as f32 + 0.5 - c;
-                let dy = y as f32 + 0.5 - c;
+                let dx = x as f32 + 0.5 - cx;
+                let dy = y as f32 + 0.5 - cy;
                 let d = (dx * dx + dy * dy).sqrt();
-                // soft translucent core
-                let mut a = smooth(core_r + 1.0, core_r - 1.0, d) * 0.38;
-                // crisp ring
-                a = a.max((1.0 - ((d - ring_r).abs() / (1.4 * scale))).clamp(0.0, 1.0) * 0.85);
-                // expanding ripple when it arrives somewhere
+                // white layers: core + ring (+ ripple)
+                let core = smooth(core_r + 0.8, core_r - 0.8, d) * 0.28;
+                let ring = (1.0 - ((d - ring_r).abs() / ring_w)).clamp(0.0, 1.0) * 0.95;
+                let mut white = core.max(ring);
                 if ripple >= 0.0 {
-                    let rr = ring_r + ripple * 18.0 * scale;
-                    let ra = (1.0 - ((d - rr).abs() / (1.6 * scale))).clamp(0.0, 1.0) * (1.0 - ripple) * 0.7;
-                    a = a.max(ra);
+                    let rr = ring_r + ripple * 14.0 * scale;
+                    let ra = (1.0 - ((d - rr).abs() / (1.2 * scale))).clamp(0.0, 1.0) * (1.0 - ripple) * 0.6;
+                    white = white.max(ra);
                 }
-                let a8 = (a * 255.0) as u32;
-                px[(y * self.size + x) as usize] = (a8 << 24)
-                    | (((r * a) as u32) << 16)
-                    | (((g * a) as u32) << 8)
-                    | ((b * a) as u32);
+                // dark outline just outside the ring, for contrast on light backgrounds
+                let shadow = (1.0 - ((d - (ring_r + ring_w + 0.6 * scale)).abs() / (1.3 * scale))).clamp(0.0, 1.0) * 0.30;
+                // composite white over shadow (premultiplied)
+                let a = white + shadow * (1.0 - white);
+                let v = white * 255.0; // premultiplied white; shadow contributes black
+                let a8 = (a * 255.0).round() as u32;
+                let c8 = v.round() as u32;
+                px[(y * self.size + x) as usize] = (a8 << 24) | (c8 << 16) | (c8 << 8) | c8;
             }
         }
     }
 
     fn present(&self, pos: (f32, f32), alpha: f32) {
+        // `pos` is whole pixels; the sub-pixel part was drawn into the bitmap.
         let half = self.size / 2;
         let dst = POINT { x: pos.0 as i32 - half, y: pos.1 as i32 - half };
         let size = SIZE { cx: self.size, cy: self.size };
