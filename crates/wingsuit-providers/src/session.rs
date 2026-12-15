@@ -61,6 +61,11 @@ pub struct ClaudeSession {
     /// Rotate once the context passes this many tokens.
     pub budget: u64,
     pub turns: u32,
+    /// When the last turn finished (the 5-minute cache expires after idling).
+    last_turn: std::time::Instant,
+    /// Claude Code reports `total_cost_usd` cumulatively per process; keep the
+    /// last value to turn it into a per-turn figure.
+    last_cumulative_cost: f64,
 }
 
 impl ClaudeSession {
@@ -71,7 +76,7 @@ impl ClaudeSession {
         let proc = spawn(&binary, &model, &system, effort.as_deref())?;
         let interrupter = Interrupter { stdin: Arc::new(Mutex::new(proc.stdin.clone())) };
         let spare = spawn(&binary, &model, &system, effort.as_deref()).ok();
-        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 40_000, turns: 0 })
+        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 16_000, turns: 0, last_cumulative_cost: 0.0, last_turn: std::time::Instant::now() })
     }
 
     pub fn model(&self) -> &str {
@@ -82,9 +87,12 @@ impl ClaudeSession {
         self.interrupter.clone()
     }
 
-    /// Whether the history has grown past the budget.
+    /// Start fresh when the history is past the budget (every turn re-reads it
+    /// from cache, so a big history costs on every turn) or when the 5-minute
+    /// cache has expired anyway (rewriting a long history would cost more than a
+    /// fresh session).
     pub fn needs_rotation(&self) -> bool {
-        self.context_tokens > self.budget
+        self.turns > 0 && (self.context_tokens > self.budget || self.last_turn.elapsed() > std::time::Duration::from_secs(270))
     }
 
     /// Start over with a fresh conversation (instantly, using the spare).
@@ -99,6 +107,7 @@ impl ClaudeSession {
         self.spare = spawn(&self.binary, &self.model, &self.system, self.effort.as_deref()).ok();
         self.context_tokens = 0;
         self.turns = 0;
+        self.last_cumulative_cost = 0.0;
         Ok(())
     }
 
@@ -131,12 +140,17 @@ impl ClaudeSession {
                     usage.cache_read = n(&u["cache_read_input_tokens"]);
                     usage.cache_write = n(&u["cache_creation_input_tokens"]);
                     usage.thinking = n(&u["output_tokens_details"]["thinking_tokens"]);
-                    usage.cost_usd = ev["total_cost_usd"].as_f64();
+                    // Cumulative for this process -> per-turn delta.
+                    if let Some(total) = ev["total_cost_usd"].as_f64() {
+                        usage.cost_usd = Some((total - self.last_cumulative_cost).max(0.0));
+                        self.last_cumulative_cost = total;
+                    }
                     let interrupted = ev["subtype"] == "error_during_execution";
                     if ev["is_error"].as_bool() == Some(true) && !interrupted {
                         bail!("Claude Code error: {}", ev["result"].as_str().unwrap_or("unknown"));
                     }
                     self.turns += 1;
+                    self.last_turn = std::time::Instant::now();
                     if !interrupted {
                         self.context_tokens = usage.total_input() + usage.output;
                     }
@@ -158,6 +172,10 @@ fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> R
     let cwd = std::env::temp_dir().join("wingsuit-claude-agent");
     std::fs::create_dir_all(&cwd).ok();
     let mut cmd = Command::new(binary);
+    // 5-minute prompt cache: writes are billed ~1.25x input instead of ~2x for
+    // the default 1-hour cache (measured 20-37% cheaper per turn). Idle
+    // sessions rotate instead of relying on a long-lived cache.
+    cmd.env("FORCE_PROMPT_CACHING_5M", "1");
     if let Some(e) = effort {
         cmd.args(["--effort", e]);
     }

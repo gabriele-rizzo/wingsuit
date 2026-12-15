@@ -45,10 +45,37 @@ enum Voice {
 }
 
 /// A request to the session actor.
+enum Req {
+    Turn(TurnRequest),
+    /// Start a fresh conversation (the runtime decides when, so it knows the
+    /// session has forgotten the screen).
+    Rotate(oneshot::Sender<()>),
+}
+
 struct TurnRequest {
     text: String,
     chunks: mpsc::UnboundedSender<String>,
     done: oneshot::Sender<Result<TurnResult>>,
+}
+
+/// Runtime-side view of the session's size and age, to decide rotation.
+struct SessionMeter {
+    context: u64,
+    last_turn: Option<Instant>,
+}
+
+impl SessionMeter {
+    /// Every turn re-reads the whole history from cache, so past ~16k tokens a
+    /// fresh session is cheaper; after ~4.5 min idle the 5-minute cache has
+    /// expired and the history would be rewritten anyway.
+    fn needs_rotation(&self) -> bool {
+        self.last_turn.is_some_and(|t| self.context > 16_000 || t.elapsed() > Duration::from_secs(270))
+    }
+
+    fn record(&mut self, u: &Usage) {
+        self.context = u.total_input() + u.output;
+        self.last_turn = Some(Instant::now());
+    }
 }
 
 const SESSION_RULES: &str = "
@@ -66,17 +93,22 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
     let binary = std::env::var_os("WINGSUIT_CLAUDE_PATH").map(PathBuf::from);
     let mut session = ClaudeSession::start(binary, &model, system, Some(agent.effort.clone())).await?;
     let interrupter = session.interrupter();
-    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<TurnRequest>();
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<Req>();
     tokio::spawn(async move {
         while let Some(req) = turn_rx.recv().await {
-            if session.needs_rotation() {
-                eprintln!("(session past {} tokens: starting a fresh one)", session.budget);
-                let _ = session.rotate().await;
+            match req {
+                Req::Turn(req) => {
+                    let r = session.turn(&req.text, req.chunks).await;
+                    let _ = req.done.send(r);
+                }
+                Req::Rotate(done) => {
+                    let _ = session.rotate().await;
+                    let _ = done.send(());
+                }
             }
-            let r = session.turn(&req.text, req.chunks).await;
-            let _ = req.done.send(r);
         }
     });
+    let mut meter = SessionMeter { context: 0, last_turn: None };
 
     // --- voice worker --------------------------------------------------------
     let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<Voice>();
@@ -152,6 +184,10 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
     let mut primed: Option<(WindowSnapshot, uiautomation::UIElement, Watcher)> = None;
     let mut prime_pending: Option<oneshot::Receiver<Result<TurnResult>>> = None;
     let mut session_total = Usage::default();
+    // The last screen the session has seen (rendered text), to skip resending it.
+    let mut session_screen: Option<String> = None;
+    // Priming waits for the first partial (skipped if the reflex layer will handle it).
+    let mut prime_due = false;
     // Voice events that arrived while a task was running (handled afterwards).
     let mut stash: std::collections::VecDeque<Voice> = std::collections::VecDeque::new();
 
@@ -167,38 +203,70 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
             Voice::End => break,
             Voice::SpeechStart => {
                 // Read the screen now and prime the session while the user talks.
-                let window = win::pick_window(&backend, target)?;
-                let snap = backend.snapshot(&window)?;
+                let window = match win::pick_window(&backend, target) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        eprintln!("\n(no target window: {e:#})");
+                        continue;
+                    }
+                };
+                let snap = match backend.snapshot(&window) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("\n(couldn't read the window: {e:#})");
+                        continue;
+                    }
+                };
                 if let Some(rect) = win::focused_rect(&snap.snapshot.root) {
                     look(rect);
                 }
                 let watcher = Watcher::start(&window).context("watching UI events")?;
-                if prime {
-                    let tree = snap.snapshot.render(RenderOptions::default());
-                    let (tx, _rx) = mpsc::unbounded_channel();
-                    let (done_tx, done_rx) = oneshot::channel();
-                    let text = format!("CONTEXT ONLY (the user is still speaking, don't act). Current snapshot:\n{tree}");
-                    let _ = turn_tx.send(TurnRequest { text, chunks: tx, done: done_tx });
-                    prime_pending = Some(done_rx);
-                }
+                prime_due = prime;
+                prime_pending = None;
                 primed = Some((snap, window, watcher));
             }
             Voice::Partial(text) => {
+                let Some((snap, _, _)) = &primed else { continue };
+                let reflex_plan = if agent.no_reflex { None } else { wingsuit_core::reflex::plan(&text, &snap.snapshot) };
                 // Preview: show where a simple command is going before it's final.
-                if let Some((snap, _, _)) = &primed
-                    && let Some(plan) = wingsuit_core::reflex::plan(&text, &snap.snapshot)
+                if let Some(plan) = &reflex_plan
                     && let Some(t) = plan.actions.first().and_then(|a| a.target())
                     && let Ok(r) = snap.snapshot.resolve(t)
                     && let Some(n) = snap.snapshot.find(r.id)
                 {
                     look(n.rect);
                 }
+                // Prime the session with the screen, unless the reflex layer will
+                // handle this command or the session already has this exact screen.
+                if prime_due && reflex_plan.is_none() {
+                    prime_due = false;
+                    if meter.needs_rotation() {
+                        let (d, w) = oneshot::channel();
+                        let _ = turn_tx.send(Req::Rotate(d));
+                        let _ = w.await;
+                        eprintln!("(fresh session: history was {} tokens)", meter.context);
+                        meter = SessionMeter { context: 0, last_turn: None };
+                        session_screen = None;
+                    }
+                    let tree = snap.snapshot.render(RenderOptions::default());
+                    if session_screen.as_deref() != Some(tree.as_str()) {
+                        let (tx, _rx) = mpsc::unbounded_channel();
+                        let (done_tx, done_rx) = oneshot::channel();
+                        let text = format!("CONTEXT ONLY (the user is still speaking, don't act). Current snapshot:\n{tree}");
+                        let _ = turn_tx.send(Req::Turn(TurnRequest { text, chunks: tx, done: done_tx }));
+                        prime_pending = Some(done_rx);
+                        session_screen = Some(tree);
+                    }
+                }
             }
             Voice::Final { text, speech_end } => {
                 let t0 = speech_end;
                 let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
                 eprintln!("\n[end+{:>4} ms] heard: \"{text}\"", ms(Instant::now()));
-                let Some((primed_snap, window, watcher)) = primed.take() else { continue };
+                let Some((primed_snap, window, watcher)) = primed.take() else {
+                    let _ = next_tx.send(());
+                    continue;
+                };
                 if text.trim().is_empty() {
                     let _ = next_tx.send(());
                     continue;
@@ -208,7 +276,14 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                 while watcher.rx.try_recv().is_ok() {
                     changed += 1;
                 }
-                let fresh = backend.snapshot(&window)?;
+                let fresh = match backend.snapshot(&window) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("(the window is gone: {e:#})");
+                        let _ = next_tx.send(());
+                        continue;
+                    }
+                };
 
                 // 1. Reflex layer: no model.
                 if !agent.no_reflex
@@ -220,8 +295,10 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                         if let Some(n) = id.and_then(|i| fresh.snapshot.find(i)) {
                             look(n.rect);
                         }
-                        if !agent.dry_run {
-                            backend.execute(&fresh, a, id)?;
+                        if !agent.dry_run
+                            && let Err(e) = backend.execute(&fresh, a, id)
+                        {
+                            eprintln!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
                         }
                     }
                     eprintln!("[end+{:>4} ms] done (0 tokens)", ms(Instant::now()));
@@ -235,16 +312,30 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                         Ok(Ok(r)) => {
                             eprintln!("[end+{:>4} ms] (primed: {})", ms(Instant::now()), r.usage);
                             session_total.add(&r.usage);
+                            meter.record(&r.usage);
                         }
                         _ => eprintln!("(priming failed)"),
                     }
                 }
-                let use_primed = prime && changed == 0;
-                let (snap, mut message) = if use_primed {
+                if prime_pending.is_none() && meter.needs_rotation() {
+                    let (d, w) = oneshot::channel();
+                    let _ = turn_tx.send(Req::Rotate(d));
+                    let _ = w.await;
+                    eprintln!("(fresh session: history was {} tokens)", meter.context);
+                    meter = SessionMeter { context: 0, last_turn: None };
+                    session_screen = None;
+                }
+                // Send the screen only if the session doesn't already have it.
+                let fresh_tree = fresh.snapshot.render(RenderOptions::default());
+                let primed_tree = primed_snap.snapshot.render(RenderOptions::default());
+                let (snap, mut message) = if changed == 0 && session_screen.as_deref() == Some(primed_tree.as_str()) {
                     (primed_snap, format!("Instruction: {text}\n(The screen is unchanged since the last snapshot.)"))
+                } else if session_screen.as_deref() == Some(fresh_tree.as_str()) {
+                    (fresh, format!("Instruction: {text}\n(The screen is unchanged since the last snapshot.)"))
                 } else {
-                    let tree = fresh.snapshot.render(RenderOptions::default());
-                    (fresh, format!("Instruction: {text}\nCurrent snapshot:\n{tree}"))
+                    let m = format!("Instruction: {text}\nCurrent snapshot:\n{fresh_tree}");
+                    session_screen = Some(fresh_tree);
+                    (fresh, m)
                 };
                 let mut first_token: Option<Instant> = None;
                 let mut first_action: Option<Instant> = None;
@@ -253,7 +344,7 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                 for step in 1..=agent.max_steps {
                     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
                     let (done_tx, done_rx) = oneshot::channel();
-                    let _ = turn_tx.send(TurnRequest { text: message.clone(), chunks: tx, done: done_tx });
+                    let _ = turn_tx.send(Req::Turn(TurnRequest { text: message.clone(), chunks: tx, done: done_tx }));
                     let mut pending = String::new();
                     let mut expectation: Option<String> = None;
                     let mut last_action: Option<Instant> = None;
@@ -342,9 +433,16 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                     if !pending.trim().is_empty() {
                         handle(pending.trim(), &mut done);
                     }
-                    let result = done_rx.await.context("session actor stopped")??;
+                    let result = match done_rx.await.context("session actor stopped")? {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
+                            break;
+                        }
+                    };
                     eprintln!("[end+{:>4} ms]   usage: {}", ms(Instant::now()), result.usage);
                     session_total.add(&result.usage);
+                    meter.record(&result.usage);
                     if result.interrupted || stash.iter().any(|v| matches!(v, Voice::SpeechStart)) {
                         eprintln!("[end+{:>4} ms]   interrupted", ms(Instant::now()));
                         break;
@@ -369,8 +467,17 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                     }
                     // Follow-up step with a fresh view.
                     let target_window = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, &window)).unwrap_or_else(|| window.clone());
-                    snap = backend.snapshot(&target_window)?;
+                    snap = match backend.snapshot(&target_window) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // The window closed (e.g. "close the calculator"): nothing left to check.
+                            eprintln!("[end+{:>4} ms]   the window closed: done", ms(Instant::now()));
+                            finished = true;
+                            break;
+                        }
+                    };
                     let tree = snap.snapshot.render(RenderOptions::default());
+                    session_screen = Some(tree.clone());
                     message = format!("Result of step {step}:\n{}\nCurrent snapshot:\n{tree}\nContinue the instruction, or reply done if it is complete.", log.join("\n"));
                 }
                 if let Some(o) = &overlay {

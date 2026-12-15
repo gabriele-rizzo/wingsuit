@@ -25,6 +25,7 @@ Rules:
 - Output the first action immediately. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
 - If an action opens a menu, dialog or new view, stop after it (without done). You will get a fresh snapshot.
 - If the snapshot shows the instruction is already complete, reply only: done <summary>
+- If your action closes the window (close, exit, quit), end with done <summary>: there will be nothing left to look at.
 - Never type into elements marked (secret); use say to ask the user.
 - If the task is impossible or unclear, use say to explain, then done.
 
