@@ -8,6 +8,7 @@
 pub mod config;
 pub mod events;
 pub mod prompt;
+pub mod wake;
 
 #[cfg(windows)]
 pub mod audio;

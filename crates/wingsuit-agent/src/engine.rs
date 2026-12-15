@@ -681,7 +681,10 @@ pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target,
     // Voice worker.
     let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<Voice>();
     let (next_tx, next_rx) = std::sync::mpsc::channel::<()>();
-    let mut pipeline = voice::pipeline(Mode::PushToTalk, 400, 300)?;
+    let wake_word = activation.wake_word && files.is_empty();
+    // With the wake word the mic is always analysed (voice activity
+    // detection); otherwise only while push-to-talk is held.
+    let mut pipeline = if wake_word { voice::pipeline(Mode::Vad, 400, 600)? } else { voice::pipeline(Mode::PushToTalk, 400, 300)? };
     std::thread::Builder::new().name("wingsuit-voice".into()).spawn(move || {
         let send = |v: Voice| {
             let _ = voice_tx.send(v);
@@ -715,16 +718,40 @@ pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target,
             send(Voice::End);
             return;
         };
-        log!("mic: {}. Hold Right Ctrl and talk; release to send. Ctrl+C to quit.", mic.device);
+        if wake_word {
+            log!("mic: {}. Say \"Hey Wingsuit…\" or hold the push-to-talk keys. Ctrl+C to quit.", mic.device);
+        } else {
+            log!("mic: {}. Hold the push-to-talk keys and talk; release to send. Ctrl+C to quit.", mic.device);
+        }
         let mut held = false;
+        // Wake word state: heard in the current utterance, or "Hey Wingsuit"
+        // said alone and we're waiting for the command.
+        let mut woke_now = false;
+        let mut awaiting_until: Option<Instant> = None;
         loop {
             let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
-            if wingsuit_windows::keys_down(&ptt_keys) {
-                held = true;
-                for e in pipeline.push(&chunk) {
-                    forward(e, &send);
+            let ptt = wingsuit_windows::keys_down(&ptt_keys);
+            if ptt || held {
+                if ptt {
+                    if !held {
+                        held = true;
+                        woke_now = false;
+                        if wake_word {
+                            // Start a fresh utterance for the push-to-talk turn.
+                            send(Voice::SpeechStart);
+                        }
+                    }
+                    for e in pipeline.push(&chunk) {
+                        match e {
+                            VoiceEvent::SpeechStart { .. } if !wake_word => send(Voice::SpeechStart),
+                            VoiceEvent::Partial { text, .. } => send(Voice::Partial(text)),
+                            VoiceEvent::Final { text, .. } if wake_word => send(Voice::Final { text, speech_end: Instant::now() }),
+                            _ => {}
+                        }
+                    }
+                    continue;
                 }
-            } else if held {
+                // Released: whatever was said is the command.
                 held = false;
                 let speech_end = Instant::now();
                 let text = match pipeline.end_turn() {
@@ -732,6 +759,56 @@ pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target,
                     _ => String::new(),
                 };
                 send(Voice::Final { text, speech_end });
+                continue;
+            }
+            if !wake_word {
+                continue;
+            }
+            if awaiting_until.is_some_and(|t| Instant::now() > t) {
+                awaiting_until = None;
+                emit(AgentEvent::Finished { finished: false, stopped: false });
+            }
+            for e in pipeline.push(&chunk) {
+                match e {
+                    VoiceEvent::SpeechStart { .. } => {
+                        if awaiting_until.is_some() {
+                            send(Voice::SpeechStart);
+                        }
+                    }
+                    VoiceEvent::Partial { text, .. } => {
+                        if !woke_now && awaiting_until.is_none() && crate::wake::strip_wake(&text).is_some() {
+                            woke_now = true;
+                            emit(AgentEvent::Woke);
+                            send(Voice::SpeechStart);
+                        }
+                        if woke_now || awaiting_until.is_some() {
+                            let rest = crate::wake::strip_wake(&text).unwrap_or(text);
+                            if !rest.is_empty() {
+                                send(Voice::Partial(rest));
+                            }
+                        }
+                    }
+                    VoiceEvent::Final { text, .. } => {
+                        let speech_end = Instant::now();
+                        let stripped = crate::wake::strip_wake(&text);
+                        if stripped.is_some() && !woke_now && awaiting_until.is_none() {
+                            emit(AgentEvent::Woke);
+                            send(Voice::SpeechStart);
+                        }
+                        if woke_now || stripped.is_some() || awaiting_until.is_some() {
+                            let command = stripped.unwrap_or(text);
+                            if command.trim().is_empty() {
+                                // "Hey Wingsuit" alone: listen for the command next.
+                                awaiting_until = Some(Instant::now() + Duration::from_secs(8));
+                            } else {
+                                awaiting_until = None;
+                                send(Voice::Final { text: command, speech_end });
+                            }
+                        }
+                        // Anything else is not for us and is dropped.
+                        woke_now = false;
+                    }
+                }
             }
         }
     })?;
