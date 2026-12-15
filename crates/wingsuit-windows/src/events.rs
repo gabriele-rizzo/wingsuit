@@ -41,7 +41,7 @@ fn label(el: &UIElement) -> String {
 
 impl Watcher {
     pub fn start(window: &UIElement) -> Result<Self> {
-        let automation = UIAutomation::new()?;
+        let automation = crate::new_automation()?;
         let (tx, rx) = channel::<UiEvent>();
         let pid = window.get_process_id().unwrap_or(0);
         // Apps often raise the same event several times in a row; forward a line

@@ -46,7 +46,7 @@ impl Backend {
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             );
         }
-        Ok(Self { automation: UIAutomation::new().context("initialising UI Automation")? })
+        Ok(Self { automation: new_automation().context("initialising UI Automation")? })
     }
 
     /// Top-level window whose title contains `needle` (case-insensitive).
@@ -191,6 +191,17 @@ impl Backend {
             Action::Done(text) => return Ok(Outcome::Done(text.clone())),
         }
         Ok(Outcome::Ok)
+    }
+}
+
+/// Create a UI Automation client. `UIAutomation::new` puts the calling thread's
+/// COM in multithreaded mode and fails if something else (e.g. an audio
+/// library) already chose single-threaded mode on this thread; COM is usable
+/// either way, so fall back to creating the client directly.
+pub fn new_automation() -> Result<UIAutomation> {
+    match UIAutomation::new() {
+        Ok(a) => Ok(a),
+        Err(_) => Ok(UIAutomation::new_direct()?),
     }
 }
 

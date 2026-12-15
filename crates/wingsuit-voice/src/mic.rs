@@ -1,8 +1,12 @@
 //! Microphone capture: default input device, mixed to mono, resampled to 16 kHz.
+//!
+//! Capture runs on its own thread. Audio backends initialise COM (Windows) on
+//! the thread that opens the device, in a mode that can clash with other
+//! libraries on that thread (UI Automation), so it never touches the caller's.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use anyhow::{Context, Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -12,11 +16,11 @@ use crate::SAMPLE_RATE;
 
 /// A running microphone. Samples arrive on `rx`; dropping it stops capture.
 pub struct Mic {
-    _stream: cpal::Stream,
     pub rx: Receiver<Vec<f32>>,
     pub device: String,
     pub native_rate: u32,
     glitches: Arc<AtomicUsize>,
+    _stop: Sender<()>,
 }
 
 impl Mic {
@@ -28,6 +32,29 @@ impl Mic {
 }
 
 pub fn start() -> Result<Mic> {
+    let (tx, rx) = channel::<Vec<f32>>();
+    let (stop_tx, stop_rx) = channel::<()>();
+    let (ready_tx, ready_rx) = channel::<Result<(String, u32)>>();
+    let glitches = Arc::new(AtomicUsize::new(0));
+    let g = glitches.clone();
+    std::thread::Builder::new().name("wingsuit-mic".into()).spawn(move || {
+        match open(tx, g) {
+            Ok((stream, name, rate)) => {
+                let _ = ready_tx.send(Ok((name, rate)));
+                // Keep the stream alive until the Mic is dropped.
+                let _ = stop_rx.recv();
+                drop(stream);
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        }
+    })?;
+    let (device, native_rate) = ready_rx.recv().context("microphone thread died")??;
+    Ok(Mic { rx, device, native_rate, glitches, _stop: stop_tx })
+}
+
+fn open(tx: Sender<Vec<f32>>, glitches: Arc<AtomicUsize>) -> Result<(cpal::Stream, String, u32)> {
     let host = cpal::default_host();
     let device = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
     let name = device.description().map(|d| d.to_string()).unwrap_or_else(|_| "default input".into());
@@ -35,7 +62,6 @@ pub fn start() -> Result<Mic> {
     let channels = supported.channels() as usize;
     let rate = supported.sample_rate();
     let config = supported.config();
-    let (tx, rx) = channel();
     let resampler = if rate as i32 == SAMPLE_RATE { None } else { LinearResampler::create(rate as i32, SAMPLE_RATE) };
 
     let mono = move |data: &[f32]| -> Vec<f32> {
@@ -45,12 +71,10 @@ pub fn start() -> Result<Mic> {
             None => m,
         }
     };
-    let glitches = Arc::new(AtomicUsize::new(0));
-    let g = glitches.clone();
     let err = move |e: cpal::Error| {
         if e.kind() == cpal::ErrorKind::Xrun {
             // Common on USB mics when the stream starts; audio keeps flowing.
-            g.fetch_add(1, Ordering::Relaxed);
+            glitches.fetch_add(1, Ordering::Relaxed);
         } else {
             eprintln!("microphone error: {e}");
         }
@@ -69,5 +93,5 @@ pub fn start() -> Result<Mic> {
         other => return Err(anyhow!("unsupported microphone sample format {other:?}")),
     };
     stream.play()?;
-    Ok(Mic { _stream: stream, rx, device: name, native_rate: rate, glitches })
+    Ok((stream, name, rate))
 }
