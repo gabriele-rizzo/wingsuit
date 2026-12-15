@@ -99,6 +99,15 @@ enum Command {
         #[command(flatten)]
         agent: AgentArgs,
     },
+    /// Type an instruction instead of speaking it (same engine as live:
+    /// reflex -> fast brain -> smart brain with vision).
+    Ask {
+        instruction: String,
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        agent: AgentArgs,
+    },
     /// Speech-to-text only: show partial/final transcripts with timings.
     Listen {
         /// Use a WAV file as the microphone (played in real time).
@@ -164,6 +173,15 @@ struct AgentArgs {
     /// Only use the reflex layer; never call the model (for testing).
     #[arg(long)]
     reflex_only: bool,
+    /// Model for hard tasks that need vision and exploration (live/ask).
+    #[arg(long, default_value = "sonnet")]
+    smart_model: String,
+    /// Reasoning effort for the smart model.
+    #[arg(long, default_value = "medium")]
+    smart_effort: String,
+    /// Maximum steps for the smart model on one instruction.
+    #[arg(long, default_value_t = 25)]
+    max_smart_steps: usize,
 }
 
 impl AgentArgs {
@@ -249,6 +267,7 @@ async fn main() -> Result<()> {
             let opts = win::RunOptions::from_args(&agent, None);
             win::run(&instruction, &target, provider, opts).await
         }
+        Command::Ask { instruction, target, agent } => runtime::ask(&instruction, &target, &agent).await,
         Command::Live { files, no_prime, oneshot, target, agent } => {
             if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
                 voice::live(files.into_iter().next(), &target, &agent).await
@@ -717,6 +736,9 @@ mod win {
                         Ok(Outcome::Say(t)) => {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
+                        }
+                        Ok(Outcome::Look | Outcome::Escalate) => {
+                            log.push(format!("step {step}: {line} (not supported in one-off mode)"));
                         }
                         Ok(Outcome::Expand(id)) => {
                             eprintln!("[{:>5} ms]   expand #{id} (shown in full next step)", ms(at));

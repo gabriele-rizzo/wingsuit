@@ -114,9 +114,25 @@ impl ClaudeSession {
     /// Send one message and stream the reply's text into `tx` until the turn
     /// ends. Returns usage; `interrupted` is set if the turn was cut short.
     pub async fn turn(&mut self, user: &str, tx: mpsc::UnboundedSender<String>) -> Result<TurnResult> {
+        self.turn_with_image(user, None, tx).await
+    }
+
+    /// Like [`ClaudeSession::turn`], optionally with a PNG screenshot attached.
+    pub async fn turn_with_image(&mut self, user: &str, png: Option<&[u8]>, tx: mpsc::UnboundedSender<String>) -> Result<TurnResult> {
         {
             let mut s = self.proc.stdin.lock().await;
-            let msg = json!({ "type": "user", "message": { "role": "user", "content": user } });
+            let content = match png {
+                Some(bytes) => {
+                    use base64::Engine;
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    json!([
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": data } },
+                        { "type": "text", "text": user },
+                    ])
+                }
+                None => json!(user),
+            };
+            let msg = json!({ "type": "user", "message": { "role": "user", "content": content } });
             s.write_all(format!("{msg}\n").as_bytes()).await.context("writing to claude")?;
             s.flush().await?;
         }

@@ -16,7 +16,7 @@
 use crate::action::{Action, Target};
 use crate::ui::{Snapshot, UiNode};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub actions: Vec<Action>,
     /// Human-readable summary, e.g. `click Button "Seven"`.

@@ -12,3 +12,4 @@ serde_json = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
 tokio = { workspace = true }
+base64 = "0.22"

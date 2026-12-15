@@ -18,6 +18,14 @@
 //! key ctrl+s               press a key combination
 //! wait 300                 pause, in milliseconds
 //! expand "Files"#12        show a collapsed list in full in the next snapshot
+//! look                     ask for a screenshot of the window next step
+//! click_at 412 230         pixel actions, in screenshot coordinates (vision):
+//! double_click_at 412 230  click, double click, right click, hover, drag from
+//! right_click_at 412 230   one point to another, scroll (positive = up), and
+//! hover 412 230            type into whatever has focus
+//! drag 100 200 300 200
+//! scroll 412 230 -3
+//! type_text hello
 //! say Saved.               message for the user
 //! expect Display is 56     text that will appear when the task worked; checked
 //!                          locally from live UI events instead of another model call
@@ -53,7 +61,7 @@ impl std::fmt::Display for Target {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Click(Target),
     DoubleClick(Target),
@@ -65,6 +73,19 @@ pub enum Action {
     Wait(u64),
     /// Show a collapsed container in full next time.
     Expand(Target),
+    /// Ask for a screenshot next step.
+    Look,
+    ClickAt(f32, f32),
+    DoubleClickAt(f32, f32),
+    RightClickAt(f32, f32),
+    Hover(f32, f32),
+    Drag(f32, f32, f32, f32),
+    /// Mouse wheel at a point: positive notches scroll up.
+    Scroll(f32, f32, i32),
+    /// Type into whatever has keyboard focus.
+    TypeText(String),
+    /// The fast model hands the task to the smart, vision-capable one.
+    Escalate,
     Say(String),
     /// Text that should appear on screen once the task succeeded.
     Expect(String),
@@ -94,7 +115,8 @@ pub enum ParseError {
 }
 
 const VERBS: &[&str] = &[
-    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand",
+    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
+    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate",
     "wait", "say", "expect", "done",
 ];
 
@@ -133,6 +155,37 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "right_click" | "rightclick" => Ok(Action::RightClick(target_only(rest)?)),
         "focus" => Ok(Action::Focus(target_only(rest)?)),
         "expand" => Ok(Action::Expand(target_only(rest)?)),
+        "look" | "screenshot" => Ok(Action::Look),
+        "escalate" => Ok(Action::Escalate),
+        "click_at" | "double_click_at" | "right_click_at" | "hover" => {
+            let n = numbers(rest);
+            let [x, y] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };
+            Ok(match verb {
+                "click_at" => Action::ClickAt(x, y),
+                "double_click_at" => Action::DoubleClickAt(x, y),
+                "right_click_at" => Action::RightClickAt(x, y),
+                _ => Action::Hover(x, y),
+            })
+        }
+        "drag" => {
+            let n = numbers(rest);
+            let [x1, y1, x2, y2] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };
+            Ok(Action::Drag(x1, y1, x2, y2))
+        }
+        "scroll" => {
+            // scroll 412 230 -3 | scroll 412 230 down 3
+            let down = rest.to_ascii_lowercase().contains("down");
+            let n = numbers(rest);
+            let (x, y, amount) = match n[..] {
+                [x, y, a] => (x, y, a as i32),
+                [x, y] => (x, y, 3),
+                _ => return Err(ParseError::MissingArg(verb.into())),
+            };
+            let amount = if down { -amount.abs() } else if rest.to_ascii_lowercase().contains("up") { amount.abs() } else { amount };
+            Ok(Action::Scroll(x, y, amount))
+        }
+        "type_text" if !rest.is_empty() => Ok(Action::TypeText(unquote(rest))),
+        "type_text" => Err(ParseError::MissingArg(verb.into())),
         "type" => target_and_text(rest).map(|(target, text)| Action::Type { target, text }),
         "set" => target_and_text(rest).map(|(target, text)| Action::Set { target, text }),
         "key" | "keys" | "press" => {
@@ -182,6 +235,14 @@ fn parse_target(s: &str) -> Option<(Target, &str)> {
         return None;
     }
     Some((t, rest.trim_start()))
+}
+
+/// Numbers in "412 230", "(412, 230)", "x=412 y=230".
+fn numbers(s: &str) -> Vec<f32> {
+    s.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .filter(|t| !t.is_empty() && t != &"-" && t != &".")
+        .filter_map(|t| t.parse().ok())
+        .collect()
 }
 
 fn unquote(s: &str) -> String {
@@ -236,6 +297,13 @@ mod tests {
         assert_eq!(p("wait 250ms"), Action::Wait(250));
         assert_eq!(p("done Saved."), Action::Done("Saved.".into()));
         assert_eq!(p("expect \"Display is 56\""), Action::Expect("Display is 56".into()));
+        assert_eq!(p("click_at 412 230"), Action::ClickAt(412.0, 230.0));
+        assert_eq!(p("click_at (412, 230)"), Action::ClickAt(412.0, 230.0));
+        assert_eq!(p("drag 10 20 300 400"), Action::Drag(10.0, 20.0, 300.0, 400.0));
+        assert_eq!(p("scroll 5 6 down 2"), Action::Scroll(5.0, 6.0, -2));
+        assert_eq!(p("scroll 5 6 -3"), Action::Scroll(5.0, 6.0, -3));
+        assert_eq!(p("type_text 7"), Action::TypeText("7".into()));
+        assert_eq!(p("look"), Action::Look);
     }
 
     #[test]

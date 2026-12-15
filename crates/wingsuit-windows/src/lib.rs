@@ -5,6 +5,7 @@
 
 pub mod events;
 pub mod overlay;
+pub mod vision;
 
 use std::time::Duration;
 
@@ -27,6 +28,10 @@ pub enum Outcome {
     Expect(String),
     /// Show this container in full in the next snapshot.
     Expand(usize),
+    /// Send a screenshot next step.
+    Look,
+    /// Hand the task to the smart model.
+    Escalate,
     Done(String),
 }
 
@@ -172,6 +177,16 @@ impl Backend {
     /// Run an action. `target` is the element id already resolved from the
     /// action's target (see [`wingsuit_core::Snapshot::resolve`]).
     pub fn execute(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>) -> Result<Outcome> {
+        self.execute_with(snap, action, target, None)
+    }
+
+    /// Like [`Backend::execute`], with the screenshot pixel actions refer to.
+    pub fn execute_with(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>, frame: Option<&vision::Frame>) -> Result<Outcome> {
+        let at = |x: f32, y: f32| -> Result<Point> {
+            let f = frame.ok_or_else(|| anyhow!("pixel actions need a screenshot: use look first"))?;
+            let (sx, sy) = f.to_screen(x, y);
+            Ok(Point::new(sx, sy))
+        };
         let el = || {
             let id = target.ok_or_else(|| anyhow!("action has no resolved target"))?;
             snap.elements.get(&id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
@@ -199,6 +214,27 @@ impl Backend {
             Action::Say(text) => return Ok(Outcome::Say(text.clone())),
             Action::Expect(text) => return Ok(Outcome::Expect(text.clone())),
             Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
+            Action::Look => return Ok(Outcome::Look),
+            Action::Escalate => return Ok(Outcome::Escalate),
+            Action::ClickAt(x, y) => {
+                let _ = snap.window.set_focus();
+                mouse().click(&at(*x, *y)?)?
+            }
+            Action::DoubleClickAt(x, y) => mouse().double_click(&at(*x, *y)?)?,
+            Action::RightClickAt(x, y) => mouse().right_click(&at(*x, *y)?)?,
+            Action::Hover(x, y) => mouse().move_to(&at(*x, *y)?)?,
+            Action::Drag(x1, y1, x2, y2) => {
+                let (a, b) = (at(*x1, *y1)?, at(*x2, *y2)?);
+                // A visible, stepped drag: many apps ignore instant jumps.
+                let m = Mouse::new().move_time(250).interval(30);
+                m.move_to(&a)?;
+                m.drag_to(uiautomation::inputs::MouseButton::LEFT, &b)?;
+            }
+            Action::Scroll(x, y, n) => {
+                let p = at(*x, *y)?;
+                vision::wheel(p.get_x(), p.get_y(), *n)?;
+            }
+            Action::TypeText(text) => Keyboard::default().send_text(text)?,
             Action::Done(text) => return Ok(Outcome::Done(text.clone())),
         }
         Ok(Outcome::Ok)
@@ -210,10 +246,23 @@ impl Backend {
 /// library) already chose single-threaded mode on this thread; COM is usable
 /// either way, so fall back to creating the client directly.
 pub fn new_automation() -> Result<UIAutomation> {
-    match UIAutomation::new() {
-        Ok(a) => Ok(a),
-        Err(_) => Ok(UIAutomation::new_direct()?),
+    let automation = match UIAutomation::new() {
+        Ok(a) => a,
+        Err(_) => UIAutomation::new_direct()?,
+    };
+    // Give up on unresponsive windows quickly. The defaults wait for minutes
+    // on apps that never answer (full-screen games, hung windows), which froze
+    // every snapshot of such a window.
+    use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomation2};
+    use windows::core::Interface;
+    if let Ok(a2) = automation.as_ref().cast::<IUIAutomation2>() {
+        unsafe {
+            let _ = a2.SetConnectionTimeout(2000);
+            let _ = a2.SetTransactionTimeout(3000);
+        }
     }
+    let _: &IUIAutomation = automation.as_ref();
+    Ok(automation)
 }
 
 /// Push-to-talk key (Right Ctrl) currently held. Polling avoids a keyboard hook.
