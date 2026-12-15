@@ -79,9 +79,15 @@ pub struct Activation {
 
 /// Windows virtual-key code for Right Ctrl.
 pub const VK_RCONTROL: u16 = 0xA3;
+/// Windows virtual-key code for Right Alt (Right Option on a Mac keyboard,
+/// which has no Right Ctrl).
+pub const VK_RMENU: u16 = 0xA5;
+
+/// The default push-to-talk key: Right Ctrl, or Right Option on macOS.
+pub const DEFAULT_PTT: u16 = if cfg!(target_os = "macos") { VK_RMENU } else { VK_RCONTROL };
 
 impl Default for Activation {
     fn default() -> Self {
-        Self { ptt_keys: vec![VK_RCONTROL], wake_word: false, prime: true }
+        Self { ptt_keys: vec![DEFAULT_PTT], wake_word: false, prime: true }
     }
 }

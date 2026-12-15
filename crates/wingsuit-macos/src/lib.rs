@@ -7,9 +7,16 @@
 
 #![cfg(target_os = "macos")]
 
+pub mod apps;
 pub mod ax;
+pub mod events;
 pub mod input;
 pub mod speech;
+pub mod overlay;
+pub mod stop;
+pub mod vision;
+
+pub use input::keys_down;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -44,6 +51,27 @@ impl Window {
     fn app(&self) -> AxElement {
         AxElement::application(self.pid)
     }
+
+    // The engine was written against UI Automation elements; these mirror
+    // the few calls it makes on a window.
+
+    pub fn get_name(&self) -> Result<String> {
+        self.el.string("AXTitle").ok_or_else(|| anyhow!("the window has no title"))
+    }
+
+    pub fn get_process_id(&self) -> Result<u32> {
+        Ok(self.pid as u32)
+    }
+
+    /// No window classes on macOS: the app's name instead.
+    pub fn get_classname(&self) -> Result<String> {
+        self.app().string("AXTitle").ok_or_else(|| anyhow!("unknown app"))
+    }
+}
+
+/// The default push-to-talk key (Right Option) is held.
+pub fn push_to_talk_down() -> bool {
+    input::key_held(0x3D)
 }
 
 /// A snapshot plus the live elements its ids point to.
@@ -269,7 +297,10 @@ impl Backend {
             (Some(Value::Point(p)), Some(Value::Size(s))) => Rect { left: p.x as i32, top: p.y as i32, right: (p.x + s.width) as i32, bottom: (p.y + s.height) as i32 },
             _ => Rect::default(),
         };
-        let mut walk = Walk { backend: self, pid: w.pid, elements: &mut elements, ids: &mut ids, window };
+        // The one element with keyboard focus (AXFocused is set loosely on
+        // containers, so it isn't trusted per element).
+        let focused = w.app().attr("AXFocusedUIElement").and_then(Value::element);
+        let mut walk = Walk { backend: self, pid: w.pid, elements: &mut elements, ids: &mut ids, window, focused };
         let mut root = walk.node(&w.el, 0, false).ok_or_else(|| anyhow!("the window is not readable (closed or not answering)"))?;
         if let Some(bar) = w.app().attr("AXMenuBar").and_then(Value::element)
             && let Some(menu) = walk.node(&bar, 1, true)
@@ -283,6 +314,29 @@ impl Backend {
     /// Run an action. `target` is the element id already resolved from the
     /// action's target (see [`wingsuit_core::Snapshot::resolve`]).
     pub fn execute(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>) -> Result<Outcome> {
+        self.execute_with(snap, action, target, None)
+    }
+
+    /// Like [`Backend::execute`], with the screenshot pixel actions refer to.
+    pub fn execute_with(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>, frame: Option<&vision::Frame>) -> Result<Outcome> {
+        if stop::requested() {
+            bail!("stopped by the user");
+        }
+        stop::agent_input(match action {
+            Action::Drag(..) => 1200,
+            _ => 400,
+        });
+        let r = self.execute_inner(snap, action, target, frame);
+        stop::agent_input(150);
+        r
+    }
+
+    fn execute_inner(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>, frame: Option<&vision::Frame>) -> Result<Outcome> {
+        let at = |x: f32, y: f32| -> Result<(f64, f64)> {
+            let f = frame.ok_or_else(|| anyhow!("pixel actions need a screenshot: use look first"))?;
+            let (sx, sy) = f.to_screen(x, y);
+            Ok((sx as f64, sy as f64))
+        };
         let el = || {
             let id = target.ok_or_else(|| anyhow!("action has no resolved target"))?;
             snap.elements.get(&id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
@@ -341,8 +395,29 @@ impl Backend {
             Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
             Action::Learn(t) => return Ok(Outcome::Learn(t.clone())),
             Action::Done(t) => return Ok(Outcome::Done(t.clone())),
-            Action::ClickAt(..) | Action::DoubleClickAt(..) | Action::RightClickAt(..) | Action::Hover(..) | Action::Drag(..) | Action::Scroll(..) => {
-                bail!("pixel actions aren't available on macOS yet")
+            Action::ClickAt(x, y) | Action::DoubleClickAt(x, y) | Action::RightClickAt(x, y) => {
+                let (px, py) = at(*x, *y)?;
+                self.ensure_front(&snap.window)?;
+                let (button, count) = match action {
+                    Action::DoubleClickAt(..) => (input::Button::Left, 2),
+                    Action::RightClickAt(..) => (input::Button::Right, 1),
+                    _ => (input::Button::Left, 1),
+                };
+                input::click(px, py, button, count)?;
+            }
+            Action::Hover(x, y) => {
+                let (px, py) = at(*x, *y)?;
+                input::move_to(px, py)?;
+            }
+            Action::Drag(x1, y1, x2, y2) => {
+                let (a, b) = (at(*x1, *y1)?, at(*x2, *y2)?);
+                self.ensure_front(&snap.window)?;
+                input::drag(a, b)?;
+            }
+            Action::Scroll(x, y, n) => {
+                let (px, py) = at(*x, *y)?;
+                self.ensure_front(&snap.window)?;
+                input::scroll(px, py, *n)?;
             }
         }
         Ok(Outcome::Ok)
@@ -382,6 +457,7 @@ struct Walk<'a> {
     elements: &'a mut HashMap<usize, AxElement>,
     ids: &'a mut HashMap<(i32, u64), usize>,
     window: Rect,
+    focused: Option<AxElement>,
 }
 
 impl Walk<'_> {
@@ -402,7 +478,8 @@ impl Walk<'_> {
         let pos = next();
         let size = next();
         let enabled = next().and_then(Value::bool).unwrap_or(true);
-        let focused = next().and_then(Value::bool).unwrap_or(false);
+        let _focused_attr = next();
+        let focused = self.focused.as_ref().is_some_and(|f| f == el);
         let children = next().map(Value::elements).unwrap_or_default();
         let placeholder = next().and_then(Value::str).unwrap_or_default();
         let selected = next().and_then(Value::bool).unwrap_or(false);
@@ -457,6 +534,7 @@ impl Walk<'_> {
             children: Vec::new(),
         };
         // In the menu bar: the bar's items, and the contents of an open menu.
+        let named_by_child = node.actionable && node.name.is_empty();
         let descend = !menu || ax_role == "AXMenuBar" || (ax_role == "AXMenuBarItem" && selected) || ax_role == "AXMenu" || (ax_role == "AXMenuItem" && selected);
         if descend {
             for c in &children {
@@ -464,6 +542,11 @@ impl Walk<'_> {
                     node.children.push(n);
                 }
             }
+        }
+        // Rows and cells keep their label in a child text ("Downloads" in
+        // Finder's sidebar): name the clickable item after it.
+        if named_by_child && let Some(t) = first_text(&node, 3) {
+            node.name = t;
         }
         Some(node)
     }
@@ -478,6 +561,18 @@ fn window_button(subrole: &str) -> &'static str {
         "AXFullScreenButton" => "Full screen",
         _ => "",
     }
+}
+
+fn first_text(n: &UiNode, depth: usize) -> Option<String> {
+    n.children.iter().find_map(|c| {
+        if c.role == "Text" && !c.name.trim().is_empty() {
+            Some(c.name.clone())
+        } else if depth > 0 {
+            first_text(c, depth - 1)
+        } else {
+            None
+        }
+    })
 }
 
 fn intersects(a: &Rect, b: &Rect) -> bool {

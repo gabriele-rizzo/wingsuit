@@ -15,10 +15,12 @@ pub mod route;
 pub mod wake;
 
 pub mod audio;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod engine;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod helpers;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod platform;
 
 pub use config::{Activation, AgentConfig, Target};
 pub use events::AgentEvent;

@@ -3,13 +3,13 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use wingsuit_windows::Backend;
+use crate::platform::Backend;
 
 use crate::config::Target;
 
 /// The target window: a title match, else the foreground window (after an
 /// optional delay to let the user switch to it).
-pub fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::UIElement> {
+pub fn pick_window(backend: &Backend, target: &Target) -> Result<crate::platform::Window> {
     if target.delay > 0 {
         eprintln!("Switch to the target window — using the foreground window in {}s…", target.delay);
         std::thread::sleep(std::time::Duration::from_secs(target.delay));
@@ -44,9 +44,9 @@ pub fn tree_contains(n: &wingsuit_core::UiNode, needle: &str) -> bool {
 pub fn verify(
     expect: &str,
     before: &wingsuit_core::Snapshot,
-    watcher: Option<&wingsuit_windows::events::Watcher>,
+    watcher: Option<&crate::platform::events::Watcher>,
     backend: &Backend,
-    window: &uiautomation::UIElement,
+    window: &crate::platform::Window,
     since: Instant,
 ) -> Option<String> {
     let needle = norm(expect);
@@ -146,7 +146,7 @@ fn app_words(text: &str) -> Vec<String> {
 
 /// If the instruction names an app that isn't the current window but is open
 /// (e.g. "open a new Chrome tab" while OpenCode is in front), that window.
-pub fn mentioned_window(text: &str, current_title: &str, windows: &[(String, uiautomation::UIElement)]) -> Option<uiautomation::UIElement> {
+pub fn mentioned_window(text: &str, current_title: &str, windows: &[(String, crate::platform::Window)]) -> Option<crate::platform::Window> {
     let current = current_title.to_lowercase();
     let words = app_words(text);
     let me = std::process::id();

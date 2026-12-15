@@ -11,13 +11,16 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod run;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use run::{EvalOptions, MemoryMode, run};
 
-/// The built-in suite (`evals/tasks.toml`).
+/// The built-in suite for this OS (`evals/tasks.toml`, `evals/tasks-macos.toml`).
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_SUITE: &str = include_str!("../../../../evals/tasks.toml");
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SUITE: &str = include_str!("../../../../evals/tasks-macos.toml");
 
 /// The spike's pass bar: median end of speech -> first action.
 pub const SPIKE_TARGET_MS: u64 = 1500;
@@ -51,6 +54,14 @@ pub struct Task {
     /// None of these may be visible afterwards.
     #[serde(default)]
     pub check_absent: Vec<String>,
+    /// Each must be the whole text of some element (a calculator result "50",
+    /// not the "250 ÷ 5" above it).
+    #[serde(default)]
+    pub check_exact: Vec<String>,
+    /// Each must be in the title of the front window (Finder's "Downloads",
+    /// not the sidebar item of the same name).
+    #[serde(default)]
+    pub check_title: Vec<String>,
     /// Window to check (title substring); defaults to `app`. The foreground
     /// window is always checked too.
     #[serde(default)]
@@ -76,8 +87,8 @@ impl Suite {
             if !seen.insert(t.id.as_str()) {
                 bail!("task id \"{}\" is used twice", t.id);
             }
-            if t.check.is_empty() && t.check_absent.is_empty() {
-                bail!("task \"{}\" has no check or check_absent: nothing would tell whether it worked", t.id);
+            if t.check.is_empty() && t.check_absent.is_empty() && t.check_exact.is_empty() && t.check_title.is_empty() {
+                bail!("task \"{}\" has no check: nothing would tell whether it worked", t.id);
             }
             for line in &t.setup {
                 match wingsuit_core::parse_line(line) {
@@ -218,7 +229,7 @@ pub fn summarize(results: &[RunResult], mode: &str) -> Summary {
         median_total_ms: median(&totals),
         input_tokens: counted.iter().map(|r| r.input_tokens).sum(),
         output_tokens: counted.iter().map(|r| r.output_tokens).sum(),
-        cost_usd: counted.iter().filter_map(|r| r.cost_usd).sum(),
+        cost_usd: counted.iter().filter_map(|r| r.cost_usd).fold(0.0, |a, c| a + c),
         by_path,
         spike_pass: (mode == "voice").then(|| median_first.is_some_and(|m| m < SPIKE_TARGET_MS)),
     }
@@ -267,7 +278,8 @@ pub fn render_summary(file: &EvalFile) -> String {
         let totals: Vec<u64> = counted.iter().map(|r| r.total_ms).collect();
         let steps: Vec<u64> = counted.iter().map(|r| (r.fast_steps + r.smart_steps) as u64).collect();
         let tokens: u64 = counted.iter().map(|r| r.input_tokens + r.output_tokens).sum::<u64>() / counted.len() as u64;
-        let cost: f64 = counted.iter().filter_map(|r| r.cost_usd).sum::<f64>() / counted.len() as f64;
+        // (fold from +0.0: an empty f64 sum is -0.0 and prints as "-0.0000")
+        let cost: f64 = counted.iter().filter_map(|r| r.cost_usd).fold(0.0, |a, c| a + c) / counted.len() as f64;
         s.push_str(&format!(
             "{:<22} {:>5} {:<7} {:>8} {:>8} {:>6} {:>8} {:>8.4}\n",
             short(&id, 22),
@@ -427,9 +439,11 @@ mod tests {
     }
 
     #[test]
-    fn built_in_suite_is_valid() {
-        let suite = Suite::parse(DEFAULT_SUITE).unwrap();
-        assert!(suite.tasks.len() >= 20, "the spike needs 20 tasks, got {}", suite.tasks.len());
+    fn built_in_suites_are_valid() {
+        for text in [include_str!("../../../../evals/tasks.toml"), include_str!("../../../../evals/tasks-macos.toml")] {
+            let suite = Suite::parse(text).unwrap();
+            assert!(suite.tasks.len() >= 20, "the spike needs 20 tasks, got {}", suite.tasks.len());
+        }
     }
 
     #[test]

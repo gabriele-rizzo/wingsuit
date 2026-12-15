@@ -9,7 +9,7 @@ license.workspace = true
 wingsuit-core = { path = "../wingsuit-core" }
 anyhow = { workspace = true }
 core-foundation = "0.10"
-core-graphics = { version = "0.24", features = ["elcapitan"] }
+core-graphics = { version = "0.24", features = ["elcapitan", "highsierra"] }
 libc = "0.2"
 # Speech-to-text with Apple's on-device recognizer (Speech framework).
 objc2 = "0.6"

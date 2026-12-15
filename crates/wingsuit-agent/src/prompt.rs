@@ -97,3 +97,10 @@ How to work:
 - When you had to figure something out, add one line before done: learn <short tip about how this app works> (e.g. "learn The sound toggle is the speaker icon top-right"). Skip it if it's obvious.
 - When the instruction is complete and you can see it in the screenshot, reply: done <summary>
 "##;
+
+/// What differs on this computer's OS, appended to both brains' prompts.
+pub const PLATFORM: &str = if cfg!(target_os = "macos") {
+    "\n\nThis computer runs macOS. Keyboard shortcuts use cmd: cmd+c, cmd+v, cmd+a, cmd+t (new tab), cmd+l (address bar), cmd+w, cmd+q, cmd+[ (back). Each app's menus are in the MenuBar under its window; open one by clicking it."
+} else {
+    ""
+};

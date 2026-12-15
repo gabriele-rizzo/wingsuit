@@ -36,9 +36,10 @@ use wingsuit_core::ui::{RenderOptions, label};
 use wingsuit_core::{Action, ParseError, Rect, parse_line};
 use wingsuit_providers::{ClaudeSession, Interrupter, TurnResult, Usage};
 use wingsuit_voice::{Mode, VoiceEvent};
-use wingsuit_windows::events::Watcher;
-use wingsuit_windows::vision::{self, Frame};
-use wingsuit_windows::{Backend, Outcome};
+use crate::platform::events::Watcher;
+use crate::platform::vision::{self, Frame};
+use crate::platform::Backend;
+use wingsuit_core::Outcome;
 
 use crate::config::{Activation, AgentConfig as AgentArgs, Target};
 use crate::events::{AgentEvent, emit};
@@ -278,7 +279,7 @@ pub(crate) struct Engine<'a> {
     /// Which window commands start in (the eval changes it per task).
     pub(crate) target: Target,
     pub(crate) backend: Backend,
-    pub(crate) overlay: Option<wingsuit_windows::overlay::Overlay>,
+    pub(crate) overlay: Option<crate::platform::overlay::Overlay>,
     fast: Brain,
     smart: Brain,
     total: Usage,
@@ -300,15 +301,15 @@ impl<'a> Engine<'a> {
 
     pub(crate) async fn start_with(agent: &'a AgentArgs, target: &'a Target, memory: crate::memory::Memory, interactive: bool) -> Result<Engine<'a>> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
-        let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await?;
+        let fast = Brain::start("fast", fast_model, format!("{}{}{SESSION_RULES}", prompt::SYSTEM, prompt::PLATFORM), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await?;
         // The smart brain starts fresh for every command (old screenshots would
         // be re-read on every step) and mid-command past 30k tokens; recent
         // commands are recapped in text instead.
-        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{SESSION_RULES}", prompt::SMART), Some(agent.smart_effort.clone()), 30_000, SMART_THINKING_CAP).await?;
+        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{}{SESSION_RULES}", prompt::SMART, prompt::PLATFORM), Some(agent.smart_effort.clone()), 30_000, SMART_THINKING_CAP).await?;
         let backend = Backend::new()?;
-        let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
+        let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
-        wingsuit_windows::stop::watch_keys();
+        crate::platform::stop::watch_keys();
         let router = match agent.route.clone().map(crate::route::Router::new).transpose() {
             Ok(r) => r.map(std::sync::Arc::new),
             Err(e) => {
@@ -337,7 +338,7 @@ impl<'a> Engine<'a> {
 
     /// Run remembered steps by element name, waiting (up to ~2.5 s each) for
     /// each element to appear. Pixel steps and risky clicks aren't replayed.
-    fn replay(&self, steps: &[String], window: &mut uiautomation::UIElement, t0: Instant, first_action: &mut Option<Instant>) -> std::result::Result<(), String> {
+    fn replay(&self, steps: &[String], window: &mut crate::platform::Window, t0: Instant, first_action: &mut Option<Instant>) -> std::result::Result<(), String> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         let actions: Vec<Action> = steps
             .iter()
@@ -350,7 +351,7 @@ impl<'a> Engine<'a> {
             return Err("it involves pixel positions".into());
         }
         for action in actions {
-            if wingsuit_windows::stop::requested() {
+            if crate::platform::stop::requested() {
                 return Err("stopped".into());
             }
             match &action {
@@ -395,7 +396,7 @@ impl<'a> Engine<'a> {
 
     /// App memory key: process name, plus the website for browsers (from the
     /// address bar).
-    fn app_key(&self, window: &uiautomation::UIElement, snap: &wingsuit_windows::WindowSnapshot) -> String {
+    fn app_key(&self, window: &crate::platform::Window, snap: &crate::platform::WindowSnapshot) -> String {
         let process = self.backend.process_name(window);
         fn find_address(n: &wingsuit_core::UiNode) -> Option<usize> {
             let name = n.name.to_lowercase();
@@ -410,7 +411,7 @@ impl<'a> Engine<'a> {
 
     /// Run a plan made without a model (reflex or decision model).
     /// Returns when the first action ran and whether all of them succeeded.
-    fn run_plan(&self, snap: &wingsuit_windows::WindowSnapshot, plan: &wingsuit_core::reflex::Plan, t0: Instant) -> (Option<Instant>, bool) {
+    fn run_plan(&self, snap: &crate::platform::WindowSnapshot, plan: &wingsuit_core::reflex::Plan, t0: Instant) -> (Option<Instant>, bool) {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         let mut first = None;
         let mut ok = true;
@@ -466,7 +467,7 @@ impl<'a> Engine<'a> {
             steps,
             ..Default::default()
         };
-        wingsuit_windows::stop::reset();
+        crate::platform::stop::reset();
         emit(AgentEvent::Working(text.to_string()));
         let mut window = win::pick_window(&self.backend, &self.target)?;
         // One scan of the open windows per command (it costs ~100-300 ms).
@@ -502,7 +503,7 @@ impl<'a> Engine<'a> {
         // 1b. "Open Chrome": launch the app directly, no model.
         if !self.agent.no_reflex
             && let Some(name) = win::app_launch_target(text)
-            && wingsuit_windows::apps::find(&name).is_some()
+            && crate::platform::apps::find(&name).is_some()
         {
             match self.backend.open_app(&name) {
                 Ok((app, w)) => {
@@ -600,7 +601,7 @@ impl<'a> Engine<'a> {
         // Did the last fast step get anything done?
         let mut fast_progress = true;
         loop {
-            if wingsuit_windows::stop::requested() {
+            if crate::platform::stop::requested() {
                 stopped = true;
                 break;
             }
@@ -759,7 +760,7 @@ impl<'a> Engine<'a> {
                         _ = tick => Some(TICK.into()),
                     },
                 };
-                if wingsuit_windows::stop::requested() && !interrupted {
+                if crate::platform::stop::requested() && !interrupted {
                     log!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
                     interrupted = true;
                     let brain = if smart { &self.smart } else { &self.fast };
@@ -880,7 +881,7 @@ impl<'a> Engine<'a> {
             if !smart {
                 fast_progress = step_log.iter().any(|l| l.ends_with("-> ok"));
             }
-            if wingsuit_windows::stop::requested() {
+            if crate::platform::stop::requested() {
                 stopped = true;
                 break;
             }
@@ -1076,10 +1077,10 @@ impl<'a> Engine<'a> {
         Ok(r)
     }
 
-    fn handle_line(&self, line: &str, snap: &wingsuit_windows::WindowSnapshot, frame: Option<&Frame>, t0: Instant, st: &mut StepState<'_>) {
+    fn handle_line(&self, line: &str, snap: &crate::platform::WindowSnapshot, frame: Option<&Frame>, t0: Instant, st: &mut StepState<'_>) {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         // After a pause point (confirmation or question) the rest of the reply waits.
-        if *st.halted || wingsuit_windows::stop::requested() {
+        if *st.halted || crate::platform::stop::requested() {
             return;
         }
         let Some(parsed) = parse_line(line) else { return };
@@ -1368,7 +1369,7 @@ pub async fn live_until(
                 return;
             }
             let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
-            let ptt = wingsuit_windows::keys_down(&ptt_keys);
+            let ptt = crate::platform::keys_down(&ptt_keys);
             if ptt || held {
                 if ptt {
                     if !held {

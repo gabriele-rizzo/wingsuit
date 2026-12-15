@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use wingsuit_core::ui::RenderOptions;
 use wingsuit_voice::{Mode, Pipeline, VoiceEvent};
-use wingsuit_windows::Backend;
+use crate::platform::Backend;
 
 use super::{EvalFile, Meta, RunResult, Suite, Task, render_compare, render_summary, summarize, utc_string};
 use crate::config::{AgentConfig, Target};
@@ -112,7 +112,9 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
         file.meta.smart_model,
         file.meta.memory
     );
-    eprintln!("This drives real apps on this PC (Calculator, Notepad, File Explorer, Settings, Edge). Don't touch the mouse; Esc stops the current task.\n");
+    let mut apps: Vec<&str> = suite.tasks.iter().filter_map(|t| t.app.as_deref()).collect();
+    apps.dedup();
+    eprintln!("This drives real apps on this computer ({}). Don't touch the mouse or keyboard; Esc stops the current task.\n", apps.join(", "));
 
     let start_target = Target::default();
     let mut engine = Engine::start_with(&agent, &start_target, memory, false).await?;
@@ -204,7 +206,7 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
             _ = tokio::time::sleep(timeout) => {
                 r.timed_out = true;
                 log!("   timed out after {} s: stopping", timeout.as_secs());
-                wingsuit_windows::stop::request();
+                crate::platform::stop::request();
                 match tokio::time::timeout(Duration::from_secs(20), &mut fut).await {
                     Ok(res) => res,
                     Err(_) => Err(anyhow::anyhow!("didn't stop within 20 s of the timeout")),
@@ -238,7 +240,10 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
     // 4. Check the screen (after a moment for the UI to settle).
     std::thread::sleep(Duration::from_millis(500));
     let (texts, screen) = visible(&engine.backend, task);
+    let front_title = engine.backend.foreground_window().ok().and_then(|w| w.get_name().ok()).map(|t| norm(&t)).unwrap_or_default();
     r.missing = task.check.iter().filter(|c| !texts.contains(&norm(c))).cloned().collect();
+    r.missing.extend(task.check_exact.iter().filter(|c| !texts.lines().any(|l| l == norm(c))).map(|c| format!("exactly \"{c}\"")));
+    r.missing.extend(task.check_title.iter().filter(|c| !front_title.contains(&norm(c))).map(|c| format!("title \"{c}\"")));
     r.unexpected = task.check_absent.iter().filter(|c| texts.contains(&norm(c))).cloned().collect();
     r.passed = r.error.is_none() && !r.timed_out && r.blocked.is_none() && r.missing.is_empty() && r.unexpected.is_empty();
     if !r.passed {
@@ -351,27 +356,39 @@ fn transcribe(p: &mut Pipeline, task: &Task, audio_dir: &Path) -> Result<(String
     Ok((text, speech_end))
 }
 
-/// Speak `text` into a WAV with Windows' built-in voice (System.Speech).
+/// Speak `text` into a WAV with the OS's built-in voice.
 fn synthesize(text: &str, path: &Path) -> Result<()> {
-    use std::os::windows::process::CommandExt;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let ps = format!(
-        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile('{}'); $s.Speak('{}'); $s.Dispose()",
-        path.display().to_string().replace('\'', "''"),
-        text.replace('\'', "''")
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .creation_flags(wingsuit_windows::apps::CREATE_NO_WINDOW)
-        .output()
-        .context("running PowerShell to synthesize speech")?;
+    let out = synth_command(text, path)?.output().context("starting speech synthesis")?;
     if !out.status.success() || !path.exists() {
         anyhow::bail!("speech synthesis failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     log!("   synthesized {}", path.display());
     Ok(())
+}
+
+/// Windows: System.Speech through PowerShell.
+#[cfg(windows)]
+fn synth_command(text: &str, path: &Path) -> Result<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let ps = format!(
+        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile('{}'); $s.Speak('{}'); $s.Dispose()",
+        path.display().to_string().replace('\'', "''"),
+        text.replace('\'', "''")
+    );
+    let mut c = std::process::Command::new("powershell");
+    c.args(["-NoProfile", "-NonInteractive", "-Command", &ps]).creation_flags(wingsuit_windows::apps::CREATE_NO_WINDOW);
+    Ok(c)
+}
+
+/// macOS: `say`, straight to 16 kHz WAV.
+#[cfg(target_os = "macos")]
+fn synth_command(text: &str, path: &Path) -> Result<std::process::Command> {
+    let mut c = std::process::Command::new("say");
+    c.args(["--file-format=WAVE", "--data-format=LEI16@16000", "-o"]).arg(path).arg(text);
+    Ok(c)
 }
 
 fn git_commit() -> Option<String> {

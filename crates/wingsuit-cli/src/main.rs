@@ -388,7 +388,19 @@ async fn main() -> Result<()> {
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
         Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
-        _ => anyhow::bail!("on macOS only tree, act, bench, listen and voice work so far"),
+        Command::Ask { instruction, target, agent } => wingsuit_agent::engine::ask(&instruction, &target.agent(), &agent.config()).await,
+        Command::Live { files, no_prime, oneshot, target, agent } => {
+            if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
+                anyhow::bail!("on macOS, live uses the claude-agent backend with a persistent session");
+            }
+            let activation = wingsuit_agent::Activation { prime: !no_prime, ..Default::default() };
+            eprintln!("Push-to-talk: hold Right Option.");
+            wingsuit_agent::engine::live(files, &activation, &target.agent(), &agent.config()).await
+        }
+        Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
+            eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
+        }
+        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, ask, live, eval, listen or voice"),
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -436,28 +448,7 @@ async fn main() -> Result<()> {
             }
         }
         Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
-            if !matches!(agent.provider, ProviderKind::ClaudeAgent) {
-                anyhow::bail!("eval runs the live engine, which uses the claude-agent backend (your Claude subscription)");
-            }
-            use wingsuit_agent::eval::{EvalOptions, MemoryMode};
-            let opts = EvalOptions {
-                tasks_file: tasks,
-                only,
-                tags: tag,
-                runs,
-                voice,
-                memory: match memory {
-                    EvalMemory::Off => MemoryMode::Off,
-                    EvalMemory::Fresh => MemoryMode::Fresh,
-                    EvalMemory::User => MemoryMode::User,
-                },
-                keep_session,
-                out_dir: out,
-                compare,
-                label,
-                list,
-            };
-            wingsuit_agent::eval::run(&opts, &agent.config()).await.map(|_| ())
+            eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
         Command::Listen { file, ptt, partial_ms, silence_ms, seconds, language } => {
             voice::listen(file, ptt, partial_ms, silence_ms, seconds, language.as_deref())
@@ -465,6 +456,48 @@ async fn main() -> Result<()> {
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
         Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
     }
+}
+
+
+/// `wingsuit eval` (Windows and macOS).
+#[cfg(any(windows, target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+async fn eval(
+    tasks: Option<std::path::PathBuf>,
+    only: Vec<String>,
+    tag: Vec<String>,
+    runs: usize,
+    voice: bool,
+    memory: EvalMemory,
+    keep_session: bool,
+    compare: Option<std::path::PathBuf>,
+    label: Option<String>,
+    out: std::path::PathBuf,
+    list: bool,
+    agent: AgentArgs,
+) -> Result<()> {
+    if !matches!(agent.provider, ProviderKind::ClaudeAgent) {
+        anyhow::bail!("eval runs the live engine, which uses the claude-agent backend (your Claude subscription)");
+    }
+    use wingsuit_agent::eval::{EvalOptions, MemoryMode};
+    let opts = EvalOptions {
+        tasks_file: tasks,
+        only,
+        tags: tag,
+        runs,
+        voice,
+        memory: match memory {
+            EvalMemory::Off => MemoryMode::Off,
+            EvalMemory::Fresh => MemoryMode::Fresh,
+            EvalMemory::User => MemoryMode::User,
+        },
+        keep_session,
+        out_dir: out,
+        compare,
+        label,
+        list,
+    };
+    wingsuit_agent::eval::run(&opts, &agent.config()).await.map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
@@ -1052,12 +1085,12 @@ mod voice {
     use super::*;
     use wingsuit_voice::{Mode, SAMPLE_RATE, VoiceEvent};
 
-    /// Push-to-talk key held? (Right Ctrl; not wired on macOS yet.)
+    /// Push-to-talk key held? (Right Ctrl on Windows, Right Option on macOS.)
     fn push_to_talk_down() -> bool {
         #[cfg(windows)]
         return wingsuit_windows::push_to_talk_down();
-        #[cfg(not(windows))]
-        return false;
+        #[cfg(target_os = "macos")]
+        return wingsuit_macos::push_to_talk_down();
     }
 
     /// macOS: nothing to download; ask for the permission and check the

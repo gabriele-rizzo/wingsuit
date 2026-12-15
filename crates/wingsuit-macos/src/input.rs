@@ -15,12 +15,14 @@ fn source() -> Result<CGEventSource> {
 /// id `pid` only (never to whatever else is in front). Windows-style names
 /// work too (`win`/`super` = Command, `alt` = Option).
 pub fn key_combo(pid: i32, keys: &[String]) -> Result<()> {
+    let keys = mac_shortcut(keys);
+    let keys = &keys[..];
     let mut flags = CGEventFlags::CGEventFlagNull;
     let mut main = None;
     for k in keys {
         match k.to_lowercase().as_str() {
             "cmd" | "command" | "win" | "windows" | "super" | "meta" => flags |= CGEventFlags::CGEventFlagCommand,
-            "ctrl" | "control" => flags |= CGEventFlags::CGEventFlagControl,
+            "control" | "ctrl" => flags |= CGEventFlags::CGEventFlagControl,
             "alt" | "option" | "opt" => flags |= CGEventFlags::CGEventFlagAlternate,
             "shift" => flags |= CGEventFlags::CGEventFlagShift,
             other => {
@@ -33,6 +35,32 @@ pub fn key_combo(pid: i32, keys: &[String]) -> Result<()> {
     }
     let code = main.ok_or_else(|| anyhow!("no key to press in {keys:?}"))?;
     press(pid, code, flags)
+}
+
+/// Windows shortcuts (what the reflex layer and many model replies use) ->
+/// their Mac equivalents: Ctrl becomes Command, Alt+Left/Right is Back and
+/// Forward, F5 reloads, Ctrl+Y redoes. Combos that already name Command are
+/// left alone (their Ctrl stays Control).
+pub fn mac_shortcut(keys: &[String]) -> Vec<String> {
+    let lower: Vec<String> = keys.iter().map(|k| k.to_lowercase()).collect();
+    let has = |k: &str| lower.iter().any(|x| x == k);
+    let s = |v: &[&str]| v.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    if has("cmd") || has("command") || has("super") || has("meta") {
+        return lower;
+    }
+    let combo: Vec<&str> = lower.iter().map(String::as_str).collect();
+    match combo.as_slice() {
+        ["alt", "left"] => return s(&["cmd", "["]),
+        ["alt", "right"] => return s(&["cmd", "]"]),
+        ["f5"] | ["ctrl", "r"] => return s(&["cmd", "r"]),
+        ["ctrl", "y"] => return s(&["cmd", "shift", "z"]),
+        ["alt", "f4"] => return s(&["cmd", "q"]),
+        ["alt", "tab"] => return s(&["cmd", "tab"]),
+        ["ctrl", "home"] => return s(&["cmd", "up"]),
+        ["ctrl", "end"] => return s(&["cmd", "down"]),
+        _ => {}
+    }
+    lower.into_iter().map(|k| if k == "ctrl" || k == "control" || k == "win" || k == "windows" { "cmd".to_string() } else { k }).collect()
 }
 
 fn press(pid: i32, code: u16, flags: CGEventFlags) -> Result<()> {
@@ -112,6 +140,73 @@ pub fn click(x: f64, y: f64, button: Button, count: i64) -> Result<()> {
     Ok(())
 }
 
+/// Mouse wheel at a point: positive notches scroll up.
+pub fn scroll(x: f64, y: f64, notches: i32) -> Result<()> {
+    use core_graphics::event::ScrollEventUnit;
+    move_to(x, y)?;
+    let e = CGEvent::new_scroll_event(source()?, ScrollEventUnit::LINE, 1, notches * 3, 0, 0).map_err(|_| anyhow!("can't create a scroll event"))?;
+    e.post(CGEventTapLocation::HID);
+    std::thread::sleep(Duration::from_millis(30));
+    Ok(())
+}
+
+/// Press at one point, move in steps (many apps ignore jumps), release at another.
+pub fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
+    let ev = |t: CGEventType, x: f64, y: f64| -> Result<()> {
+        let e = CGEvent::new_mouse_event(source()?, t, CGPoint::new(x, y), CGMouseButton::Left).map_err(|_| anyhow!("can't create a mouse event"))?;
+        e.post(CGEventTapLocation::HID);
+        Ok(())
+    };
+    move_to(from.0, from.1)?;
+    ev(CGEventType::LeftMouseDown, from.0, from.1)?;
+    let steps = 12;
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        ev(CGEventType::LeftMouseDragged, from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)?;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ev(CGEventType::LeftMouseUp, to.0, to.1)?;
+    Ok(())
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+}
+
+/// Whether a key (macOS key code) is held right now. Polling, no event tap.
+pub fn key_held(code: u16) -> bool {
+    // 1 = kCGEventSourceStateHIDSystemState: the hardware state.
+    unsafe { CGEventSourceKeyState(1, code) }
+}
+
+/// Windows virtual-key code (how push-to-talk shortcuts are stored) ->
+/// macOS key code. Win = Command, Alt = Option.
+pub fn vk_to_keycode(vk: u16) -> Option<u16> {
+    Some(match vk {
+        0xA0 | 0x10 => 0x38, // shift
+        0xA1 => 0x3C,
+        0xA2 | 0x11 => 0x3B, // control
+        0xA3 => 0x3E,
+        0xA4 | 0x12 => 0x3A, // option
+        0xA5 => 0x3D,
+        0x5B => 0x37, // command
+        0x5C => 0x36,
+        0x20 => 0x31,
+        0x1B => 0x35,
+        0x0D => KEY_RETURN,
+        0x09 => KEY_TAB,
+        0x70..=0x7B => keycode(&format!("f{}", vk - 0x6F))?,
+        0x30..=0x39 | 0x41..=0x5A => keycode(&char::from(vk as u8).to_string())?,
+        _ => return None,
+    })
+}
+
+/// All of these Windows virtual-key codes are held right now.
+pub fn keys_down(vks: &[u16]) -> bool {
+    !vks.is_empty() && vks.iter().all(|vk| vk_to_keycode(*vk).is_some_and(key_held))
+}
+
 pub fn move_to(x: f64, y: f64) -> Result<()> {
     let e = CGEvent::new_mouse_event(source()?, CGEventType::MouseMoved, CGPoint::new(x, y), CGMouseButton::Left)
         .map_err(|_| anyhow!("can't create a mouse event"))?;
@@ -165,6 +260,26 @@ pub fn keycode(name: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::keycode;
+
+    #[test]
+    fn windows_shortcuts_become_mac_ones() {
+        use super::mac_shortcut;
+        let v = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(mac_shortcut(&v(&["ctrl", "c"])), v(&["cmd", "c"]));
+        assert_eq!(mac_shortcut(&v(&["alt", "left"])), v(&["cmd", "["]));
+        assert_eq!(mac_shortcut(&v(&["f5"])), v(&["cmd", "r"]));
+        assert_eq!(mac_shortcut(&v(&["cmd", "ctrl", "f"])), v(&["cmd", "ctrl", "f"]));
+        assert_eq!(mac_shortcut(&v(&["enter"])), v(&["enter"]));
+    }
+
+    #[test]
+    fn push_to_talk_keys_map() {
+        use super::vk_to_keycode;
+        assert_eq!(vk_to_keycode(0xA5), Some(0x3D)); // right option
+        assert_eq!(vk_to_keycode(0x41), keycode("a"));
+        assert_eq!(vk_to_keycode(0x73), keycode("f4"));
+        assert_eq!(vk_to_keycode(0xFF), None);
+    }
 
     #[test]
     fn key_names() {
