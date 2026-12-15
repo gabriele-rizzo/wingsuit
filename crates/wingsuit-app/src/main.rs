@@ -516,7 +516,11 @@ impl MainView {
                                 toggle_pause(cx);
                                 cx.notify();
                             })))
-                            .child(Button::new("onboard").label("Setup again").on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(0), cx)))),
+                            .child(Button::new("onboard").label("Setup again").on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(0), cx))))
+                            .child(Button::new("openlog").label("Open log").on_click(cx.listener(|_, _, _, _| {
+                                use std::os::windows::process::CommandExt;
+                                let _ = std::process::Command::new("notepad.exe").arg(service::log_path()).creation_flags(0x0800_0000).spawn();
+                            }))),
                     ),
             )
             .child(card().child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Status")).child(self.status_view(&status)))

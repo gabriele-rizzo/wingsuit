@@ -9327,6 +9327,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "png",
+ "serde_json",
  "uiautomation",
  "windows 0.101.0",
  "wingsuit-core",

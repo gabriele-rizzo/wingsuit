@@ -709,7 +709,7 @@ mod win {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
                         }
-                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_)) => {
+                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_) | Outcome::OpenApp(_) | Outcome::SwitchTo(_)) => {
                             log.push(format!("step {step}: {line} (not supported in one-off mode)"));
                         }
                         Ok(Outcome::Expand(id)) => {

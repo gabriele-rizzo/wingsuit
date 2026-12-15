@@ -177,9 +177,21 @@ impl<'a> Engine<'a> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         wingsuit_windows::stop::reset();
         emit(AgentEvent::Working(text.to_string()));
-        let window = win::pick_window(&self.backend, self.target)?;
+        let mut window = win::pick_window(&self.backend, self.target)?;
+        // "Open a new Chrome tab" while another app is in front: go to Chrome first.
+        if self.target.window.is_none() {
+            let current = window.get_name().unwrap_or_default();
+            if let Ok(wins) = self.backend.top_level_windows()
+                && let Some(w) = win::mentioned_window(text, &current, &wins)
+                && self.backend.activate(&w).is_ok()
+            {
+                log!("[end+{:>4} ms] switched to \"{}\" (named in the instruction)", ms(Instant::now()), w.get_name().unwrap_or_default());
+                window = w;
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
         let mut snap = self.backend.snapshot(&window)?;
-        let watcher = Watcher::start(&window).ok();
+        let mut watcher = Watcher::start(&window).ok();
 
         // 1. Reflex layer.
         if !self.agent.no_reflex
@@ -202,10 +214,34 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
 
+        // 1b. "Open Chrome": launch the app directly, no model.
+        if !self.agent.no_reflex
+            && let Some(name) = win::app_launch_target(text)
+            && wingsuit_windows::apps::find(&name).is_some()
+        {
+            match self.backend.open_app(&name) {
+                Ok((app, w)) => {
+                    log!("[end+{:>4} ms] reflex: opened {app} (no model)", ms(Instant::now()));
+                    emit(AgentEvent::Acting(format!("opened {app}")));
+                    if let Ok(s) = self.backend.snapshot(&w)
+                        && let Some(r) = win::focused_rect(&s.snapshot.root)
+                    {
+                        self.look(r);
+                    }
+                    emit(AgentEvent::Finished { finished: true, stopped: false });
+                    return Ok(());
+                }
+                Err(e) => log!("[end+{:>4} ms] couldn't open {name}: {e:#}", ms(Instant::now())),
+            }
+        }
+
         // 2. Fast brain, then the smart one if needed. A window whose main
         // area is blank to the accessibility tree (canvas, game, 3D view) goes
         // straight to the smart brain.
-        let mut smart = blank_main_area(&snap.snapshot);
+        // (Not for browsers/Electron apps: their own controls are readable, so the
+        // fast brain tries first and escalates by itself if the page needs vision.)
+        let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
+        let mut smart = !chromium && blank_main_area(&snap.snapshot);
         if smart {
             log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
         }
@@ -255,6 +291,12 @@ impl<'a> Engine<'a> {
                 let mut m = String::new();
                 if first_for_brain {
                     m.push_str(&format!("Instruction: {text}\n"));
+                    let others: Vec<String> = self.backend.window_titles().into_iter().filter(|t| t != &snap.snapshot.window_title).take(15).collect();
+                    m.push_str(&format!(
+                        "You are in the window \"{}\". Other open windows: {}. To use another app: switch_to \"<window title>\" or open_app <app name>.\n",
+                        snap.snapshot.window_title,
+                        if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
+                    ));
                     if smart && !history.is_empty() {
                         m.push_str(&format!("A quicker assistant already tried (without seeing the screen):\n{}\n", history.join("\n")));
                     }
@@ -303,6 +345,8 @@ impl<'a> Engine<'a> {
             let mut pending_confirm: Option<(Action, Option<usize>, String)> = None;
             let mut question: Option<String> = None;
             let mut halted = false;
+            // (open a new app?, name or window title)
+            let mut switch: Option<(bool, String)> = None;
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = match voice.as_mut() {
@@ -362,6 +406,7 @@ impl<'a> Engine<'a> {
                         pending_confirm: &mut pending_confirm,
                         question: &mut question,
                         halted: &mut halted,
+                        switch: &mut switch,
                     });
                 }
             }
@@ -379,6 +424,7 @@ impl<'a> Engine<'a> {
                     pending_confirm: &mut pending_confirm,
                     question: &mut question,
                     halted: &mut halted,
+                    switch: &mut switch,
                 });
             }
             let result = match done_rx.await.context("session stopped")? {
@@ -428,6 +474,27 @@ impl<'a> Engine<'a> {
                 } else {
                     log!("  cancelled ({})", answer.unwrap_or_else(|| "no answer".into()));
                     break;
+                }
+            }
+            // Another app: launch it or bring it forward, then continue there.
+            if let Some((open, name)) = switch.take() {
+                let r = if open { self.backend.open_app(&name).map(|(_, w)| w) } else { self.backend.switch_to(&name) };
+                match r {
+                    Ok(w) => {
+                        let title = w.get_name().unwrap_or_default();
+                        log!("[end+{:>4} ms]   > {} {name} -> now in \"{title}\"", ms(Instant::now()), if open { "opened" } else { "switched to" });
+                        emit(AgentEvent::Acting(format!("{} {name}", if open { "opened" } else { "switched to" })));
+                        first_action.get_or_insert(Instant::now());
+                        step_log.push(format!("{} {name}: now in the window \"{title}\"", if open { "opened" } else { "switched to" }));
+                        window = w;
+                        watcher = Watcher::start(&window).ok();
+                        // The new window may be a fresh screen for this brain.
+                        if smart { self.smart.screen = None } else { self.fast.screen = None }
+                    }
+                    Err(e) => {
+                        log!("[end+{:>4} ms]   x {name}: {e:#}", ms(Instant::now()));
+                        step_log.push(format!("{name} -> FAILED: {e:#}"));
+                    }
                 }
             }
             // The model asked something: get the answer and keep going.
@@ -557,6 +624,8 @@ impl<'a> Engine<'a> {
                 Action::Escalate => Outcome::Escalate,
                 Action::Look => Outcome::Look,
                 Action::Ask(q) => Outcome::Ask(q.clone()),
+                Action::OpenApp(n) => Outcome::OpenApp(n.clone()),
+                Action::SwitchTo(q) => Outcome::SwitchTo(q.clone()),
                 _ => Outcome::Ok,
             })
         } else {
@@ -581,6 +650,14 @@ impl<'a> Engine<'a> {
             Ok(Outcome::Escalate) => *st.escalate = true,
             Ok(Outcome::Ask(q)) => {
                 *st.question = Some(q);
+                *st.halted = true;
+            }
+            Ok(Outcome::OpenApp(n)) => {
+                *st.switch = Some((true, n));
+                *st.halted = true;
+            }
+            Ok(Outcome::SwitchTo(q)) => {
+                *st.switch = Some((false, q));
                 *st.halted = true;
             }
             Ok(Outcome::Say(t)) => {
@@ -611,6 +688,7 @@ struct StepState<'s> {
     pending_confirm: &'s mut Option<(Action, Option<usize>, String)>,
     question: &'s mut Option<String>,
     halted: &'s mut bool,
+    switch: &'s mut Option<(bool, String)>,
 }
 
 /// Wait for the user's answer: the next spoken utterance in live mode, or a

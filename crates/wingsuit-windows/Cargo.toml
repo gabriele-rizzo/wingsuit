@@ -10,6 +10,7 @@ wingsuit-core = { path = "../wingsuit-core" }
 anyhow = { workspace = true }
 uiautomation = { workspace = true }
 png = "0.18"
+serde_json = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

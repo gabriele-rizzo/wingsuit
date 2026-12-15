@@ -20,7 +20,7 @@ pub fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::U
             backend.activate(&w)?;
             Ok(w)
         }
-        None => backend.foreground_window(),
+        None => backend.target_window(),
     }
 }
 
@@ -95,3 +95,97 @@ pub fn short(s: &str, n: usize) -> String {
 
 #[allow(dead_code)]
 fn _instant(_: Instant) {}
+
+/// "open chrome", "launch spotify", "apri calcolatrice": the app name, if the
+/// whole utterance is just a request to open an app.
+pub fn app_launch_target(text: &str) -> Option<String> {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let fillers = ["can", "you", "could", "would", "please", "hey", "ok", "okay", "just", "puoi", "potresti", "per", "favore", "mi", "for", "me"];
+    let mut i = 0;
+    while i < words.len() && fillers.contains(&words[i].as_str()) {
+        i += 1;
+    }
+    let verbs = ["open", "launch", "start", "run", "apri", "avvia", "lancia", "esegui"];
+    if i >= words.len() || !verbs.contains(&words[i].as_str()) {
+        return None;
+    }
+    i += 1;
+    let articles = ["the", "a", "an", "app", "il", "lo", "la", "l", "un", "una", "l'app", "app"];
+    while i < words.len() && articles.contains(&words[i].as_str()) {
+        i += 1;
+    }
+    let mut rest: Vec<&str> = words[i..].iter().map(String::as_str).collect();
+    while rest.last().is_some_and(|w| fillers.contains(w) || *w == "app") {
+        rest.pop();
+    }
+    // Only a plain name: anything more ("a new chrome tab", "chrome and…") is for the model.
+    let stop = ["and", "then", "e", "poi", "new", "nuova", "nuovo", "tab", "scheda", "in", "with", "con", "on", "su"];
+    if rest.is_empty() || rest.len() > 3 || rest.iter().any(|w| stop.contains(w)) {
+        return None;
+    }
+    Some(rest.join(" "))
+}
+
+/// Words from the instruction that could name an app ("chrome", "whatsapp").
+fn app_words(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "open", "close", "new", "tab", "tabs", "window", "page", "file", "click", "press", "type", "the", "and", "with", "for", "this",
+        "that", "please", "could", "would", "can", "you", "into", "from", "then", "there", "here", "what", "make", "show", "find",
+        "message", "chat", "first", "last", "next", "apri", "chiudi", "nuova", "nuovo", "scheda", "finestra", "pagina", "questo",
+        "questa", "poi", "dove", "cosa", "mostra", "trova",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.len() >= 4 && !STOP.contains(&w.as_str()))
+        .collect()
+}
+
+/// If the instruction names an app that isn't the current window but is open
+/// (e.g. "open a new Chrome tab" while OpenCode is in front), that window.
+pub fn mentioned_window(text: &str, current_title: &str, windows: &[(String, uiautomation::UIElement)]) -> Option<uiautomation::UIElement> {
+    let current = current_title.to_lowercase();
+    let words = app_words(text);
+    let me = std::process::id();
+    for w in &words {
+        if current.contains(w.as_str()) {
+            return None; // already in the app the user means
+        }
+    }
+    for (title, el) in windows {
+        if el.get_process_id().unwrap_or(me) == me {
+            continue;
+        }
+        let t = title.to_lowercase();
+        let title_words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
+        if words.iter().any(|w| title_words.contains(&w.as_str())) {
+            return Some(el.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_launch_target as t;
+
+    #[test]
+    fn app_words_skip_generic_ones() {
+        assert_eq!(super::app_words("can you open a new Chrome tab?"), vec!["chrome"]);
+        assert_eq!(super::app_words("apri la chat su WhatsApp"), vec!["whatsapp"]);
+    }
+
+    #[test]
+    fn app_launch_phrases() {
+        assert_eq!(t("Open Chrome.").as_deref(), Some("chrome"));
+        assert_eq!(t("can you open the calculator please").as_deref(), Some("calculator"));
+        assert_eq!(t("apri la calcolatrice").as_deref(), Some("calcolatrice"));
+        assert_eq!(t("launch Visual Studio Code").as_deref(), Some("visual studio code"));
+        assert!(t("can you open a new Chrome tab?").is_none());
+        assert!(t("open chrome and go to youtube").is_none());
+        assert!(t("click open").is_none());
+    }
+}

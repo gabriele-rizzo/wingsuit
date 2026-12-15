@@ -88,6 +88,10 @@ pub enum Action {
     Escalate,
     /// Ask the user a question and continue with their answer.
     Ask(String),
+    /// Launch an app by name and continue in its window.
+    OpenApp(String),
+    /// Bring an open window to the front and continue there.
+    SwitchTo(String),
     Say(String),
     /// Text that should appear on screen once the task succeeded.
     Expect(String),
@@ -118,7 +122,7 @@ pub enum ParseError {
 
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
-    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask",
+    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to",
     "wait", "say", "expect", "done",
 ];
 
@@ -176,6 +180,9 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "escalate" => Ok(Action::Escalate),
         "ask" if !rest.is_empty() => Ok(Action::Ask(unquote(rest))),
         "ask" => Err(ParseError::MissingArg(verb.into())),
+        "open_app" if !rest.is_empty() => Ok(Action::OpenApp(unquote(rest))),
+        "switch_to" if !rest.is_empty() => Ok(Action::SwitchTo(unquote(rest))),
+        "open_app" | "switch_to" => Err(ParseError::MissingArg(verb.into())),
         "click_at" | "double_click_at" | "right_click_at" | "hover" => {
             let n = numbers(rest);
             let [x, y] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };
@@ -329,6 +336,8 @@ mod tests {
         assert_eq!(p("<invoke name=\"key\">8</invoke>"), Action::Key(vec!["8".into()]));
         assert!(parse_line("</invoke>").is_none());
         assert_eq!(p("ask Which chat?"), Action::Ask("Which chat?".into()));
+        assert_eq!(p("open_app Google Chrome"), Action::OpenApp("Google Chrome".into()));
+        assert_eq!(p("switch_to \"WhatsApp - Google Chrome\""), Action::SwitchTo("WhatsApp - Google Chrome".into()));
     }
 
     #[test]

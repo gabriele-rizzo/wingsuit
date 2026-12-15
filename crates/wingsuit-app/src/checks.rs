@@ -16,7 +16,9 @@ pub enum Claude {
 /// Is the official Claude Code installed and signed in? (Only reads the
 /// sign-in state; Wingsuit never touches credentials.)
 pub fn check_claude() -> Claude {
-    let run = |args: &[&str]| std::process::Command::new("claude").args(args).output().ok();
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: no console flashing up from the desktop app.
+    let run = |args: &[&str]| std::process::Command::new("claude").args(args).creation_flags(0x0800_0000).output().ok();
     let Some(v) = run(&["--version"]).filter(|o| o.status.success()) else { return Claude::Missing };
     let version = String::from_utf8_lossy(&v.stdout).trim().to_string();
     let status = run(&["auth", "status"]).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();

@@ -45,6 +45,30 @@ impl Default for Status {
     }
 }
 
+/// %APPDATA%\wingsuit\wingsuit.log
+pub fn log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("wingsuit").join("wingsuit.log")
+}
+
+/// Append a line to the log file (trimmed to the last ~1 MB past 2 MB).
+fn append_log(line: &str) {
+    use std::io::Write;
+    let p = log_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if std::fs::metadata(&p).map(|m| m.len() > 2_000_000).unwrap_or(false)
+        && let Ok(all) = std::fs::read(&p)
+    {
+        let _ = std::fs::write(&p, &all[all.len() - 1_000_000..]);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(f, "[{secs}] {line}");
+    }
+}
+
 pub struct Service {
     pub status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
@@ -162,6 +186,7 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                         None
                     }
                     AgentEvent::Log(line) => {
+                        append_log(line.trim());
                         s.log.push_back(line.trim().to_string());
                         None
                     }
@@ -176,8 +201,12 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                 }
             }
         });
+        append_log(&format!("listening (wake word: {}, push-to-talk keys: {:?})", activation.wake_word, activation.ptt_keys));
+        // Warm the Start-menu app list so "open Chrome" is instant.
+        std::thread::spawn(wingsuit_windows::apps::refresh);
         let r = wingsuit_agent::engine::live_until(Vec::new(), &activation, &Target::default(), &agent, stop).await;
         if let Err(e) = r {
+            append_log(&format!("error: {e:#}"));
             status.lock().unwrap().error = Some(format!("{e:#}"));
         }
         events.abort();

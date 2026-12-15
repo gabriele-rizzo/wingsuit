@@ -3,6 +3,7 @@
 
 #![cfg(windows)]
 
+pub mod apps;
 pub mod events;
 pub mod glow;
 pub mod overlay;
@@ -36,6 +37,10 @@ pub enum Outcome {
     Escalate,
     /// Ask the user and continue with the answer.
     Ask(String),
+    /// Launch this app; the engine continues in its window.
+    OpenApp(String),
+    /// Switch to this window; the engine continues there.
+    SwitchTo(String),
     Done(String),
 }
 
@@ -97,6 +102,68 @@ impl Backend {
             child = walker.get_next_sibling(&el).ok();
         }
         Ok(out)
+    }
+
+    /// The window to act on: the foreground one, unless that's Wingsuit's own
+    /// window (the user just opened it), then the next one in z-order.
+    pub fn target_window(&self) -> Result<UIElement> {
+        let me = std::process::id();
+        let fg = self.foreground_window()?;
+        if fg.get_process_id().unwrap_or(0) != me {
+            return Ok(fg);
+        }
+        self.top_level_windows()?
+            .into_iter()
+            .map(|(_, el)| el)
+            .find(|el| el.get_process_id().unwrap_or(me) != me && !matches!(el.get_classname().unwrap_or_default().as_str(), "Shell_TrayWnd" | "Progman"))
+            .ok_or_else(|| anyhow!("no other window to act on"))
+    }
+
+    /// Titles of the open app windows (for the model's context).
+    pub fn window_titles(&self) -> Vec<String> {
+        let me = std::process::id();
+        self.top_level_windows()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, el)| el.get_process_id().unwrap_or(me) != me && !matches!(el.get_classname().unwrap_or_default().as_str(), "Shell_TrayWnd" | "Progman"))
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// Bring the open window best matching `query` to the front.
+    pub fn switch_to(&self, query: &str) -> Result<UIElement> {
+        let q = query.trim().trim_matches('"').to_lowercase();
+        let wins = self.top_level_windows()?;
+        let me = std::process::id();
+        let found = wins
+            .iter()
+            .filter(|(_, el)| el.get_process_id().unwrap_or(me) != me)
+            .find(|(t, _)| t.to_lowercase() == q)
+            .or_else(|| wins.iter().filter(|(_, el)| el.get_process_id().unwrap_or(me) != me).find(|(t, _)| t.to_lowercase().contains(&q)))
+            .map(|(_, el)| el.clone())
+            .ok_or_else(|| anyhow!("no open window matches \"{query}\""))?;
+        self.activate(&found)?;
+        Ok(found)
+    }
+
+    /// Launch an app by name and return its window once it appears (up to ~6 s).
+    pub fn open_app(&self, name: &str) -> Result<(String, UIElement)> {
+        let app = apps::find(name).ok_or_else(|| anyhow!("no app called \"{name}\" in the Start menu"))?;
+        let before = self.foreground_window().ok().and_then(|w| w.get_native_window_handle().ok()).map(isize::from);
+        apps::launch(&app)?;
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            std::thread::sleep(Duration::from_millis(150));
+            if let Ok(fg) = self.foreground_window() {
+                let h = fg.get_native_window_handle().ok().map(isize::from);
+                if h != before && fg.get_process_id().unwrap_or(0) != std::process::id() && !fg.get_name().unwrap_or_default().is_empty() {
+                    // Give the window a moment to build its UI.
+                    std::thread::sleep(Duration::from_millis(300));
+                    return Ok((app.name, fg));
+                }
+            }
+        }
+        Err(anyhow!("{} started but no window appeared", app.name))
     }
 
     pub fn foreground_window(&self) -> Result<UIElement> {
@@ -244,6 +311,8 @@ impl Backend {
             Action::Look => return Ok(Outcome::Look),
             Action::Escalate => return Ok(Outcome::Escalate),
             Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
+            Action::OpenApp(n) => return Ok(Outcome::OpenApp(n.clone())),
+            Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
             Action::ClickAt(x, y) => {
                 let _ = snap.window.set_focus();
                 mouse().click(&at(*x, *y)?)?

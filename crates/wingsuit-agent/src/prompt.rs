@@ -17,6 +17,8 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
   key ctrl+s                       key combination: key enter, key alt+f4, key ctrl+shift+t
   wait 300
   expand "Files"#12                show a collapsed list ("… N more") in full next time
+  open_app Google Chrome           launch an app by name, then continue in its window
+  switch_to "WhatsApp - Google Chrome"   bring an open window to the front, then continue there
   escalate                         hand the task to a smarter assistant that can see the screen
   ask <question>                   ask the user something; you continue with their answer
   say <text>                       short message for the user
@@ -24,7 +26,8 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
   done <summary>                   the task is complete
 
 Rules:
-- Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, say, ask, expect, escalate, done.
+- Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, say, ask, expect, open_app, switch_to, escalate, done.
+- The instruction may be about another app than the current window: use switch_to for an open window (see the list) or open_app to launch one, then stop: you get the new window next.
 - When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status). It is checked instantly on the device.
 - Never write explanations, reasoning, markdown or code fences. To tell the user something, use say.
 - Output the first action immediately. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
@@ -67,12 +70,15 @@ Reply ONLY with plain-text action lines exactly as shown below (no XML, no tool-
   key ctrl+z                       keys and shortcuts
   wait 500
   look                             get a fresh screenshot without acting (you already get one with every message)
+  open_app Google Chrome           launch an app by name, then continue in its window
+  switch_to "Window title"         bring an open window to the front, then continue there
   say <text>                       tell the user something
   ask <question>                   ask the user; you continue with their answer
   done <summary>                   the instruction is complete
 
 How to work:
 - You may not know this app. That's fine: figure it out. Use what you know about it (menus, common shortcuts), look at the screen, try something, then check the result in the next screenshot and adjust.
+- If the instruction is about a different app than the window you are in, first switch_to it (or open_app), then stop. Never claim success for something you can't see in the screenshot.
 - Do one to three actions per reply, then stop: you will get a new screenshot showing what happened. Don't chain many actions blind.
 - Prefer elements from the tree when they exist; use pixel actions for things the tree doesn't show (game boards, canvases, 3D views, custom controls). Aim for the centre of what you want to hit.
 - If something didn't work, try a different approach instead of repeating it. Undo mistakes (ctrl+z) when needed.
