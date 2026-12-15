@@ -174,6 +174,13 @@ unsafe extern "C" {
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
 }
 
+/// Where the mouse pointer is (global display points, top-left origin).
+pub fn mouse_location() -> Option<(f64, f64)> {
+    let e = CGEvent::new(source().ok()?).ok()?;
+    let p = e.location();
+    Some((p.x, p.y))
+}
+
 /// Whether a key (macOS key code) is held right now. Polling, no event tap.
 pub fn key_held(code: u16) -> bool {
     // 1 = kCGEventSourceStateHIDSystemState: the hardware state.

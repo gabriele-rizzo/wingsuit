@@ -1,6 +1,9 @@
-//! The agent's cursor: a translucent circle that glides to whatever the agent
-//! is looking at, ripples when it lands, and fades out when idle. The system
-//! cursor is never hidden on macOS.
+//! The agent's cursor, the same as on Windows (`wingsuit-windows/src/overlay.rs`;
+//! keep them in step): a borderless white disc that appears at your mouse,
+//! glides to whatever the agent is looking at, and sends out a lens ripple
+//! (the screen beneath bends like water, no outline) as it lands. It fades
+//! after 1.6 s idle. Moving the mouse yourself while it shows stops the agent.
+//! The system cursor is never hidden on macOS.
 //!
 //! The cursor and the glow ([`crate::glow`]) are drawn by a small helper
 //! process: AppKit windows need the main thread, which the CLI's runtime and
@@ -57,6 +60,19 @@ fn spawn() -> Result<Host> {
     Ok(Host { child, stdin })
 }
 
+/// Until when (ms since epoch) the cursor is showing: while it is, moving
+/// the mouse yourself stops the agent (see [`crate::stop`]).
+static SHOWING_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// The agent cursor is on screen (looked at something in the last 1.6 s).
+pub(crate) fn showing() -> bool {
+    now_ms() < SHOWING_UNTIL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Handle to the agent cursor. Dropping it fades the cursor out.
 pub struct Overlay;
 
@@ -68,11 +84,13 @@ impl Overlay {
 
     /// Glide to a screen point (global display points, top-left origin).
     pub fn look_at(&self, x: i32, y: i32) {
+        SHOWING_UNTIL.store(now_ms() + 1600, std::sync::atomic::Ordering::SeqCst);
         let _ = host_send(&format!("look {x} {y}"));
     }
 
     /// Fade out now.
     pub fn idle(&self) {
+        SHOWING_UNTIL.store(0, std::sync::atomic::Ordering::SeqCst);
         let _ = host_send("idle");
     }
 }
@@ -116,18 +134,19 @@ fn parse(line: &str) -> Option<Cmd> {
 
 mod host {
     use std::cell::RefCell;
+    use std::ffi::c_void;
     use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
 
     use block2::RcBlock;
-    use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
+    use objc2::{MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSScreen, NSScreenSaverWindowLevel, NSView, NSWindow,
-        NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSScreen, NSScreenSaverWindowLevel, NSView,
+        NSWindow, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
     };
     use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGBitmapInfo, CGColor, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage};
@@ -137,34 +156,53 @@ mod host {
     use super::{Cmd, parse};
     use crate::glow::{GlowState, Painter, Strip};
 
-    /// Dot diameter, points.
-    const DOT: f64 = 22.0;
-    /// Ripples that can play at once.
+    // Sizes are Windows' pixels at 96 DPI, taken as points here.
+    /// Ripple layer size (room for the wave).
+    const BASE_SIZE: f64 = 104.0;
+    /// Ripples that can play at once (each keeps fading where it started while
+    /// the dot moves on).
     const RIPPLE_POOL: usize = 3;
     /// Ripple length, seconds.
-    const RIPPLE: f64 = 0.6;
+    const RIPPLE: f32 = 0.6;
     /// Fade out after this long without a new target.
     const IDLE_AFTER: Duration = Duration::from_millis(1600);
     /// Spring stiffness (rad/s) of the glide; critically damped, settles in ~250 ms.
     const OMEGA: f64 = 18.0;
+    /// premultiplied first + 32-bit little-endian: B G R A in memory, like Windows' DIBs.
+    const BGRA: u32 = 2 | (2 << 12);
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, space: *const CGColorSpace, info: u32) -> *mut c_void;
+        fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: *const CGImage);
+        fn CGContextRelease(c: *mut c_void);
+    }
 
     struct Screen {
         /// Frame in AppKit coordinates (bottom-left origin of the main screen).
         frame: CGRect,
         scale: f64,
-        _window: Retained<NSWindow>,
+        window: Retained<NSWindow>,
         painter: Painter,
         strips: Vec<Strip>,
         strip_layers: Vec<Retained<CALayer>>,
         dot: Retained<CALayer>,
-        ripples: Vec<Retained<CALayer>>,
+        ripple_layers: Vec<Retained<CALayer>>,
         glow_shown: bool,
     }
 
+    /// One lens ripple: where it plays, what was under it, and when it started.
     struct Ripple {
+        /// Centre, AX coordinates.
         x: f64,
         y: f64,
+        screen: usize,
         start: Instant,
+        /// Side of the square, pixels.
+        n: usize,
+        /// The screen under it (B G R A), captured below the overlay.
+        bg: Vec<u32>,
+        out: Vec<u32>,
     }
 
     struct State {
@@ -175,19 +213,16 @@ mod host {
         // The dot, in AX coordinates.
         pos: (f64, f64),
         vel: (f64, f64),
-        target: Option<(f64, f64)>,
-        dot_alpha: f64,
-        last_look: Option<Instant>,
-        idle_requested: bool,
+        target: (f64, f64),
+        alpha: f32,
+        want_visible: bool,
+        last_look: Instant,
         ripple_pending: bool,
-        ripples: Vec<Ripple>,
+        last_ripple: Option<Instant>,
+        ripples: Vec<Option<Ripple>>,
         glow: GlowState,
         start: Instant,
         prev: Instant,
-    }
-
-    fn color(r: f64, g: f64, b: f64, a: f64) -> CFRetained<CGColor> {
-        CGColor::new_srgb(r, g, b, a)
     }
 
     fn layer(parent: &CALayer, scale: f64) -> Retained<CALayer> {
@@ -218,6 +253,7 @@ mod host {
 
         let screens_arr = NSScreen::screens(mtm);
         let main_height = screens_arr.iter().next().map(|s| s.frame().size.height).unwrap_or(0.0);
+        let capture_ok = std::env::var_os("WINGSUIT_OVERLAY_CAPTURE").is_some_and(|v| v == "1");
         let mut screens = Vec::new();
         for screen in screens_arr.iter() {
             let frame = screen.frame();
@@ -239,7 +275,7 @@ mod host {
             );
             // Keep the overlay out of screenshots (the smart brain's included),
             // unless WINGSUIT_OVERLAY_CAPTURE=1 (for recording demos).
-            if std::env::var_os("WINGSUIT_OVERLAY_CAPTURE").is_none_or(|v| v != "1") {
+            if !capture_ok {
                 window.setSharingType(NSWindowSharingType::None);
             }
             let view = NSView::initWithFrame(NSView::alloc(mtm), CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: frame.size });
@@ -251,27 +287,12 @@ mod host {
             let painter = Painter::new((frame.size.width * scale) as i32, (frame.size.height * scale) as i32, scale as f32);
             let strips = painter.strips();
             let strip_layers = strips.iter().map(|_| layer(&root, scale)).collect();
-
-            let ripples = (0..RIPPLE_POOL)
-                .map(|_| {
-                    let r = layer(&root, scale);
-                    r.setBorderWidth(2.0);
-                    r.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.9)));
-                    r
-                })
-                .collect();
+            let ripple_layers = (0..RIPPLE_POOL).map(|_| layer(&root, scale)).collect();
+            // Created last so it sits above the ripples. A plain white disc: no border, no shadow.
             let dot = layer(&root, scale);
-            dot.setBounds(CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: DOT, height: DOT } });
-            dot.setCornerRadius(DOT / 2.0);
-            dot.setBackgroundColor(Some(&color(1.0, 1.0, 1.0, 0.28)));
-            dot.setBorderWidth(2.0);
-            dot.setBorderColor(Some(&color(1.0, 1.0, 1.0, 0.95)));
-            dot.setShadowColor(Some(&color(0.0, 0.0, 0.0, 1.0)));
-            dot.setShadowOpacity(0.35);
-            dot.setShadowRadius(4.0);
-            dot.setShadowOffset(CGSize { width: 0.0, height: -1.0 });
+            dot.setBackgroundColor(Some(&CGColor::new_srgb(1.0, 1.0, 1.0, 1.0)));
 
-            screens.push(Screen { frame, scale, _window: window, painter, strips, strip_layers, dot, ripples, glow_shown: false });
+            screens.push(Screen { frame, scale, window, painter, strips, strip_layers, dot, ripple_layers, glow_shown: false });
         }
 
         let now = Instant::now();
@@ -281,12 +302,13 @@ mod host {
             main_height,
             pos: (0.0, 0.0),
             vel: (0.0, 0.0),
-            target: None,
-            dot_alpha: 0.0,
-            last_look: None,
-            idle_requested: true,
+            target: (0.0, 0.0),
+            alpha: 0.0,
+            want_visible: false,
+            last_look: now,
             ripple_pending: false,
-            ripples: Vec::new(),
+            last_ripple: None,
+            ripples: (0..RIPPLE_POOL).map(|_| None).collect(),
             glow: GlowState::new(),
             start: now,
             prev: now,
@@ -297,95 +319,173 @@ mod host {
     }
 
     impl State {
+        /// AX point -> (screen index, point in that screen's layer).
+        fn locate(&self, x: f64, y: f64) -> Option<(usize, CGPoint)> {
+            let (nx, ny) = (x, self.main_height - y);
+            let i = self.screens.iter().position(|s| {
+                let f = s.frame;
+                nx >= f.origin.x && nx < f.origin.x + f.size.width && ny >= f.origin.y && ny < f.origin.y + f.size.height
+            })?;
+            let f = self.screens[i].frame;
+            Some((i, CGPoint { x: nx - f.origin.x, y: ny - f.origin.y }))
+        }
+
+        fn mouse(&self) -> (f64, f64) {
+            let p = NSEvent::mouseLocation();
+            (p.x, self.main_height - p.y)
+        }
+
         fn tick(&mut self) {
             let now = Instant::now();
             let clock = now.duration_since(self.start).as_secs_f64();
             while let Ok(cmd) = self.rx.try_recv() {
                 match cmd {
                     Cmd::Look(x, y) => {
-                        // Appearing: start where it's going instead of gliding in from afar.
-                        if self.dot_alpha < 0.05 {
-                            self.pos = (x, y);
+                        if self.alpha < 0.05 {
+                            // Appear where the user's cursor is, then glide away from it.
+                            self.pos = self.mouse();
                             self.vel = (0.0, 0.0);
                         }
-                        self.target = Some((x, y));
-                        self.last_look = Some(now);
-                        self.idle_requested = false;
-                        self.ripple_pending = true;
+                        // Same spot again (looked at while thinking, then acted on):
+                        // don't ripple twice.
+                        let same = (x - self.target.0).abs() < 3.0 && (y - self.target.1).abs() < 3.0;
+                        if !same || self.alpha < 0.05 {
+                            self.ripple_pending = true;
+                        }
+                        self.target = (x, y);
+                        self.want_visible = true;
+                        self.last_look = now;
                     }
-                    Cmd::Idle => self.idle_requested = true,
+                    Cmd::Idle => self.want_visible = false,
                     Cmd::Glow(m) => self.glow.set(m, clock),
                     Cmd::Quit => std::process::exit(0),
                 }
             }
+            if self.want_visible && now.duration_since(self.last_look) > IDLE_AFTER {
+                self.want_visible = false;
+            }
             let dt = now.duration_since(self.prev).as_secs_f64().min(0.05);
             self.prev = now;
 
-            // Critically damped spring towards the target.
-            if let Some((tx, ty)) = self.target {
-                for (p, v, t) in [(&mut self.pos.0, &mut self.vel.0, tx), (&mut self.pos.1, &mut self.vel.1, ty)] {
-                    let a = -2.0 * OMEGA * *v - OMEGA * OMEGA * (*p - t);
-                    *v += a * dt;
-                    *p += *v * dt;
-                }
-                let dist = ((self.pos.0 - tx).powi(2) + (self.pos.1 - ty).powi(2)).sqrt();
-                let speed = (self.vel.0.powi(2) + self.vel.1.powi(2)).sqrt();
-                // Ripple once the dot has landed.
-                if self.ripple_pending && dist < 3.0 && speed < 80.0 {
+            // Critically damped spring: eases in and out, never overshoots.
+            // Integrated in small sub-steps so it stays stable at any frame rate.
+            let steps = ((dt / 0.004).ceil() as usize).max(1);
+            let h = dt / steps as f64;
+            for _ in 0..steps {
+                let ax = OMEGA * OMEGA * (self.target.0 - self.pos.0) - 2.0 * OMEGA * self.vel.0;
+                let ay = OMEGA * OMEGA * (self.target.1 - self.pos.1) - 2.0 * OMEGA * self.vel.1;
+                self.vel.0 += ax * h;
+                self.vel.1 += ay * h;
+                self.pos.0 += self.vel.0 * h;
+                self.pos.1 += self.vel.1 * h;
+            }
+            let fade = if self.want_visible { 6.0 } else { 3.0 };
+            self.alpha = (self.alpha + if self.want_visible { dt as f32 * fade } else { -dt as f32 * fade }).clamp(0.0, 1.0);
+
+            // Launch a ripple as the dot lands (not after its glide has died out).
+            if self.ripple_pending && self.alpha > 0.0 {
+                let dist = (self.target.0 - self.pos.0).abs() + (self.target.1 - self.pos.1).abs();
+                let speed = self.vel.0.abs() + self.vel.1.abs();
+                if dist < 6.0 && speed < 400.0 {
                     self.ripple_pending = false;
-                    self.ripples.push(Ripple { x: tx, y: ty, start: now });
-                    if self.ripples.len() > RIPPLE_POOL {
-                        self.ripples.remove(0);
+                    if let Some(r) = self.capture_ripple(self.target, now) {
+                        // A free slot, else recycle the oldest.
+                        let idx = self.ripples.iter().position(Option::is_none).unwrap_or_else(|| {
+                            (0..RIPPLE_POOL).min_by_key(|&i| self.ripples[i].as_ref().map(|r| r.start)).unwrap_or(0)
+                        });
+                        self.ripples[idx] = Some(r);
+                        self.last_ripple = Some(now);
                     }
                 }
             }
-            let visible = !self.idle_requested && self.last_look.is_some_and(|t| now.duration_since(t) < IDLE_AFTER);
-            let target_alpha = if visible { 1.0 } else { 0.0 };
-            let speed = if visible { 14.0 } else { 6.0 };
-            self.dot_alpha += (target_alpha - self.dot_alpha) * (1.0 - (-dt * speed).exp());
-            if self.dot_alpha < 0.01 && !visible {
-                self.dot_alpha = 0.0;
-            }
-            self.ripples.retain(|r| now.duration_since(r.start).as_secs_f64() < RIPPLE);
             let (galpha, sweep, energy) = self.glow.step(dt as f32, clock);
 
             CATransaction::begin();
             CATransaction::setDisableActions(true);
-            let main_height = self.main_height;
-            // AX point -> (screen index, point in that screen's layer).
-            let locate = |screens: &[Screen], x: f64, y: f64| -> Option<(usize, CGPoint)> {
-                let (nx, ny) = (x, main_height - y);
-                screens.iter().position(|s| {
-                    let f = s.frame;
-                    nx >= f.origin.x && nx < f.origin.x + f.size.width && ny >= f.origin.y && ny < f.origin.y + f.size.height
-                })
-                .map(|i| (i, CGPoint { x: nx - screens[i].frame.origin.x, y: ny - screens[i].frame.origin.y }))
-            };
-            let dot_at = locate(&self.screens, self.pos.0, self.pos.1);
+            self.draw_dot(now, clock as f32);
+            self.draw_ripples(now);
+            self.draw_glow(clock as f32, galpha, sweep, energy);
+            CATransaction::commit();
+        }
+
+        /// The dot: a borderless white disc that breathes slightly, brighter for
+        /// a moment when a ripple starts.
+        fn draw_dot(&self, now: Instant, t: f32) {
+            let at = self.locate(self.pos.0, self.pos.1);
             for (i, s) in self.screens.iter().enumerate() {
-                match dot_at {
-                    Some((j, p)) if j == i && self.dot_alpha > 0.0 => {
+                match at {
+                    Some((j, p)) if j == i && self.alpha > 0.0 => {
+                        let breathe = (t * 3.0).sin() * 0.5 + 0.5;
+                        let r = 8.0 + breathe as f64 * 0.6;
+                        let since = self.last_ripple.map(|s| now.duration_since(s).as_secs_f32() / RIPPLE).unwrap_or(1.0);
+                        let flash = if (0.0..0.4).contains(&since) { (since / 0.4 * std::f32::consts::PI).sin() * 0.25 } else { 0.0 };
+                        s.dot.setBounds(CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: r * 2.0, height: r * 2.0 } });
+                        s.dot.setCornerRadius(r);
                         s.dot.setPosition(p);
-                        s.dot.setOpacity(self.dot_alpha as f32);
+                        s.dot.setOpacity((0.6 + flash).min(1.0) * self.alpha);
                     }
                     _ => s.dot.setOpacity(0.0),
                 }
-                for l in &s.ripples {
+            }
+        }
+
+        /// What's on screen under a ripple centred at `c` (AX coordinates),
+        /// captured below the overlay window so the dot isn't in it.
+        fn capture_ripple(&self, c: (f64, f64), now: Instant) -> Option<Ripple> {
+            let (screen, _) = self.locate(c.0, c.1)?;
+            let s = &self.screens[screen];
+            let n = (BASE_SIZE * s.scale).round() as usize;
+            let mut bg = vec![0u32; n * n];
+            let half = BASE_SIZE / 2.0;
+            let rect = CGRect { origin: CGPoint { x: c.0 - half, y: c.1 - half }, size: CGSize { width: BASE_SIZE, height: BASE_SIZE } };
+            // kCGWindowListOptionOnScreenBelowWindow, kCGWindowImageBestResolution
+            #[allow(deprecated)]
+            let img = objc2_core_graphics::CGWindowListCreateImage(
+                rect,
+                objc2_core_graphics::CGWindowListOption(1 << 2),
+                s.window.windowNumber() as u32,
+                objc2_core_graphics::CGWindowImageOption(1 << 3),
+            );
+            // Without Screen Recording access there's nothing to bend: the wave
+            // is drawn from its sheen alone.
+            if let (Some(img), Some(space)) = (img, CGColorSpace::new_device_rgb()) {
+                unsafe {
+                    let ctx = CGBitmapContextCreate(bg.as_mut_ptr().cast(), n, n, 8, n * 4, &*space, BGRA);
+                    if !ctx.is_null() {
+                        let full = CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: n as f64, height: n as f64 } };
+                        CGContextDrawImage(ctx, full, &*img);
+                        CGContextRelease(ctx);
+                    }
+                }
+            }
+            Some(Ripple { x: c.0, y: c.1, screen, start: now, n, bg, out: vec![0; n * n] })
+        }
+
+        fn draw_ripples(&mut self, now: Instant) {
+            for s in &self.screens {
+                for l in &s.ripple_layers {
                     l.setOpacity(0.0);
                 }
             }
-            for (k, r) in self.ripples.iter().enumerate() {
-                let Some((i, p)) = locate(&self.screens, r.x, r.y) else { continue };
-                let t = (now.duration_since(r.start).as_secs_f64() / RIPPLE).clamp(0.0, 1.0);
-                let ease = 1.0 - (1.0 - t).powi(3);
-                let radius = DOT / 2.0 + 30.0 * ease;
-                let l = &self.screens[i].ripples[k % RIPPLE_POOL];
-                l.setBounds(CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: radius * 2.0, height: radius * 2.0 } });
-                l.setCornerRadius(radius);
-                l.setPosition(p);
-                l.setOpacity((0.85 * (1.0 - t).powf(1.5)) as f32);
+            for k in 0..RIPPLE_POOL {
+                let Some(r) = self.ripples[k].as_mut() else { continue };
+                let p = now.duration_since(r.start).as_secs_f32() / RIPPLE;
+                if p >= 1.0 {
+                    self.ripples[k] = None;
+                    continue;
+                }
+                let s = &self.screens[r.screen];
+                paint_ripple(r, p, s.scale as f32);
+                let Some(img) = image(&r.out, r.n as i32, r.n as i32) else { continue };
+                let (nx, ny) = (r.x - s.frame.origin.x, self.main_height - r.y - s.frame.origin.y);
+                let l = &s.ripple_layers[k];
+                l.setFrame(CGRect { origin: CGPoint { x: nx - BASE_SIZE / 2.0, y: ny - BASE_SIZE / 2.0 }, size: CGSize { width: BASE_SIZE, height: BASE_SIZE } });
+                unsafe { l.setContents(Some(&*(&*img as *const CGImage as *const AnyObject))) };
+                l.setOpacity(1.0);
             }
-            let t = clock as f32;
+        }
+
+        fn draw_glow(&mut self, t: f32, galpha: f32, sweep: f32, energy: f32) {
             for s in &mut self.screens {
                 if galpha <= 0.0 {
                     if s.glow_shown {
@@ -401,38 +501,98 @@ mod host {
                 let height_pt = s.frame.size.height;
                 for (strip, l) in s.strips.iter_mut().zip(&s.strip_layers) {
                     s.painter.paint(strip, t, sweep, energy);
-                    let Some(img) = image(strip) else { continue };
+                    let Some(img) = image(&strip.pixels, strip.w, strip.h) else { continue };
                     let (x, y, w, h) = (strip.x as f64 / s.scale, strip.y as f64 / s.scale, strip.w as f64 / s.scale, strip.h as f64 / s.scale);
                     l.setFrame(CGRect { origin: CGPoint { x, y: height_pt - y - h }, size: CGSize { width: w, height: h } });
-                    let obj = &*img as *const CGImage as *const AnyObject;
-                    unsafe { l.setContents(Some(&*obj)) };
+                    unsafe { l.setContents(Some(&*(&*img as *const CGImage as *const AnyObject))) };
                     l.setOpacity(galpha);
                 }
             }
-            CATransaction::commit();
         }
     }
 
-    /// A strip's pixels as an image (premultiplied BGRA).
-    fn image(s: &Strip) -> Option<CFRetained<CGImage>> {
-        if s.w <= 0 || s.h <= 0 {
+    /// The lens ripple, ported from Windows' \`RippleLayer::paint\`: a smooth
+    /// bump travels outwards and bends the captured screen beneath it like
+    /// light through water, with soft light across its crest. No outlines;
+    /// fades in, then out. \`p\` is progress (0..1).
+    fn paint_ripple(rp: &mut Ripple, p: f32, px_per_pt: f32) {
+        let n = rp.n;
+        let s = n as f32;
+        // Windows' numbers are pixels at 96 DPI: one point here.
+        let scale = px_per_pt;
+        let c = s / 2.0;
+        let r = 8.3 * scale; // the dot's radius: the wave is born just outside it
+        let e = 1.0 - (1.0 - p).powi(3); // ease-out cubic
+        let radius = r + (5.0 + e * 15.0) * scale; // travels ~15 pt
+        let width = (5.0 + 3.5 * p) * scale; // full-bodied, spreads as it travels
+        let attack = (p / 0.15).min(1.0); // fade in over ~90 ms
+        let attack = attack * attack * (3.0 - 2.0 * attack);
+        let amp = attack * (1.0 - p).powf(1.4);
+
+        let bg = &rp.bg;
+        let sample = |x: f32, y: f32| -> (f32, f32, f32) {
+            let x = x.clamp(0.0, s - 1.001);
+            let y = y.clamp(0.0, s - 1.001);
+            let (x0, y0) = (x as usize, y as usize);
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            let at = |xx: usize, yy: usize| {
+                let p = bg[yy * n + xx];
+                ((p & 0xFF) as f32, ((p >> 8) & 0xFF) as f32, ((p >> 16) & 0xFF) as f32)
+            };
+            let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            let lerp = |p: f32, q: f32, t: f32| p + (q - p) * t;
+            (
+                lerp(lerp(a.0, b.0, tx), lerp(c.0, d.0, tx), ty),
+                lerp(lerp(a.1, b.1, tx), lerp(c.1, d.1, tx), ty),
+                lerp(lerp(a.2, b.2, tx), lerp(c.2, d.2, tx), ty),
+            )
+        };
+
+        for y in 0..n {
+            for x in 0..n {
+                let (dx, dy) = (x as f32 + 0.5 - c, y as f32 + 0.5 - c);
+                let d = (dx * dx + dy * dy).sqrt().max(1e-4);
+                let u = (d - radius) / width;
+                // (outside ±2.6 widths the bump is < 0.1%: skip the work)
+                if u.abs() >= 2.6 {
+                    rp.out[y * n + x] = 0;
+                    continue;
+                }
+                let g = (-u * u).exp(); // bump profile
+                let slope = -2.0 * u * g; // derivative: which side of the crest
+                let mask = (g * 1.8).min(1.0) * amp.sqrt();
+                if mask <= 0.004 {
+                    rp.out[y * n + x] = 0;
+                    continue;
+                }
+                let disp = slope * amp * 4.5 * scale; // lens bend
+                let (b, gg, rr) = sample(x as f32 - dx / d * disp, y as f32 - dy / d * disp);
+                let sheen = (g * amp * 14.0 + slope.max(0.0) * amp * 20.0).min(36.0);
+                let a8 = (mask * 255.0).round() as u32;
+                let ch = |v: f32| ((v + sheen).min(255.0) * mask).round() as u32;
+                rp.out[y * n + x] = (a8 << 24) | (ch(rr) << 16) | (ch(gg) << 8) | ch(b);
+            }
+        }
+    }
+
+    /// Pixels (premultiplied B G R A) as an image.
+    fn image(pixels: &[u32], w: i32, h: i32) -> Option<CFRetained<CGImage>> {
+        if w <= 0 || h <= 0 {
             return None;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(s.pixels.as_ptr().cast::<u8>(), s.pixels.len() * 4) };
+        let bytes = unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len() * 4) };
         let data = CFData::from_bytes(bytes);
         let provider = CGDataProvider::with_cf_data(Some(&data))?;
         let space = CGColorSpace::new_device_rgb()?;
-        // kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little
-        let info = CGBitmapInfo(2 | (2 << 12));
         unsafe {
             CGImage::new(
-                s.w as usize,
-                s.h as usize,
+                w as usize,
+                h as usize,
                 8,
                 32,
-                s.w as usize * 4,
+                w as usize * 4,
                 Some(&space),
-                info,
+                CGBitmapInfo(BGRA),
                 Some(&provider),
                 std::ptr::null(),
                 false,
@@ -441,7 +601,6 @@ mod host {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,7 @@
-//! The user's stop button: pressing Esc while the agent works requests a
-//! stop (the running command is abandoned and the model's turn interrupted).
+//! The user's stop button: pressing Esc, or moving the mouse yourself while
+//! the agent cursor is showing, requests a stop (the running command is
+//! abandoned and the model's turn interrupted). The agent's own mouse
+//! movements (clicks, drags) don't count. Same as on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,12 +45,22 @@ pub fn watch_keys() {
     }
     let _ = std::thread::Builder::new().name("wingsuit-stop".into()).spawn(|| {
         let mut was_down = false;
+        let mut last_mouse = crate::input::mouse_location();
         loop {
             let down = crate::input::key_held(0x35);
             if down && !was_down {
                 request();
             }
             was_down = down;
+            // The user grabbed the mouse while the agent is acting: hand back control.
+            let mouse = crate::input::mouse_location();
+            if let (Some(a), Some(b)) = (last_mouse, mouse) {
+                let moved = (a.0 - b.0).abs() + (a.1 - b.1).abs() > 3.0;
+                if moved && !agent_moving() && crate::overlay::showing() {
+                    request();
+                }
+            }
+            last_mouse = mouse;
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
     });
