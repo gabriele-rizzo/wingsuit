@@ -148,6 +148,12 @@ struct AgentArgs {
     /// Pause this many ms after moving the agent cursor, before acting, so you can follow it.
     #[arg(long, default_value_t = 0)]
     pace: u64,
+    /// Always ask the model, even for simple commands the reflex layer could run.
+    #[arg(long)]
+    no_reflex: bool,
+    /// Only use the reflex layer; never call the model (for testing).
+    #[arg(long)]
+    reflex_only: bool,
 }
 
 impl AgentArgs {
@@ -438,16 +444,28 @@ mod win {
         pub pace: u64,
         /// Timeline origin (e.g. the moment the user stopped speaking).
         pub t0: Option<Instant>,
+        pub reflex: bool,
+        pub reflex_only: bool,
     }
 
     impl RunOptions {
         pub fn from_args(a: &AgentArgs, t0: Option<Instant>) -> Self {
-            Self { max_steps: a.max_steps, dry_run: a.dry_run, overlay: !a.no_overlay, pace: a.pace, t0 }
+            Self {
+                max_steps: a.max_steps,
+                dry_run: a.dry_run,
+                overlay: !a.no_overlay,
+                pace: a.pace,
+                t0,
+                reflex: !a.no_reflex,
+                reflex_only: a.reflex_only,
+            }
         }
     }
 
     pub async fn run(instruction: &str, target: &Target, provider: Provider, opts: RunOptions) -> Result<()> {
-        let RunOptions { max_steps, dry_run, pace, .. } = opts;
+        let max_steps = opts.max_steps;
+        let dry_run = opts.dry_run;
+        let pace = opts.pace;
         let backend = Backend::new()?;
         let overlay = if opts.overlay {
             match wingsuit_windows::overlay::Overlay::start() {
@@ -500,6 +518,47 @@ mod win {
                 tree.len(),
                 t_snap.elapsed().as_millis()
             );
+
+            // Reflex layer: simple commands run locally, no model, no tokens.
+            if step == 1 && opts.reflex {
+                let tr = Instant::now();
+                match wingsuit_core::reflex::plan(instruction, &snap.snapshot) {
+                    Some(plan) => {
+                        eprintln!("[{:>5} ms]   reflex: {} (planned in {} us, no model)", ms(Instant::now()), plan.summary, tr.elapsed().as_micros());
+                        for action in &plan.actions {
+                            let at = Instant::now();
+                            first_action_at.get_or_insert(at);
+                            let target_id = match action.target() {
+                                Some(t) => Some(snap.snapshot.resolve(t).map_err(anyhow::Error::msg)?.id),
+                                None => None,
+                            };
+                            if let Some(n) = target_id.and_then(|id| snap.snapshot.find(id)) {
+                                look(n.rect);
+                                if pace > 0 {
+                                    std::thread::sleep(std::time::Duration::from_millis(pace));
+                                }
+                            }
+                            if !dry_run {
+                                backend.execute(&snap, action, target_id)?;
+                            }
+                            let what = match (action, target_id.and_then(|id| snap.snapshot.find(id))) {
+                                (Action::Key(k), _) => format!("key {}", k.join("+")),
+                                (Action::Type { text, .. }, Some(n)) => format!("type \"{text}\" into {}", wingsuit_core::ui::label(n)),
+                                (_, Some(n)) => format!("click {}", wingsuit_core::ui::label(n)),
+                                _ => format!("{action:?}"),
+                            };
+                            eprintln!("[{:>5} ms]   > {what}  ({} ms)", ms(at), at.elapsed().as_millis());
+                        }
+                        finished = true;
+                        break;
+                    }
+                    None if opts.reflex_only => {
+                        eprintln!("[{:>5} ms]   reflex: not confident, would ask the model ({} us)", ms(Instant::now()), tr.elapsed().as_micros());
+                        break;
+                    }
+                    None => {}
+                }
+            }
 
             let req = ChatRequest { system: prompt::SYSTEM.into(), user: step_prompt(instruction, &log, &tree), max_tokens: 1024 };
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();

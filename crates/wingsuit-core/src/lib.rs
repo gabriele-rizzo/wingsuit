@@ -6,6 +6,7 @@
 //!   action can run as soon as its line has streamed in.
 
 pub mod action;
+pub mod reflex;
 pub mod ui;
 
 pub use action::{Action, ParseError, Target, parse_line};

@@ -85,6 +85,7 @@ Measured on Windows 11 with `haiku`: first action 1.1-1.4 s after the command,
 | End of speech -> final transcript, VAD (300 ms silence) | ~500 ms |
 | UI action -> matching UI Automation event | 7-20 ms |
 | Model-free action (snapshot + resolve + click) | ~27 ms |
+| End of speech -> first action, reflex layer (no model) | 207-272 ms |
 | End of speech -> first agent action (claude-agent/haiku) | ~1.46 s |
 
 Speech never leaves the machine. Parakeet v3 covers 25 European languages
