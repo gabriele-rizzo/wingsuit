@@ -2,8 +2,10 @@
 //! keep them in step): a borderless white disc that appears at your mouse,
 //! glides to whatever the agent is looking at, and sends out a lens ripple
 //! (the screen beneath bends like water, no outline) as it lands. It fades
-//! after 1.6 s idle. Moving the mouse yourself while it shows stops the agent.
-//! The system cursor is never hidden on macOS.
+//! after 1.6 s idle. While it shows, your own pointer is hidden so there is
+//! only ever one pointer on screen; moving the mouse yourself brings yours
+//! back and stops the agent. The hide belongs to the host process, so macOS
+//! restores the pointer by itself if the host ever dies.
 //!
 //! The cursor and the glow ([`crate::glow`]) are drawn by a small helper
 //! process: AppKit windows need the main thread, which the CLI's runtime and
@@ -101,7 +103,8 @@ impl Drop for Overlay {
     }
 }
 
-/// Nothing to restore: the system cursor is never hidden on macOS.
+/// Nothing to do: the pointer is hidden by the host process and comes back
+/// when it shows it again or exits.
 pub fn restore_system_cursor() {}
 
 /// If this process was started as the overlay host, run it and exit.
@@ -173,6 +176,13 @@ mod host {
 
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayHideCursor(display: u32) -> i32;
+        fn CGDisplayShowCursor(display: u32) -> i32;
+        // Private, but long-standing and widely used: lets a background app
+        // hide the pointer (otherwise only the active app can).
+        fn CGSMainConnectionID() -> i32;
+        fn CGSSetConnectionProperty(cid: i32, target: i32, key: *const c_void, value: *const c_void) -> i32;
         fn CGBitmapContextCreate(data: *mut c_void, w: usize, h: usize, bpc: usize, bpr: usize, space: *const CGColorSpace, info: u32) -> *mut c_void;
         fn CGContextDrawImage(c: *mut c_void, rect: CGRect, image: *const CGImage);
         fn CGContextRelease(c: *mut c_void);
@@ -223,6 +233,24 @@ mod host {
         glow: GlowState,
         start: Instant,
         prev: Instant,
+        /// The user's pointer is hidden by us.
+        pointer_hidden: bool,
+        last_mouse: (f64, f64),
+    }
+
+    /// Hide or show the user's pointer (one pointer on screen at a time).
+    fn set_pointer_hidden(hidden: bool) {
+        unsafe {
+            if hidden {
+                let key = objc2_core_foundation::CFString::from_static_str("SetsCursorInBackground");
+                let yes = objc2_core_foundation::CFBoolean::new(true);
+                let cid = CGSMainConnectionID();
+                CGSSetConnectionProperty(cid, cid, (&*key as *const objc2_core_foundation::CFString).cast(), (yes as *const objc2_core_foundation::CFBoolean).cast());
+                CGDisplayHideCursor(CGMainDisplayID());
+            } else {
+                CGDisplayShowCursor(CGMainDisplayID());
+            }
+        }
     }
 
     fn layer(parent: &CALayer, scale: f64) -> Retained<CALayer> {
@@ -312,6 +340,8 @@ mod host {
             glow: GlowState::new(),
             start: now,
             prev: now,
+            pointer_hidden: false,
+            last_mouse: (0.0, 0.0),
         }));
         let tick = RcBlock::new(move |_t: NonNull<NSTimer>| state.borrow_mut().tick());
         let _timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 60.0, true, &tick) };
@@ -355,12 +385,35 @@ mod host {
                         self.target = (x, y);
                         self.want_visible = true;
                         self.last_look = now;
+                        if !self.pointer_hidden {
+                            set_pointer_hidden(true);
+                            self.pointer_hidden = true;
+                        }
                     }
                     Cmd::Idle => self.want_visible = false,
                     Cmd::Glow(m) => self.glow.set(m, clock),
-                    Cmd::Quit => std::process::exit(0),
+                    Cmd::Quit => {
+                        if self.pointer_hidden {
+                            set_pointer_hidden(false);
+                        }
+                        std::process::exit(0)
+                    }
                 }
             }
+            // The user moved the mouse (not to where the agent is clicking): their
+            // pointer comes back at once (the agent itself is stopped by its
+            // process, see crate::stop).
+            let mouse = self.mouse();
+            let moved = (mouse.0 - self.last_mouse.0).abs() + (mouse.1 - self.last_mouse.1).abs() > 3.0;
+            let ours = (mouse.0 - self.target.0).abs() < 4.0 && (mouse.1 - self.target.1).abs() < 4.0;
+            if moved && !ours && self.want_visible && now.duration_since(self.last_look) > Duration::from_millis(50) {
+                self.want_visible = false;
+                if self.pointer_hidden {
+                    set_pointer_hidden(false);
+                    self.pointer_hidden = false;
+                }
+            }
+            self.last_mouse = mouse;
             if self.want_visible && now.duration_since(self.last_look) > IDLE_AFTER {
                 self.want_visible = false;
             }
@@ -397,6 +450,11 @@ mod host {
                         self.last_ripple = Some(now);
                     }
                 }
+            }
+            // Faded out: the user's pointer comes back.
+            if self.alpha <= 0.0 && self.pointer_hidden {
+                set_pointer_hidden(false);
+                self.pointer_hidden = false;
             }
             let (galpha, sweep, energy) = self.glow.step(dt as f32, clock);
 
