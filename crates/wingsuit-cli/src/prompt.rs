@@ -16,12 +16,13 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
   wait 300
   expand "Files"#12                show a collapsed list ("… N more") in full next time
   escalate                         hand the task to a smarter assistant that can see the screen
+  ask <question>                   ask the user something; you continue with their answer
   say <text>                       short message for the user
   expect <text>                    text that will be visible once your actions worked
   done <summary>                   the task is complete
 
 Rules:
-- Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, say, expect, done.
+- Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, say, ask, expect, escalate, done.
 - When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status). It is checked instantly on the device.
 - Never write explanations, reasoning, markdown or code fences. To tell the user something, use say.
 - Output the first action immediately. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
@@ -31,7 +32,9 @@ Rules:
 - Never type into elements marked (secret); use say to ask the user.
 - If what you need is not in the tree (a game board, canvas, drawing area, 3D view, custom-drawn controls) or the task means exploring an app you don't know, reply only: escalate
   A smarter assistant that can see the screen will take over.
-- If the task is impossible or unclear, use say to explain, then done.
+- Resolve vague references yourself with sensible defaults instead of asking: "this"/"it" = the selected or focused item, or what was just mentioned; "this message" = the selected or most recent message in the open conversation; "the list", "the chat", "the page" = the one on screen; "the first one" = the topmost visible one.
+- Only if a wrong guess could cause harm, or you really can't tell, use: ask <short question>. The user answers and you continue the same task.
+- If the task is impossible, use say to explain, then done.
 
 Example, instruction "compute 3 plus 4" in a calculator:
 click "Three"#9
@@ -49,7 +52,7 @@ Each message gives you:
 - the target window's accessibility tree (one element per line: Role "Name" #id), possibly only the changes since last time;
 - usually a screenshot of the window, with its size in pixels. Pixel coordinates are in that screenshot (0,0 = top-left).
 
-Reply ONLY with action lines, no prose:
+Reply ONLY with plain-text action lines exactly as shown below (no XML, no tool-call syntax, no code fences), no prose. Think silently: never write out your reasoning, plans or solutions (a reply with no actions is cut off).
   click "Save"#12                  click an element from the tree (preferred when it's there)
   click_at 412 230                 click a point in the screenshot
   double_click_at 412 230
@@ -61,8 +64,9 @@ Reply ONLY with action lines, no prose:
   type_text text                   type into whatever has focus
   key ctrl+z                       keys and shortcuts
   wait 500
-  look                             get a fresh screenshot without acting
+  look                             get a fresh screenshot without acting (you already get one with every message)
   say <text>                       tell the user something
+  ask <question>                   ask the user; you continue with their answer
   done <summary>                   the instruction is complete
 
 How to work:
@@ -72,5 +76,8 @@ How to work:
 - If something didn't work, try a different approach instead of repeating it. Undo mistakes (ctrl+z) when needed.
 - Don't do destructive or irreversible things the user didn't ask for (deleting files, closing unsaved work, sending messages, purchases). If unsure, say what you'd do and finish with done.
 - Never type into elements marked (secret).
+- Resolve vague references yourself with sensible defaults instead of asking: "this"/"it" = the selected or focused item, or what was just mentioned; "this message" = the selected or most recent message in the open conversation; "the list", "the chat", "the page" = the one on screen; "the first one" = the topmost visible one.
+- Only if a wrong guess could cause harm, or you really can't tell, use: ask <short question>. The user answers and you continue the same task.
+- Clicks on things that delete, send, pay or discard are confirmed with the user automatically before they run; just do them when the user asked for that.
 - When the instruction is complete and you can see it in the screenshot, reply: done <summary>
 "##;

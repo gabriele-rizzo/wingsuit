@@ -28,13 +28,16 @@ use tokio::sync::{mpsc, oneshot};
 use wingsuit_core::Snapshot;
 use wingsuit_core::ui::{RenderOptions, label};
 use wingsuit_core::{Action, ParseError, Rect, parse_line};
-use wingsuit_providers::{ClaudeSession, TurnResult, Usage};
+use wingsuit_providers::{ClaudeSession, Interrupter, TurnResult, Usage};
 use wingsuit_voice::{Mode, VoiceEvent};
 use wingsuit_windows::events::Watcher;
 use wingsuit_windows::vision::{self, Frame};
 use wingsuit_windows::{Backend, Outcome};
 
 use crate::{AgentArgs, Target, prompt, voice, win};
+
+/// Marker for "no chunk, just woke up to check the stop button".
+const TICK: &str = "\u{0}";
 
 enum Voice {
     SpeechStart,
@@ -61,6 +64,7 @@ This is an ongoing session: you will receive several messages over time.
 struct Brain {
     name: &'static str,
     tx: mpsc::UnboundedSender<Req>,
+    interrupter: Interrupter,
     /// Last screen this brain has seen (for change lists).
     screen: Option<Snapshot>,
     context: u64,
@@ -73,6 +77,7 @@ impl Brain {
     async fn start(name: &'static str, model: String, system: String, effort: Option<String>, budget: u64) -> Result<Self> {
         let binary = std::env::var_os("WINGSUIT_CLAUDE_PATH").map(PathBuf::from);
         let mut session = ClaudeSession::start(binary, &model, system, effort).await?;
+        let interrupter = session.interrupter();
         let (tx, mut rx) = mpsc::unbounded_channel::<Req>();
         tokio::spawn(async move {
             while let Some(req) = rx.recv().await {
@@ -88,7 +93,7 @@ impl Brain {
                 }
             }
         });
-        Ok(Self { name, tx, screen: None, context: 0, last_turn: None, budget })
+        Ok(Self { name, tx, interrupter, screen: None, context: 0, last_turn: None, budget })
     }
 
     fn send(&self, text: String, image: Option<Vec<u8>>) -> (mpsc::UnboundedReceiver<String>, oneshot::Receiver<Result<TurnResult>>) {
@@ -146,6 +151,8 @@ impl<'a> Engine<'a> {
         let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{SESSION_RULES}", prompt::SMART), Some(agent.smart_effort.clone()), 60_000).await?;
         let backend = Backend::new()?;
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
+        // Esc (or grabbing the mouse) stops the running command.
+        wingsuit_windows::stop::watch_keys();
         Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default() })
     }
 
@@ -165,6 +172,7 @@ impl<'a> Engine<'a> {
     /// Carry out one instruction. `voice` lets the user interrupt by talking.
     async fn command(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
+        wingsuit_windows::stop::reset();
         let window = win::pick_window(&self.backend, self.target)?;
         let mut snap = self.backend.snapshot(&window)?;
         let watcher = Watcher::start(&window).ok();
@@ -189,8 +197,13 @@ impl<'a> Engine<'a> {
             return Ok(());
         }
 
-        // 2. Fast brain, then the smart one if needed.
-        let mut smart = false;
+        // 2. Fast brain, then the smart one if needed. A window whose main
+        // area is blank to the accessibility tree (canvas, game, 3D view) goes
+        // straight to the smart brain.
+        let mut smart = blank_main_area(&snap.snapshot);
+        if smart {
+            eprintln!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
+        }
         let mut expanded: HashSet<usize> = HashSet::new();
         let mut want_look = false;
         let mut history: Vec<String> = Vec::new();
@@ -202,7 +215,12 @@ impl<'a> Engine<'a> {
         let mut smart_steps = 0usize;
         let mut step_log: Vec<String> = Vec::new();
 
+        let mut stopped = false;
         loop {
+            if wingsuit_windows::stop::requested() {
+                stopped = true;
+                break;
+            }
             // Escalation rules.
             if !smart && fast_steps >= 2.min(max_steps) {
                 eprintln!("[end+{:>4} ms]   not done after {fast_steps} quick steps: switching to the smart brain", ms(Instant::now()));
@@ -274,7 +292,14 @@ impl<'a> Engine<'a> {
             let mut escalate = false;
             let mut first_token = true;
             let mut interrupted = false;
+            // Watchdog: a reply that rambles without acting costs time and tokens.
+            let mut reply_chars = 0usize;
+            let mut rambled = false;
+            let mut pending_confirm: Option<(Action, Option<usize>, String)> = None;
+            let mut question: Option<String> = None;
+            let mut halted = false;
             loop {
+                let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = match voice.as_mut() {
                     Some((vrx, stash)) => tokio::select! {
                         c = rx.recv() => c,
@@ -282,15 +307,37 @@ impl<'a> Engine<'a> {
                             if matches!(v, Voice::SpeechStart) {
                                 eprintln!("[end+{:>4} ms]   you started talking: interrupting", ms(Instant::now()));
                                 interrupted = true;
-                                // The session actor finishes the turn as interrupted.
+                                let brain = if smart { &self.smart } else { &self.fast };
+                                brain.interrupter.interrupt().await;
                             }
                             stash.push_back(v);
                             continue;
                         }
+                        // Wake up regularly to check the stop button.
+                        _ = tick => Some(TICK.into()),
                     },
-                    None => rx.recv().await,
+                    None => tokio::select! {
+                        c = rx.recv() => c,
+                        _ = tick => Some(TICK.into()),
+                    },
                 };
+                if wingsuit_windows::stop::requested() && !interrupted {
+                    eprintln!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
+                    interrupted = true;
+                    let brain = if smart { &self.smart } else { &self.fast };
+                    brain.interrupter.interrupt().await;
+                }
+                if chunk.as_deref() == Some(TICK) {
+                    continue;
+                }
                 let Some(chunk) = chunk else { break };
+                reply_chars += chunk.len();
+                if !rambled && !interrupted && step_log.is_empty() && !done && reply_chars > 1200 {
+                    rambled = true;
+                    eprintln!("[end+{:>4} ms]   {brain_name} is writing prose instead of acting: cutting it off", ms(Instant::now()));
+                    let brain = if smart { &self.smart } else { &self.fast };
+                    brain.interrupter.interrupt().await;
+                }
                 if first_token {
                     first_token = false;
                     eprintln!("[end+{:>4} ms]   {brain_name}: first token", ms(Instant::now()));
@@ -307,6 +354,9 @@ impl<'a> Engine<'a> {
                         escalate: &mut escalate,
                         want_look: &mut want_look,
                         expanded: &mut expanded,
+                        pending_confirm: &mut pending_confirm,
+                        question: &mut question,
+                        halted: &mut halted,
                     });
                 }
             }
@@ -321,6 +371,9 @@ impl<'a> Engine<'a> {
                     escalate: &mut escalate,
                     want_look: &mut want_look,
                     expanded: &mut expanded,
+                    pending_confirm: &mut pending_confirm,
+                    question: &mut question,
+                    halted: &mut halted,
                 });
             }
             let result = match done_rx.await.context("session stopped")? {
@@ -338,9 +391,53 @@ impl<'a> Engine<'a> {
                 self.fast.record(&result.usage);
             }
             history.extend(step_log.iter().cloned());
+            if wingsuit_windows::stop::requested() {
+                stopped = true;
+                break;
+            }
+            if rambled {
+                step_log.push("Your last reply was long prose with no actions and was cut off. Reply ONLY with action lines; think silently.".into());
+                if smart {
+                    smart_steps = smart_steps.max(1);
+                }
+                continue;
+            }
             if interrupted || result.interrupted {
                 eprintln!("[end+{:>4} ms]   interrupted", ms(Instant::now()));
                 break;
+            }
+            // A risky action waits for the user's OK.
+            if let Some((action, id, reason)) = pending_confirm.take() {
+                eprintln!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
+                let answer = listen_answer(&mut voice, Duration::from_secs(30)).await;
+                if answer.as_deref().is_some_and(wingsuit_core::safety::is_yes) {
+                    eprintln!("  confirmed");
+                    match self.backend.execute_with(&snap, &action, id, frame.as_ref()) {
+                        Ok(_) => {
+                            first_action.get_or_insert(Instant::now());
+                            step_log.push(format!("(user confirmed) {reason} -> ok"));
+                        }
+                        Err(e) => step_log.push(format!("{reason} -> FAILED: {e:#}")),
+                    }
+                } else {
+                    eprintln!("  cancelled ({})", answer.unwrap_or_else(|| "no answer".into()));
+                    break;
+                }
+            }
+            // The model asked something: get the answer and keep going.
+            if let Some(q) = question.take() {
+                println!("\nwingsuit asks: {q}");
+                eprintln!("  (answer by voice: hold Right Ctrl; or type it)");
+                match listen_answer(&mut voice, Duration::from_secs(60)).await {
+                    Some(a) => {
+                        eprintln!("  you answered: {a}");
+                        step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\""));
+                    }
+                    None => {
+                        eprintln!("  no answer: stopping");
+                        break;
+                    }
+                }
             }
             if done {
                 finished = true;
@@ -379,10 +476,13 @@ impl<'a> Engine<'a> {
         if let Some(o) = &self.overlay {
             o.idle();
         }
+        if stopped {
+            eprintln!("[end+{:>4} ms]   stopped by you (Esc or mouse)", ms(Instant::now()));
+        }
         eprintln!(
             "--- first action {} ms, {}, {} fast + {} smart steps | total so far: {}",
             first_action.map(ms).map(|v| v.to_string()).unwrap_or("-".into()),
-            if finished { "finished" } else { "not finished" },
+            if finished { "finished" } else if stopped { "stopped" } else { "not finished" },
             fast_steps,
             smart_steps,
             self.total
@@ -395,10 +495,17 @@ impl<'a> Engine<'a> {
 
     fn handle_line(&self, line: &str, snap: &wingsuit_windows::WindowSnapshot, frame: Option<&Frame>, t0: Instant, st: &mut StepState<'_>) {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
+        // After a pause point (confirmation or question) the rest of the reply waits.
+        if *st.halted || wingsuit_windows::stop::requested() {
+            return;
+        }
         let Some(parsed) = parse_line(line) else { return };
         let action = match parsed {
             Ok(a) => a,
-            Err(ParseError::Prose) => return,
+            Err(ParseError::Prose) => {
+                eprintln!("[end+{:>4} ms]   ~ ignored: {}", ms(Instant::now()), win::short(line, 90));
+                return;
+            }
             Err(e) => {
                 st.step_log.push(format!("{line} -> invalid ({e})"));
                 return;
@@ -417,6 +524,17 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let shown = id.and_then(|i| snap.snapshot.find(i)).map(|n| format!("{line} -> {}", label(n))).unwrap_or_else(|| line.to_string());
+        if !self.agent.yes
+            && !self.agent.dry_run
+            && let Some(reason) = wingsuit_core::safety::needs_confirmation(&action, id.and_then(|i| snap.snapshot.find(i)))
+        {
+            if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
+                self.look(n.rect);
+            }
+            *st.pending_confirm = Some((action, id, reason));
+            *st.halted = true;
+            return;
+        }
         // Move the agent cursor to what's being acted on.
         if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
             self.look(n.rect);
@@ -430,6 +548,7 @@ impl<'a> Engine<'a> {
                 Action::Say(t) => Outcome::Say(t.clone()),
                 Action::Escalate => Outcome::Escalate,
                 Action::Look => Outcome::Look,
+                Action::Ask(q) => Outcome::Ask(q.clone()),
                 _ => Outcome::Ok,
             })
         } else {
@@ -446,8 +565,15 @@ impl<'a> Engine<'a> {
             Ok(Outcome::Expand(i)) => {
                 st.expanded.insert(i);
             }
-            Ok(Outcome::Look) => *st.want_look = true,
+            Ok(Outcome::Look) => {
+                eprintln!("[end+{:>4} ms]   > look (fresh screenshot next step)", ms(at));
+                *st.want_look = true;
+            }
             Ok(Outcome::Escalate) => *st.escalate = true,
+            Ok(Outcome::Ask(q)) => {
+                *st.question = Some(q);
+                *st.halted = true;
+            }
             Ok(Outcome::Say(t)) => println!("wingsuit: {t}"),
             Ok(Outcome::Done(t)) => {
                 *st.done = true;
@@ -470,6 +596,48 @@ struct StepState<'s> {
     escalate: &'s mut bool,
     want_look: &'s mut bool,
     expanded: &'s mut HashSet<usize>,
+    pending_confirm: &'s mut Option<(Action, Option<usize>, String)>,
+    question: &'s mut Option<String>,
+    halted: &'s mut bool,
+}
+
+/// Wait for the user's answer: the next spoken utterance in live mode, or a
+/// typed line otherwise. `None` on timeout.
+async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    match voice {
+        Some((rx, _)) => loop {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(Voice::Final { text, .. })) if !text.trim().is_empty() => return Some(text),
+                Ok(Some(Voice::End)) | Ok(None) | Err(_) => return None,
+                Ok(Some(_)) => continue,
+            }
+        },
+        None => {
+            let read = tokio::task::spawn_blocking(|| {
+                let mut s = String::new();
+                std::io::stdin().read_line(&mut s).ok().map(|_| s.trim().to_string())
+            });
+            match tokio::time::timeout_at(deadline, read).await {
+                Ok(Ok(Some(s))) if !s.is_empty() => Some(s),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The window's biggest content area has nothing the tree can describe: a
+/// childless Document/Pane/Custom covering at least a third of the window.
+fn blank_main_area(s: &Snapshot) -> bool {
+    let area = |r: &Rect| ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+    let total = area(&s.root.rect).max(1);
+    fn walk(n: &wingsuit_core::UiNode, total: i64, area: &dyn Fn(&Rect) -> i64) -> bool {
+        let blank = matches!(n.role.as_str(), "Document" | "Pane" | "Custom" | "Image")
+            && n.children.is_empty()
+            && area(&n.rect) * 3 >= total;
+        blank || n.children.iter().any(|c| walk(c, total, area))
+    }
+    walk(&s.root, total, &area)
 }
 
 fn pixel_of(a: &Action) -> Option<(f32, f32)> {

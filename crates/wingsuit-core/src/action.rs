@@ -86,6 +86,8 @@ pub enum Action {
     TypeText(String),
     /// The fast model hands the task to the smart, vision-capable one.
     Escalate,
+    /// Ask the user a question and continue with their answer.
+    Ask(String),
     Say(String),
     /// Text that should appear on screen once the task succeeded.
     Expect(String),
@@ -116,20 +118,35 @@ pub enum ParseError {
 
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
-    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate",
+    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask",
     "wait", "say", "expect", "done",
 ];
 
 /// Parse one line. Blank lines, comments (`#`, `//`) and code fences return `None`.
 pub fn parse_line(line: &str) -> Option<Result<Action, ParseError>> {
+    let line = line.trim();
+    // Models trained on tool calling sometimes write
+    // <invoke name="click_at">412 230</invoke>: read it as "click_at 412 230".
+    let unwrapped;
+    let line = if let Some(rest) = line.strip_prefix("<invoke name=\"") {
+        let (name, rest) = rest.split_once('"')?;
+        let args = rest.trim_start_matches('>').trim_end_matches("</invoke>");
+        let args = args.trim().trim_start_matches("<parameter").trim();
+        unwrapped = format!("{name} {args}");
+        unwrapped.as_str()
+    } else if line.starts_with("</") || line.starts_with("<function_calls") || line.starts_with("<parameter") {
+        return None;
+    } else {
+        line
+    };
     let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
     if line.is_empty() || line.starts_with("# ") || line.starts_with("//") || line.starts_with("```") {
         return None;
     }
-    let (verb, rest) = match line.split_once(char::is_whitespace) {
-        Some((v, r)) => (v, r.trim()),
-        None => (line, ""),
-    };
+    // The verb is the leading word; tolerate "click_at(412, 230)" and "key: ctrl+z".
+    let end = line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(line.len());
+    let (verb, rest) = line.split_at(end);
+    let rest = rest.trim().trim_start_matches([':', '(']).trim_end_matches(')').trim();
     let verb = verb.to_ascii_lowercase();
     if !VERBS.contains(&verb.as_str()) {
         return Some(Err(ParseError::Prose));
@@ -157,6 +174,8 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "expand" => Ok(Action::Expand(target_only(rest)?)),
         "look" | "screenshot" => Ok(Action::Look),
         "escalate" => Ok(Action::Escalate),
+        "ask" if !rest.is_empty() => Ok(Action::Ask(unquote(rest))),
+        "ask" => Err(ParseError::MissingArg(verb.into())),
         "click_at" | "double_click_at" | "right_click_at" | "hover" => {
             let n = numbers(rest);
             let [x, y] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };
@@ -304,6 +323,12 @@ mod tests {
         assert_eq!(p("scroll 5 6 -3"), Action::Scroll(5.0, 6.0, -3));
         assert_eq!(p("type_text 7"), Action::TypeText("7".into()));
         assert_eq!(p("look"), Action::Look);
+        assert_eq!(p("click_at(412, 230)"), Action::ClickAt(412.0, 230.0));
+        assert_eq!(p("key: ctrl+z"), Action::Key(vec!["ctrl".into(), "z".into()]));
+        assert_eq!(p("<invoke name=\"click_at\">660 229</invoke>"), Action::ClickAt(660.0, 229.0));
+        assert_eq!(p("<invoke name=\"key\">8</invoke>"), Action::Key(vec!["8".into()]));
+        assert!(parse_line("</invoke>").is_none());
+        assert_eq!(p("ask Which chat?"), Action::Ask("Which chat?".into()));
     }
 
     #[test]

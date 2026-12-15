@@ -179,6 +179,9 @@ struct AgentArgs {
     /// Reasoning effort for the smart model.
     #[arg(long, default_value = "medium")]
     smart_effort: String,
+    /// Don't ask before risky clicks (delete, send, pay...). Careful.
+    #[arg(long)]
+    yes: bool,
     /// Maximum steps for the smart model on one instruction.
     #[arg(long, default_value_t = 25)]
     max_smart_steps: usize,
@@ -737,7 +740,7 @@ mod win {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
                         }
-                        Ok(Outcome::Look | Outcome::Escalate) => {
+                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_)) => {
                             log.push(format!("step {step}: {line} (not supported in one-off mode)"));
                         }
                         Ok(Outcome::Expand(id)) => {

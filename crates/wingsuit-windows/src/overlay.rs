@@ -639,10 +639,12 @@ impl Painter {
             // The user moved the mouse (not to where we are clicking): hand back control.
             let cur = cursor_pos();
             let moved = (cur.0 - last_cursor.0).abs() + (cur.1 - last_cursor.1).abs() > 3;
-            let ours = (cur.0 as f32 - target.0).abs() < 4.0 && (cur.1 as f32 - target.1).abs() < 4.0;
+            let ours = crate::stop::agent_moving() || ((cur.0 as f32 - target.0).abs() < 4.0 && (cur.1 as f32 - target.1).abs() < 4.0);
             if moved && !ours && want_visible {
+                // The user grabbed the mouse: give it back and stop the agent.
                 want_visible = false;
                 restore_system_cursor();
+                crate::stop::request();
             }
             last_cursor = cur;
             if want_visible && last_look.elapsed() > IDLE_AFTER {

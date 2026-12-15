@@ -5,6 +5,7 @@
 
 pub mod events;
 pub mod overlay;
+pub mod stop;
 pub mod vision;
 
 use std::time::Duration;
@@ -32,6 +33,8 @@ pub enum Outcome {
     Look,
     /// Hand the task to the smart model.
     Escalate,
+    /// Ask the user and continue with the answer.
+    Ask(String),
     Done(String),
 }
 
@@ -41,6 +44,9 @@ pub struct Backend {
     /// keeps its id across snapshots, so the model can reuse ids and the live
     /// session can be sent only what changed.
     ids: std::cell::RefCell<std::collections::HashMap<String, usize>>,
+    /// Chromium windows whose page never exposed content (e.g. a canvas):
+    /// don't wait for it again on every snapshot.
+    no_web_content: std::cell::RefCell<std::collections::HashSet<usize>>,
 }
 
 /// A snapshot plus the live elements its ids point to.
@@ -58,7 +64,7 @@ impl Backend {
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             );
         }
-        Ok(Self { automation: new_automation().context("initialising UI Automation")?, ids: Default::default() })
+        Ok(Self { automation: new_automation().context("initialising UI Automation")?, ids: Default::default(), no_web_content: Default::default() })
     }
 
     /// Top-level window whose title contains `needle` (case-insensitive).
@@ -128,11 +134,17 @@ impl Backend {
     pub fn snapshot(&self, window: &UIElement) -> Result<WindowSnapshot> {
         let mut snap = self.snapshot_once(window)?;
         let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
-        let mut tries = 0;
-        while chromium && !has_web_content(&snap.snapshot.root) && tries < 8 {
-            std::thread::sleep(Duration::from_millis(100));
-            snap = self.snapshot_once(window)?;
-            tries += 1;
+        let root = snap.snapshot.root.id;
+        if chromium && !has_web_content(&snap.snapshot.root) && !self.no_web_content.borrow().contains(&root) {
+            let mut tries = 0;
+            while !has_web_content(&snap.snapshot.root) && tries < 8 {
+                std::thread::sleep(Duration::from_millis(100));
+                snap = self.snapshot_once(window)?;
+                tries += 1;
+            }
+            if !has_web_content(&snap.snapshot.root) {
+                self.no_web_content.borrow_mut().insert(root);
+            }
         }
         Ok(snap)
     }
@@ -182,6 +194,20 @@ impl Backend {
 
     /// Like [`Backend::execute`], with the screenshot pixel actions refer to.
     pub fn execute_with(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>, frame: Option<&vision::Frame>) -> Result<Outcome> {
+        if stop::requested() {
+            bail!("stopped by the user");
+        }
+        // Our own mouse movement must not look like the user taking over.
+        stop::agent_input(match action {
+            Action::Drag(..) => 1200,
+            _ => 400,
+        });
+        let r = self.execute_inner(snap, action, target, frame);
+        stop::agent_input(150);
+        r
+    }
+
+    fn execute_inner(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>, frame: Option<&vision::Frame>) -> Result<Outcome> {
         let at = |x: f32, y: f32| -> Result<Point> {
             let f = frame.ok_or_else(|| anyhow!("pixel actions need a screenshot: use look first"))?;
             let (sx, sy) = f.to_screen(x, y);
@@ -216,6 +242,7 @@ impl Backend {
             Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
             Action::Look => return Ok(Outcome::Look),
             Action::Escalate => return Ok(Outcome::Escalate),
+            Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
             Action::ClickAt(x, y) => {
                 let _ = snap.window.set_focus();
                 mouse().click(&at(*x, *y)?)?

@@ -7,6 +7,7 @@
 
 pub mod action;
 pub mod reflex;
+pub mod safety;
 pub mod ui;
 
 pub use action::{Action, ParseError, Target, parse_line};
