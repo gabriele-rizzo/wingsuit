@@ -10,6 +10,7 @@
 pub mod apps;
 pub mod ax;
 pub mod events;
+pub mod glow;
 pub mod input;
 pub mod speech;
 pub mod overlay;

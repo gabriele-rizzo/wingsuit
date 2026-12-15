@@ -3,9 +3,9 @@
 //! `apps`, `events`, `overlay`, `stop` and `vision` modules.
 
 #[cfg(target_os = "macos")]
-pub use wingsuit_macos::{Backend, Window, WindowSnapshot, apps, events, keys_down, overlay, stop, vision};
+pub use wingsuit_macos::{Backend, Window, WindowSnapshot, apps, events, glow, keys_down, overlay, stop, vision};
 #[cfg(windows)]
-pub use wingsuit_windows::{Backend, WindowSnapshot, apps, events, keys_down, overlay, stop, vision};
+pub use wingsuit_windows::{Backend, WindowSnapshot, apps, events, glow, keys_down, overlay, stop, vision};
 
 /// A top-level window.
 #[cfg(windows)]

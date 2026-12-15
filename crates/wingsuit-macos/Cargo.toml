@@ -17,3 +17,8 @@ objc2-foundation = { version = "0.3", features = ["NSArray", "NSEnumerator", "NS
 objc2-speech = "0.3"
 objc2-avf-audio = { version = "0.3", features = ["AVAudioBuffer", "AVAudioFormat", "AVAudioTypes"] }
 block2 = "0.6"
+# The agent cursor and glow (overlay host process).
+objc2-app-kit = "0.3"
+objc2-quartz-core = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"

@@ -3,3 +3,4 @@
 /evals/audio/
 *.log
 .env
+.DS_Store

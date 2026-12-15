@@ -388,6 +388,9 @@ fn build_provider(kind: ProviderKind, model: Option<String>, base_url: Option<St
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // macOS: this process may be the agent cursor/glow host (see wingsuit_macos::overlay).
+    #[cfg(target_os = "macos")]
+    wingsuit_macos::overlay::run_host_if_requested();
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
     #[cfg(target_os = "macos")]
@@ -422,7 +425,27 @@ async fn main() -> Result<()> {
         Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
             eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
-        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, ask, live, eval, listen or voice"),
+        Command::Demo { target, interval } => mac::demo(&target, interval),
+        Command::GlowDemo { seconds } => {
+            use wingsuit_macos::glow::{Glow, GlowMode};
+            let glow = Glow::start()?;
+            let phase = std::time::Duration::from_secs_f32(seconds);
+            eprintln!("listening…");
+            glow.set(GlowMode::Listening);
+            std::thread::sleep(phase);
+            eprintln!("working…");
+            glow.set(GlowMode::Working);
+            std::thread::sleep(phase);
+            eprintln!("ready…");
+            glow.set(GlowMode::Ready);
+            std::thread::sleep(phase / 2);
+            eprintln!("off");
+            glow.set(GlowMode::Off);
+            std::thread::sleep(std::time::Duration::from_millis(900));
+            Ok(())
+        }
+        Command::RestoreCursor => Ok(()),
+        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, demo, glow-demo, ask, live, eval, listen or voice"),
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -554,6 +577,31 @@ mod mac {
         let ms = t.elapsed().as_millis();
         print!("{}", snap.snapshot.render(RenderOptions::default()));
         eprintln!("\n{} elements captured in {ms} ms", snap.snapshot.node_count);
+        Ok(())
+    }
+
+    /// Tour a window's controls with the agent cursor (no model calls).
+    pub fn demo(target: &Target, interval: u64) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let snap = backend.snapshot(&window)?;
+        let mut stops = Vec::new();
+        fn collect<'a>(n: &'a wingsuit_core::UiNode, out: &mut Vec<&'a wingsuit_core::UiNode>) {
+            if (n.actionable || n.editable) && !n.rect.is_empty() {
+                out.push(n);
+            }
+            n.children.iter().for_each(|c| collect(c, out));
+        }
+        collect(&snap.snapshot.root, &mut stops);
+        let overlay = wingsuit_macos::overlay::Overlay::start()?;
+        for n in stops.iter().step_by((stops.len() / 8).max(1)).take(8) {
+            eprintln!("looking at {}", wingsuit_core::ui::label(n));
+            let (x, y) = n.rect.center();
+            overlay.look_at(x, y);
+            std::thread::sleep(std::time::Duration::from_millis(interval));
+        }
+        overlay.idle();
+        std::thread::sleep(std::time::Duration::from_millis(600));
         Ok(())
     }
 
