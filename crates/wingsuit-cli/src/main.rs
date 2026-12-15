@@ -237,6 +237,17 @@ struct AgentArgs {
     /// Maximum steps for the smart model on one instruction.
     #[arg(long, default_value_t = 25)]
     max_smart_steps: usize,
+    /// Decision model (Laya, or any Jev-compatible /v1/systemone server) to
+    /// route commands before the LLM, e.g. http://127.0.0.1:8000. Off when unset.
+    /// Control names and the instruction are sent there: keep it local unless you mean it.
+    #[arg(long, env = "WINGSUIT_LAYA_URL")]
+    laya_url: Option<String>,
+    /// Bearer key for the decision model server.
+    #[arg(long, env = "LAYA_API_KEY", hide_env_values = true)]
+    laya_key: Option<String>,
+    /// Act without the LLM only above this Laya confidence.
+    #[arg(long, default_value_t = 0.9)]
+    laya_act_at: f64,
 }
 
 impl Target {
@@ -260,6 +271,11 @@ impl AgentArgs {
             yes: self.yes,
             pace: self.pace,
             memory: !self.no_memory,
+            route: self.laya_url.as_ref().map(|url| wingsuit_agent::route::RouteConfig {
+                decider: wingsuit_agent::route::DeciderConfig { url: url.clone(), api_key: self.laya_key.clone(), ..Default::default() },
+                act_at: self.laya_act_at,
+                ..Default::default()
+            }),
         }
     }
 

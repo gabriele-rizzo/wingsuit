@@ -9,8 +9,12 @@
 //!   other server that speaks `/chat/completions`.
 //! - [`Provider::ClaudeAgent`]: the user's own installed Claude Code, signed in
 //!   with their Claude subscription (see [`claude_agent`]).
+//!
+//! [`decider`] is the other kind of backend: a small decision model (Laya)
+//! that answers typed questions instead of writing text.
 
 pub mod claude_agent;
+pub mod decider;
 pub mod session;
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use claude_agent::ClaudeAgent;
+pub use decider::{Decider, DeciderConfig};
 pub use session::{ClaudeSession, Interrupter, TurnResult};
 
 #[derive(Debug, Clone)]

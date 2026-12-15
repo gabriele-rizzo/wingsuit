@@ -9244,6 +9244,7 @@ name = "wingsuit-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sherpa-onnx",

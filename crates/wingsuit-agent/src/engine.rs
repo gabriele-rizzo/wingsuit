@@ -14,7 +14,8 @@
 //!                 executor + agent cursor
 //! ```
 //!
-//! A command goes: reflex layer (no model) -> fast brain (accessibility tree,
+//! A command goes: reflex layer (no model) -> app memory -> decision model
+//! (Laya, optional: one-click commands, or "needs vision") -> fast brain (accessibility tree,
 //! one or two steps) -> smart brain when needed: the fast brain says
 //! `escalate` (the tree can't show what's needed, or the app must be
 //! explored) or the task isn't done after two fast steps. The smart brain gets
@@ -43,7 +44,8 @@ use crate::{audio as voice, helpers as win, log, prompt};
 #[derive(Debug, Clone, Default)]
 pub struct CommandReport {
     /// What carried it out: "reflex", "launch" (open an app, no model),
-    /// "replay" (app memory, no model), "fast" or "smart".
+    /// "replay" (app memory, no model), "decide" (decision model, no LLM),
+    /// "fast" or "smart".
     pub path: &'static str,
     /// From `t0` (end of speech, or when the typed instruction was given).
     pub first_action_ms: Option<u64>,
@@ -283,6 +285,8 @@ pub(crate) struct Engine<'a> {
     /// Someone can answer confirmations and questions (false in the eval:
     /// the command stops instead of waiting).
     interactive: bool,
+    /// Decision model (Laya) between app memory and the brains.
+    router: Option<crate::route::Router>,
 }
 
 impl<'a> Engine<'a> {
@@ -301,7 +305,12 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         wingsuit_windows::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, total: Usage::default(), memory, recent: VecDeque::new(), interactive })
+        let router = agent.route.clone().map(crate::route::Router::new);
+        if let Some(r) = &router {
+            r.prewarm().await;
+            log!("decision model: {}", r.label());
+        }
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, total: Usage::default(), memory, recent: VecDeque::new(), interactive, router })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -389,6 +398,28 @@ impl<'a> Engine<'a> {
         crate::memory::app_key(&process, &snap.snapshot.window_title, address.as_deref())
     }
 
+    /// Run a plan made without a model (reflex or decision model).
+    /// Returns when the first action ran and whether all of them succeeded.
+    fn run_plan(&self, snap: &wingsuit_windows::WindowSnapshot, plan: &wingsuit_core::reflex::Plan, t0: Instant) -> (Option<Instant>, bool) {
+        let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
+        let mut first = None;
+        let mut ok = true;
+        for a in &plan.actions {
+            let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
+            if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
+                self.look(n.rect);
+            }
+            first.get_or_insert(Instant::now());
+            if !self.agent.dry_run
+                && let Err(e) = self.backend.execute(snap, a, id)
+            {
+                ok = false;
+                log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
+            }
+        }
+        (first, ok)
+    }
+
     fn look(&self, rect: Rect) {
         if let (Some(o), false) = (&self.overlay, rect.is_empty()) {
             let (x, y) = rect.center();
@@ -452,21 +483,7 @@ impl<'a> Engine<'a> {
             && let Some(plan) = wingsuit_core::reflex::plan(text, &snap.snapshot)
         {
             log!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
-            let mut first = None;
-            let mut ok = true;
-            for a in &plan.actions {
-                let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
-                if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
-                    self.look(n.rect);
-                }
-                first.get_or_insert(Instant::now());
-                if !self.agent.dry_run
-                    && let Err(e) = self.backend.execute(&snap, a, id)
-                {
-                    ok = false;
-                    log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
-                }
-            }
+            let (first, ok) = self.run_plan(&snap, &plan, t0);
             log!("[end+{:>4} ms] done (0 tokens)", ms(Instant::now()));
             emit(AgentEvent::Finished { finished: true, stopped: false });
             return Ok(report("reflex", first, ok, if ok { "done" } else { "an action failed" }, Usage::default(), vec![plan.summary.clone()]));
@@ -513,14 +530,39 @@ impl<'a> Engine<'a> {
             }
         }
 
+        // 1d. Decision model: one forward pass, no tokens. It clicks a
+        // control for a one-click command, or sends the task straight to the
+        // smart brain when it needs vision. Unsure, slow or down: carry on.
+        let mut needs_vision = false;
+        if !self.agent.no_reflex
+            && let Some(router) = &self.router
+        {
+            match router.route(text, &snap.snapshot).await {
+                Ok(crate::route::Route::Act(plan)) => {
+                    log!("[end+{:>4} ms] decision model: {} (no LLM)", ms(Instant::now()), plan.summary);
+                    let (first, ok) = self.run_plan(&snap, &plan, t0);
+                    emit(AgentEvent::Finished { finished: true, stopped: false });
+                    return Ok(report("decide", first, ok, if ok { "done" } else { "an action failed" }, Usage::default(), vec![plan.summary.clone()]));
+                }
+                Ok(crate::route::Route::Smart(why)) => {
+                    log!("[end+{:>4} ms]   decision model: {why}", ms(Instant::now()));
+                    needs_vision = true;
+                }
+                Ok(crate::route::Route::Pass(why)) => log!("[end+{:>4} ms]   decision model: pass ({why})", ms(Instant::now())),
+                Err(e) => log!("[end+{:>4} ms]   decision model unavailable: {e:#}", ms(Instant::now())),
+            }
+        }
+
         // 2. Fast brain, then the smart one if needed. A window whose main
         // area is blank to the accessibility tree (canvas, game, 3D view) goes
         // straight to the smart brain.
         // (Not for browsers/Electron apps: their own controls are readable, so the
         // fast brain tries first and escalates by itself if the page needs vision.)
         let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
-        let mut smart = !chromium && blank_main_area(&snap.snapshot);
-        if smart {
+        let mut smart = needs_vision || (!chromium && blank_main_area(&snap.snapshot));
+        if needs_vision {
+            log!("[end+{:>4} ms]   using the smart brain (vision)", ms(Instant::now()));
+        } else if smart {
             log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
         } else if self.agent.memory && self.memory.needs_vision(&app) {
             log!("[end+{:>4} ms]   {app} needs vision (remembered): using the smart brain", ms(Instant::now()));

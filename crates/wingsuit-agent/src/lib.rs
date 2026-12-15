@@ -4,12 +4,14 @@
 //!   runtime (`live`) and typed instructions (`ask`).
 //! - [`events`]: what the engine is doing, for the CLI to print and the app to show.
 //! - [`config`]: settings (target window, models, activation).
+//! - [`route`]: the decision model (Laya) between app memory and the brains.
 
 pub mod config;
 pub mod eval;
 pub mod events;
 pub mod memory;
 pub mod prompt;
+pub mod route;
 pub mod wake;
 
 #[cfg(windows)]

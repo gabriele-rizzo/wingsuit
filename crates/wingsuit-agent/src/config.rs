@@ -32,6 +32,8 @@ pub struct AgentConfig {
     pub pace: u64,
     /// Remember tips and recipes per app (%APPDATA%\wingsuit\memory).
     pub memory: bool,
+    /// Decision model (Laya) between app memory and the brains; `None` = off.
+    pub route: Option<crate::route::RouteConfig>,
 }
 
 impl Default for AgentConfig {
@@ -50,6 +52,7 @@ impl Default for AgentConfig {
             yes: false,
             pace: 0,
             memory: true,
+            route: None,
         }
     }
 }
