@@ -9284,6 +9284,7 @@ dependencies = [
  "uiautomation",
  "wingsuit-agent",
  "wingsuit-core",
+ "wingsuit-macos",
  "wingsuit-providers",
  "wingsuit-voice",
  "wingsuit-windows",
@@ -9294,6 +9295,17 @@ name = "wingsuit-core"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "wingsuit-macos"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "core-foundation",
+ "core-graphics",
+ "libc",
+ "wingsuit-core",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@
 //! `wingsuit do "<instruction>"` runs the agent loop and prints a timeline:
 //! snapshot time, time to first token, time to first action, total.
 
-// Only the Windows backend exists so far: elsewhere the CLI is a stub.
+// Only Windows has every command so far; elsewhere much of the CLI is unused.
 #![cfg_attr(not(windows), allow(unused))]
 
 use wingsuit_agent::prompt;
@@ -332,10 +332,17 @@ fn build_provider(kind: ProviderKind, model: Option<String>, base_url: Option<St
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    match cli.command {
+        Command::Tree { target } => mac::tree(&target),
+        Command::Act { line, target } => mac::act(&line, &target),
+        Command::Bench { runs } => mac::bench(runs),
+        _ => anyhow::bail!("on macOS only tree, act and bench work so far"),
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = cli;
-        anyhow::bail!("only the Windows backend exists so far");
+        anyhow::bail!("only the Windows and macOS backends exist so far");
     }
     #[cfg(windows)]
     match cli.command {
@@ -405,6 +412,100 @@ async fn main() -> Result<()> {
             voice::listen(file, ptt, partial_ms, silence_ms, seconds)
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use wingsuit_macos::{Backend, Window};
+
+    fn pick_window(backend: &Backend, target: &Target) -> Result<Window> {
+        if target.delay > 0 {
+            eprintln!("Switch to the target window — using the frontmost window in {}s…", target.delay);
+            std::thread::sleep(std::time::Duration::from_secs(target.delay));
+        }
+        match &target.window {
+            Some(title) => {
+                let w = backend.find_window(title)?;
+                backend.activate(&w)?;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(w)
+            }
+            None => backend.target_window(),
+        }
+    }
+
+    pub fn tree(target: &Target) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let t = Instant::now();
+        let snap = backend.snapshot(&window)?;
+        let ms = t.elapsed().as_millis();
+        print!("{}", snap.snapshot.render(RenderOptions::default()));
+        eprintln!("\n{} elements captured in {ms} ms", snap.snapshot.node_count);
+        Ok(())
+    }
+
+    pub fn act(line: &str, target: &Target) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let action = match parse_line(line) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => anyhow::bail!("{e}"),
+            None => anyhow::bail!("empty action"),
+        };
+        let t = Instant::now();
+        let snap = backend.snapshot(&window)?;
+        let id = match action.target() {
+            Some(t) => Some(snap.snapshot.resolve(t).map_err(anyhow::Error::msg)?.id),
+            None => None,
+        };
+        let shown = id.and_then(|i| snap.snapshot.find(i)).map(wingsuit_core::ui::label).unwrap_or_default();
+        let at = Instant::now();
+        backend.execute(&snap, &action, id)?;
+        eprintln!("{line} -> {shown}: snapshot+resolve {} ms, action {} ms", at.duration_since(t).as_millis(), at.elapsed().as_millis());
+        Ok(())
+    }
+
+    pub fn bench(runs: usize) -> Result<()> {
+        let backend = Backend::new()?;
+        println!("{:<34} {:>6} {:>8} {:>8} {:>8} {:>7}", "window", "elems", "min ms", "med ms", "chars", "~tokens");
+        for (title, window) in backend.top_level_windows()? {
+            let mut times = Vec::new();
+            let mut last = None;
+            for _ in 0..runs.max(1) {
+                let t = Instant::now();
+                match backend.snapshot(&window) {
+                    Ok(s) => {
+                        times.push(t.elapsed().as_secs_f64() * 1000.0);
+                        last = Some(s);
+                    }
+                    Err(e) => {
+                        println!("{:<34} error: {e:#}", short(&title, 34));
+                        break;
+                    }
+                }
+            }
+            let Some(snap) = last else { continue };
+            times.sort_by(f64::total_cmp);
+            let text = snap.snapshot.render(RenderOptions::default());
+            println!(
+                "{:<34} {:>6} {:>8.1} {:>8.1} {:>8} {:>7}",
+                short(&title, 34),
+                snap.snapshot.node_count,
+                times[0],
+                times[times.len() / 2],
+                text.len(),
+                text.len() * 10 / 32
+            );
+        }
+        println!("(~tokens = chars / 3.2, an estimate)");
+        Ok(())
+    }
+
+    fn short(s: &str, n: usize) -> String {
+        if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
     }
 }
 

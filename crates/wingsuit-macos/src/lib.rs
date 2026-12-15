@@ -1,0 +1,538 @@
+//! macOS backend: reads a window's accessibility tree (AXUIElement) and
+//! executes [`wingsuit_core::Action`]s against it.
+//!
+//! Roles are mapped to the same names the Windows backend uses ("Button",
+//! "Edit", "MenuItem"…) so the prompt, reflex layer and resolver work
+//! unchanged. Coordinates are global display points.
+
+#![cfg(target_os = "macos")]
+
+pub mod ax;
+pub mod input;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use ax::{AxElement, Value};
+use core_foundation::array::CFArray;
+use core_foundation::base::TCFType;
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
+pub use wingsuit_core::Outcome;
+use wingsuit_core::{Action, Rect, Snapshot, UiNode};
+
+/// Stop reading a window past this many elements (huge web pages, long lists).
+const MAX_NODES: usize = 4000;
+const MAX_DEPTH: usize = 64;
+
+/// A top-level window of some app.
+#[derive(Clone)]
+pub struct Window {
+    pub el: AxElement,
+    pub pid: i32,
+}
+
+impl Window {
+    pub fn title(&self) -> String {
+        self.el.string("AXTitle").unwrap_or_default()
+    }
+
+    fn app(&self) -> AxElement {
+        AxElement::application(self.pid)
+    }
+}
+
+/// A snapshot plus the live elements its ids point to.
+pub struct WindowSnapshot {
+    pub snapshot: Snapshot,
+    pub window: Window,
+    elements: HashMap<usize, AxElement>,
+}
+
+pub struct Backend {
+    /// Stable ids: element hash -> small number, kept across snapshots.
+    ids: RefCell<HashMap<(i32, u64), usize>>,
+    attrs: CFArray<CFString>,
+}
+
+// Order of `Backend::attrs`.
+const ATTRS: &[&str] = &[
+    "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXPosition", "AXSize", "AXEnabled", "AXFocused", "AXChildren",
+    "AXPlaceholderValue", "AXSelected",
+];
+
+impl Backend {
+    /// Fails with instructions when this process has no Accessibility access
+    /// (and asks macOS to show its permission dialog).
+    pub fn new() -> Result<Self> {
+        if !ax::trusted(true) {
+            bail!(
+                "Wingsuit needs Accessibility access. Open System Settings > Privacy & Security > Accessibility, \
+                 turn on the app you're running wingsuit from (your terminal), then run it again."
+            );
+        }
+        // Give up quickly on apps that don't answer.
+        AxElement::system_wide().set_timeout(2.0);
+        let attrs = CFArray::from_CFTypes(&ATTRS.iter().map(|a| CFString::new(a)).collect::<Vec<_>>());
+        Ok(Self { ids: Default::default(), attrs })
+    }
+
+    /// Pids of apps with on-screen windows, front to back.
+    fn onscreen_pids(&self) -> Vec<i32> {
+        use core_graphics::window::{copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements, kCGWindowListOptionOnScreenOnly};
+        let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else {
+            return Vec::new();
+        };
+        let (k_pid, k_layer) = (CFString::new("kCGWindowOwnerPID"), CFString::new("kCGWindowLayer"));
+        let me = std::process::id() as i32;
+        let mut pids = Vec::new();
+        for item in list.iter() {
+            let dict: CFDictionary<CFString, core_foundation::base::CFType> =
+                unsafe { CFDictionary::wrap_under_get_rule(*item as core_foundation::dictionary::CFDictionaryRef) };
+            let num = |k: &CFString| dict.find(k).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i64());
+            if num(&k_layer) != Some(0) {
+                continue;
+            }
+            if let Some(pid) = num(&k_pid).map(|p| p as i32)
+                && pid != me
+                && !pids.contains(&pid)
+            {
+                pids.push(pid);
+            }
+        }
+        pids
+    }
+
+    /// Visible, titled top-level windows with their titles, front app first.
+    pub fn top_level_windows(&self) -> Result<Vec<(String, Window)>> {
+        let mut out = Vec::new();
+        for pid in self.onscreen_pids() {
+            for el in AxElement::application(pid).children("AXWindows") {
+                if el.boolean("AXMinimized").unwrap_or(false) {
+                    continue;
+                }
+                let title = el.string("AXTitle").unwrap_or_default();
+                if !title.trim().is_empty() {
+                    out.push((title, Window { el, pid }));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Top-level window whose title (or app name) contains `needle`
+    /// (case-insensitive).
+    pub fn find_window(&self, needle: &str) -> Result<Window> {
+        let needle = needle.to_lowercase();
+        let wins = self.top_level_windows()?;
+        if let Some((_, w)) = wins.iter().find(|(t, _)| t.to_lowercase().contains(&needle)) {
+            return Ok(w.clone());
+        }
+        // Many Mac windows are titled after the document, not the app.
+        wins.into_iter()
+            .find(|(_, w)| self.process_name(w).contains(&needle))
+            .map(|(_, w)| w)
+            .ok_or_else(|| anyhow!("no window title or app name contains \"{needle}\""))
+    }
+
+    /// Process id of the frontmost app.
+    pub fn frontmost_pid(&self) -> Option<i32> {
+        AxElement::system_wide()
+            .attr("AXFocusedApplication")
+            .and_then(Value::element)
+            .map(|a| a.pid())
+            // Not always answered: the front-most on-screen window's owner.
+            .or_else(|| self.onscreen_pids().into_iter().next())
+    }
+
+    /// The focused window of the frontmost app.
+    pub fn foreground_window(&self) -> Result<Window> {
+        let pid = self.frontmost_pid().ok_or_else(|| anyhow!("no frontmost app"))?;
+        let app = AxElement::application(pid);
+        let el = app
+            .attr("AXFocusedWindow")
+            .and_then(Value::element)
+            .or_else(|| app.attr("AXMainWindow").and_then(Value::element))
+            .or_else(|| app.children("AXWindows").into_iter().next())
+            .ok_or_else(|| anyhow!("the frontmost app has no window"))?;
+        Ok(Window { el, pid })
+    }
+
+    /// The window to act on: the frontmost one.
+    pub fn target_window(&self) -> Result<Window> {
+        self.foreground_window()
+    }
+
+    /// App name, lowercase ("safari", "calculator").
+    pub fn process_name(&self, w: &Window) -> String {
+        w.app().string("AXTitle").unwrap_or_default().to_lowercase()
+    }
+
+    pub fn same_process(&self, a: &Window, b: &Window) -> bool {
+        a.pid == b.pid
+    }
+
+    /// Bring a window to the front (un-minimizing it first).
+    pub fn activate(&self, w: &Window) -> Result<()> {
+        if w.el.boolean("AXMinimized").unwrap_or(false) {
+            let _ = w.el.set_bool("AXMinimized", false);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let _ = w.app().set_bool("AXFrontmost", true);
+        if !self.wait_frontmost(w.pid, 150) {
+            // macOS can refuse activation requested by a background process;
+            // asking Launch Services to open the (running) app always works.
+            if let Some(bundle) = bundle_path(w.pid) {
+                let _ = std::process::Command::new("open").arg("-a").arg(&bundle).status();
+            }
+        }
+        let _ = w.el.perform("AXRaise");
+        let _ = w.el.set_bool("AXMain", true);
+        if !self.wait_frontmost(w.pid, 1000) {
+            bail!("couldn't bring \"{}\" to the front", w.title());
+        }
+        Ok(())
+    }
+
+    fn wait_frontmost(&self, pid: i32, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if self.frontmost_pid() == Some(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Mouse input lands on whatever is on top: only click when the target
+    /// app is in front.
+    fn ensure_front(&self, w: &Window) -> Result<()> {
+        if self.frontmost_pid() == Some(w.pid) { Ok(()) } else { self.activate(w) }
+    }
+
+    /// Bring the open window best matching `query` to the front.
+    pub fn switch_to(&self, query: &str) -> Result<Window> {
+        let q = query.trim().trim_matches('"');
+        let w = self.find_window(q)?;
+        self.activate(&w)?;
+        Ok(w)
+    }
+
+    /// Launch an app by name and return its window once it appears (up to ~6 s).
+    pub fn open_app(&self, name: &str) -> Result<(String, Window)> {
+        let status = std::process::Command::new("open").args(["-a", name]).status().context("running open")?;
+        if !status.success() {
+            bail!("no app called \"{name}\"");
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            std::thread::sleep(Duration::from_millis(150));
+            if let Ok(fg) = self.foreground_window() {
+                let app = self.process_name(&fg);
+                if app.contains(&name.to_lowercase()) || name.to_lowercase().contains(&app) && !app.is_empty() {
+                    std::thread::sleep(Duration::from_millis(200));
+                    return Ok((fg.app().string("AXTitle").unwrap_or_else(|| name.to_string()), fg));
+                }
+            }
+        }
+        Err(anyhow!("{name} started but no window appeared"))
+    }
+
+    /// Titles of the open app windows.
+    pub fn window_titles(&self) -> Vec<String> {
+        self.top_level_windows().unwrap_or_default().into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// The text value of an element in a snapshot (never for password fields).
+    pub fn element_value(&self, snap: &WindowSnapshot, id: usize) -> Option<String> {
+        if snap.snapshot.find(id).is_some_and(|n| n.secret) {
+            return None;
+        }
+        snap.elements.get(&id)?.string("AXValue")
+    }
+
+    /// Read the window's tree. The app's menu bar is added under the window
+    /// (top-level menus, plus the items of an open menu).
+    pub fn snapshot(&self, w: &Window) -> Result<WindowSnapshot> {
+        // Electron apps only expose their content once asked.
+        let _ = w.app().set_bool("AXManualAccessibility", true);
+        let mut elements = HashMap::new();
+        let mut ids = self.ids.borrow_mut();
+        let window = match (w.el.attr("AXPosition"), w.el.attr("AXSize")) {
+            (Some(Value::Point(p)), Some(Value::Size(s))) => Rect { left: p.x as i32, top: p.y as i32, right: (p.x + s.width) as i32, bottom: (p.y + s.height) as i32 },
+            _ => Rect::default(),
+        };
+        let mut walk = Walk { backend: self, pid: w.pid, elements: &mut elements, ids: &mut ids, window };
+        let mut root = walk.node(&w.el, 0, false).ok_or_else(|| anyhow!("the window is not readable (closed or not answering)"))?;
+        if let Some(bar) = w.app().attr("AXMenuBar").and_then(Value::element)
+            && let Some(menu) = walk.node(&bar, 1, true)
+        {
+            root.children.push(menu);
+        }
+        let snapshot = Snapshot { window_title: root.name.clone(), root, node_count: elements.len() };
+        Ok(WindowSnapshot { snapshot, window: w.clone(), elements })
+    }
+
+    /// Run an action. `target` is the element id already resolved from the
+    /// action's target (see [`wingsuit_core::Snapshot::resolve`]).
+    pub fn execute(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>) -> Result<Outcome> {
+        let el = || {
+            let id = target.ok_or_else(|| anyhow!("action has no resolved target"))?;
+            snap.elements.get(&id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
+        };
+        let node = || target.and_then(|id| snap.snapshot.find(id));
+        let center = || -> Result<(f64, f64)> {
+            let n = node().ok_or_else(|| anyhow!("action has no resolved target"))?;
+            if n.rect.is_empty() {
+                bail!("element has no on-screen area");
+            }
+            let (x, y) = n.rect.center();
+            Ok((x as f64, y as f64))
+        };
+        match action {
+            Action::Click(_) => {
+                let e = el()?;
+                let pressed = e.perform("AXPress").is_ok()
+                    || (matches!(node().map(|n| n.role.as_str()), Some("ListItem" | "TreeItem")) && e.set_bool("AXSelected", true).is_ok())
+                    || e.perform("AXPick").is_ok();
+                if !pressed {
+                    let (x, y) = center()?;
+                    self.ensure_front(&snap.window)?;
+                    input::click(x, y, input::Button::Left, 1)?;
+                }
+            }
+            Action::DoubleClick(_) => {
+                let (x, y) = center()?;
+                self.ensure_front(&snap.window)?;
+                input::click(x, y, input::Button::Left, 2)?;
+            }
+            Action::RightClick(_) => {
+                let e = el()?;
+                if e.perform("AXShowMenu").is_err() {
+                    let (x, y) = center()?;
+                    self.ensure_front(&snap.window)?;
+                    input::click(x, y, input::Button::Right, 1)?;
+                }
+            }
+            Action::Focus(_) => self.focus(&snap.window, el()?, center().ok())?,
+            Action::Type { text, .. } => {
+                self.focus(&snap.window, el()?, center().ok())?;
+                input::type_text(snap.window.pid, text)?;
+            }
+            Action::Set { text, .. } => el()?.set_string("AXValue", text).context("can't set this element's value; use type")?,
+            // Keys and text go to the window's app directly, even if it isn't in front.
+            Action::Key(keys) => input::key_combo(snap.window.pid, keys)?,
+            Action::TypeText(text) => input::type_text(snap.window.pid, text)?,
+            Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+            Action::Say(t) => return Ok(Outcome::Say(t.clone())),
+            Action::Expect(t) => return Ok(Outcome::Expect(t.clone())),
+            Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
+            Action::Look => return Ok(Outcome::Look),
+            Action::Escalate => return Ok(Outcome::Escalate),
+            Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
+            Action::OpenApp(n) => return Ok(Outcome::OpenApp(n.clone())),
+            Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
+            Action::Learn(t) => return Ok(Outcome::Learn(t.clone())),
+            Action::Done(t) => return Ok(Outcome::Done(t.clone())),
+            Action::ClickAt(..) | Action::DoubleClickAt(..) | Action::RightClickAt(..) | Action::Hover(..) | Action::Drag(..) | Action::Scroll(..) => {
+                bail!("pixel actions aren't available on macOS yet")
+            }
+        }
+        Ok(Outcome::Ok)
+    }
+}
+
+impl Backend {
+    /// Give an element keyboard focus; click it when it won't take focus directly.
+    fn focus(&self, w: &Window, el: &AxElement, center: Option<(f64, f64)>) -> Result<()> {
+        if el.set_bool("AXFocused", true).is_ok() && el.boolean("AXFocused").unwrap_or(false) {
+            return Ok(());
+        }
+        match center {
+            Some((x, y)) => {
+                self.ensure_front(w)?;
+                input::click(x, y, input::Button::Left, 1)
+            }
+            None => Err(anyhow!("can't focus this element")),
+        }
+    }
+}
+
+/// The .app bundle a process runs from.
+fn bundle_path(pid: i32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    if n <= 0 {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&buf[..n as usize]).to_string();
+    path.find(".app/").map(|i| path[..i + 4].to_string())
+}
+
+struct Walk<'a> {
+    backend: &'a Backend,
+    pid: i32,
+    elements: &'a mut HashMap<usize, AxElement>,
+    ids: &'a mut HashMap<(i32, u64), usize>,
+    window: Rect,
+}
+
+impl Walk<'_> {
+    /// One element and its subtree. `menu`: inside the menu bar, where only
+    /// top-level menus and open menus are read (closed menus hold hundreds
+    /// of items).
+    fn node(&mut self, el: &AxElement, depth: usize, menu: bool) -> Option<UiNode> {
+        if depth > MAX_DEPTH || self.elements.len() >= MAX_NODES {
+            return None;
+        }
+        let mut v = el.attrs(&self.backend.attrs).into_iter();
+        let mut next = || v.next().flatten();
+        let ax_role = next().and_then(Value::str)?;
+        let subrole = next().and_then(Value::str).unwrap_or_default();
+        let title = next().and_then(Value::str).unwrap_or_default();
+        let desc = next().and_then(Value::str).unwrap_or_default();
+        let value = next();
+        let pos = next();
+        let size = next();
+        let enabled = next().and_then(Value::bool).unwrap_or(true);
+        let focused = next().and_then(Value::bool).unwrap_or(false);
+        let children = next().map(Value::elements).unwrap_or_default();
+        let placeholder = next().and_then(Value::str).unwrap_or_default();
+        let selected = next().and_then(Value::bool).unwrap_or(false);
+
+        let rect = match (pos, size) {
+            (Some(Value::Point(p)), Some(Value::Size(s))) => Rect {
+                left: p.x.round() as i32,
+                top: p.y.round() as i32,
+                right: (p.x + s.width).round() as i32,
+                bottom: (p.y + s.height).round() as i32,
+            },
+            _ => Rect::default(),
+        };
+        // Scrolled out of the window: skip (like UI Automation's IsOffscreen).
+        if depth > 0 && !menu && !self.window.is_empty() && !rect.is_empty() && !intersects(&rect, &self.window) {
+            return None;
+        }
+        let mut role = role_name(&ax_role, &subrole);
+        // Menu separators: unnamed, disabled items.
+        if ax_role == "AXMenuItem" && title.trim().is_empty() && !enabled {
+            role = "Separator";
+        }
+        let secret = subrole == "AXSecureTextField";
+        let value_text = match value {
+            Some(Value::Str(s)) if !secret => s,
+            _ => String::new(),
+        };
+        let name = if matches!(role, "Text" | "Heading") {
+            // Static text carries its text as the value (a calculator's display
+            // is "Edit field" by description and "42" by value).
+            first_non_empty(&[&value_text, &title, &desc])
+        } else {
+            first_non_empty(&[&title, &desc, if role == "Edit" { &placeholder } else { "" }, window_button(&subrole)])
+        };
+        let name: String = if name.chars().count() > 200 { name.chars().take(200).collect::<String>() + "…" } else { name };
+
+        let key = (self.pid, el.hash());
+        let next_id = self.ids.len() + 1;
+        let id = *self.ids.entry(key).or_insert(next_id);
+        self.elements.insert(id, el.clone());
+
+        let mut node = UiNode {
+            id,
+            role: role.to_string(),
+            name,
+            rect,
+            enabled,
+            focused,
+            secret,
+            actionable: matches!(role, "Button" | "CheckBox" | "RadioButton" | "TabItem" | "ComboBox" | "MenuItem" | "Hyperlink" | "ListItem" | "TreeItem"),
+            editable: role == "Edit" || ax_role == "AXComboBox",
+            children: Vec::new(),
+        };
+        // In the menu bar: the bar's items, and the contents of an open menu.
+        let descend = !menu || ax_role == "AXMenuBar" || (ax_role == "AXMenuBarItem" && selected) || ax_role == "AXMenu" || (ax_role == "AXMenuItem" && selected);
+        if descend {
+            for c in &children {
+                if let Some(n) = self.node(c, depth + 1, menu) {
+                    node.children.push(n);
+                }
+            }
+        }
+        Some(node)
+    }
+}
+
+/// Names for the unlabeled title-bar buttons.
+fn window_button(subrole: &str) -> &'static str {
+    match subrole {
+        "AXCloseButton" => "Close",
+        "AXMinimizeButton" => "Minimize",
+        "AXZoomButton" => "Zoom",
+        "AXFullScreenButton" => "Full screen",
+        _ => "",
+    }
+}
+
+fn intersects(a: &Rect, b: &Rect) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+fn first_non_empty(options: &[&str]) -> String {
+    options.iter().map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("").to_string()
+}
+
+/// AX role -> the role names the rest of Wingsuit uses (UI Automation's).
+fn role_name(role: &str, subrole: &str) -> &'static str {
+    match (role, subrole) {
+        ("AXRadioButton", "AXTabButton") => "TabItem",
+        ("AXRow", "AXOutlineRow") => "TreeItem",
+        ("AXButton" | "AXMenuButton" | "AXDisclosureTriangle" | "AXColorWell", _) => "Button",
+        ("AXCheckBox", _) => "CheckBox",
+        ("AXRadioButton", _) => "RadioButton",
+        ("AXPopUpButton" | "AXComboBox", _) => "ComboBox",
+        ("AXTextField" | "AXTextArea" | "AXDateField", _) => "Edit",
+        ("AXStaticText", _) => "Text",
+        ("AXHeading", _) => "Heading",
+        ("AXLink", _) => "Hyperlink",
+        ("AXImage", _) => "Image",
+        ("AXGroup" | "AXCell", _) => "Group",
+        ("AXScrollArea" | "AXSplitGroup" | "AXLayoutArea" | "AXBrowser", _) => "Pane",
+        ("AXWebArea", _) => "Document",
+        ("AXWindow" | "AXSheet" | "AXDrawer", _) => "Window",
+        ("AXToolbar", _) => "ToolBar",
+        ("AXTabGroup", _) => "Tab",
+        ("AXList" | "AXGrid", _) => "List",
+        ("AXOutline", _) => "Tree",
+        ("AXTable", _) => "Table",
+        ("AXRow", _) => "ListItem",
+        ("AXMenuBar", _) => "MenuBar",
+        ("AXMenuBarItem" | "AXMenuItem", _) => "MenuItem",
+        ("AXMenu", _) => "Menu",
+        ("AXSlider" | "AXLevelIndicator", _) => "Slider",
+        ("AXIncrementor", _) => "Spinner",
+        ("AXSplitter" | "AXValueIndicator", _) => "Thumb",
+        ("AXProgressIndicator" | "AXBusyIndicator", _) => "ProgressBar",
+        ("AXScrollBar", _) => "ScrollBar",
+        _ => "Custom",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::role_name;
+
+    #[test]
+    fn roles_use_the_shared_names() {
+        assert_eq!(role_name("AXButton", ""), "Button");
+        assert_eq!(role_name("AXTextField", "AXSecureTextField"), "Edit");
+        assert_eq!(role_name("AXRadioButton", "AXTabButton"), "TabItem");
+        assert_eq!(role_name("AXRow", "AXOutlineRow"), "TreeItem");
+        assert_eq!(role_name("AXWhatever", ""), "Custom");
+    }
+}

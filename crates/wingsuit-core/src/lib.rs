@@ -10,5 +10,5 @@ pub mod reflex;
 pub mod safety;
 pub mod ui;
 
-pub use action::{Action, ParseError, Target, parse_line};
+pub use action::{Action, Outcome, ParseError, Target, parse_line};
 pub use ui::{Rect, Resolved, Snapshot, UiNode};

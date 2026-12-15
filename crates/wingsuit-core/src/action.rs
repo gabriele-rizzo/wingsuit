@@ -111,6 +111,29 @@ impl Action {
     }
 }
 
+/// What happened when a backend ran an action.
+#[derive(Debug)]
+pub enum Outcome {
+    Ok,
+    Say(String),
+    Expect(String),
+    /// Show this container in full in the next snapshot.
+    Expand(usize),
+    /// Send a screenshot next step.
+    Look,
+    /// Hand the task to the smart model.
+    Escalate,
+    /// Ask the user and continue with the answer.
+    Ask(String),
+    /// Launch this app; the engine continues in its window.
+    OpenApp(String),
+    /// Switch to this window; the engine continues there.
+    SwitchTo(String),
+    /// Remember this tip about the current app.
+    Learn(String),
+    Done(String),
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ParseError {
     /// Not an action at all: the model wrote prose. Callers should ignore it.

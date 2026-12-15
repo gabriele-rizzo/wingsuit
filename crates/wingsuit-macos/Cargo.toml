@@ -1,0 +1,13 @@
+[package]
+name = "wingsuit-macos"
+description = "macOS backend for Wingsuit: accessibility snapshots and actions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wingsuit-core = { path = "../wingsuit-core" }
+anyhow = { workspace = true }
+core-foundation = "0.10"
+core-graphics = { version = "0.24", features = ["elcapitan"] }
+libc = "0.2"

@@ -23,28 +23,8 @@ use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use wingsuit_core::{Action, Rect, Snapshot, UiNode};
 
-/// What happened when an action ran.
-#[derive(Debug)]
-pub enum Outcome {
-    Ok,
-    Say(String),
-    Expect(String),
-    /// Show this container in full in the next snapshot.
-    Expand(usize),
-    /// Send a screenshot next step.
-    Look,
-    /// Hand the task to the smart model.
-    Escalate,
-    /// Ask the user and continue with the answer.
-    Ask(String),
-    /// Launch this app; the engine continues in its window.
-    OpenApp(String),
-    /// Switch to this window; the engine continues there.
-    SwitchTo(String),
-    /// Remember this tip about the current app.
-    Learn(String),
-    Done(String),
-}
+/// What happened when an action ran (shared by every platform backend).
+pub use wingsuit_core::Outcome;
 
 pub struct Backend {
     automation: UIAutomation,

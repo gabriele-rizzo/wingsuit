@@ -20,6 +20,9 @@ clap = { workspace = true }
 reqwest = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+wingsuit-macos = { path = "../wingsuit-macos" }
+
 [target.'cfg(windows)'.dependencies]
 wingsuit-windows = { path = "../wingsuit-windows" }
 uiautomation = { workspace = true }
