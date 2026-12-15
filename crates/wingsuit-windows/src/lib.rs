@@ -9,8 +9,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use uiautomation::inputs::{Keyboard, Mouse};
 use uiautomation::patterns::{
     UIExpandCollapsePattern, UIInvokePattern, UIPatternType, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+    UIWindowPattern,
 };
-use uiautomation::types::{Handle, Point, TreeScope, UIProperty};
+use uiautomation::types::{Handle, Point, TreeScope, UIProperty, WindowVisualState};
 use uiautomation::{UIAutomation, UIElement};
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use wingsuit_core::{Action, Rect, Snapshot, UiNode};
@@ -54,6 +55,22 @@ impl Backend {
         bail!("no top-level window title contains \"{needle}\"")
     }
 
+    /// Visible, named top-level windows with their titles.
+    pub fn top_level_windows(&self) -> Result<Vec<(String, UIElement)>> {
+        let root = self.automation.get_root_element()?;
+        let walker = self.automation.get_control_view_walker()?;
+        let mut out = Vec::new();
+        let mut child = walker.get_first_child(&root).ok();
+        while let Some(el) = child {
+            let name = el.get_name().unwrap_or_default();
+            if !name.trim().is_empty() && !el.is_offscreen().unwrap_or(true) {
+                out.push((name, el.clone()));
+            }
+            child = walker.get_next_sibling(&el).ok();
+        }
+        Ok(out)
+    }
+
     pub fn foreground_window(&self) -> Result<UIElement> {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_invalid() {
@@ -62,10 +79,23 @@ impl Backend {
         Ok(self.automation.element_from_handle(Handle::from(hwnd))?)
     }
 
-    /// Bring a window to the front.
+    /// Bring a window to the front, restoring it first if it is minimized
+    /// (a minimized window's children are all off-screen, so the snapshot is empty).
     pub fn activate(&self, window: &UIElement) -> Result<()> {
+        if let Ok(p) = window.get_pattern::<UIWindowPattern>()
+            && p.get_window_visual_state().ok() == Some(WindowVisualState::Minimized)
+        {
+            p.set_window_visual_state(WindowVisualState::Normal).context("restoring minimized window")?;
+            // Children report off-screen until the restore animation ends.
+            std::thread::sleep(Duration::from_millis(300));
+        }
         window.set_focus().context("focusing target window")?;
         Ok(())
+    }
+
+    /// Whether two elements belong to the same process (e.g. an app and its dialog).
+    pub fn same_process(&self, a: &UIElement, b: &UIElement) -> bool {
+        matches!((a.get_process_id(), b.get_process_id()), (Ok(x), Ok(y)) if x == y)
     }
 
     /// Snapshot the whole subtree of `window` with a single cross-process call.
@@ -104,12 +134,27 @@ impl Backend {
         Ok(WindowSnapshot { snapshot, window: window.clone(), elements })
     }
 
+    /// `Button "Seven"`: what an id pointed to, for logs and the model's action history.
+    pub fn describe(&self, snap: &WindowSnapshot, id: usize) -> String {
+        fn find(node: &UiNode, id: usize) -> Option<&UiNode> {
+            if node.id == id {
+                return Some(node);
+            }
+            node.children.iter().find_map(|c| find(c, id))
+        }
+        match find(&snap.snapshot.root, id) {
+            Some(n) if n.name.trim().is_empty() => n.role.clone(),
+            Some(n) => format!("{} \"{}\"", n.role, n.name.trim().chars().take(60).collect::<String>()),
+            None => "unknown element".into(),
+        }
+    }
+
     pub fn execute(&self, snap: &WindowSnapshot, action: &Action) -> Result<Outcome> {
         let el = |id: usize| snap.elements.get(id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"));
         match action {
             Action::Click(id) => click(el(*id)?)?,
-            Action::DoubleClick(id) => Mouse::default().double_click(&center(el(*id)?)?)?,
-            Action::RightClick(id) => Mouse::default().right_click(&center(el(*id)?)?)?,
+            Action::DoubleClick(id) => mouse().double_click(&center(el(*id)?)?)?,
+            Action::RightClick(id) => mouse().right_click(&center(el(*id)?)?)?,
             Action::Focus(id) => el(*id)?.set_focus()?,
             Action::Type { id, text } => {
                 let e = el(*id)?;
@@ -131,6 +176,12 @@ impl Backend {
         }
         Ok(Outcome::Ok)
     }
+}
+
+/// Instant mouse: the library default animates the cursor for 500 ms and waits
+/// 100 ms between events, which made every fallback click cost ~650 ms.
+fn mouse() -> Mouse {
+    Mouse::new().move_time(0).interval(15)
 }
 
 /// Activate an element the cheapest reliable way: patterns first (no cursor
@@ -156,7 +207,7 @@ fn click(el: &UIElement) -> Result<()> {
     {
         return Ok(());
     }
-    Mouse::default().click(&center(el)?)?;
+    mouse().click(&center(el)?)?;
     Ok(())
 }
 

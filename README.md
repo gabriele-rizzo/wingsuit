@@ -30,16 +30,35 @@ cargo build --release
 # What the model sees: the accessibility tree of a window
 .\target\release\wingsuit.exe tree --window Calculator
 
-# Carry out an instruction (needs ANTHROPIC_API_KEY)
+# Snapshot speed and size for every open window (no model calls)
+.\target\release\wingsuit.exe bench
+
+# Carry out an instruction with your Claude subscription (default backend)
 .\target\release\wingsuit.exe do "compute 12 times 7" --window Calculator
 
-# Other providers
+# Other backends
+.\target\release\wingsuit.exe do "..." --provider anthropic            # ANTHROPIC_API_KEY
 .\target\release\wingsuit.exe do "..." --provider ollama --model qwen3:8b
 .\target\release\wingsuit.exe do "..." --provider openrouter --model <id>
 ```
 
-`do` prints a timeline: snapshot time, time to first token, time to first
-action and total. `--dry-run` prints actions without executing them.
+`do` prints a timeline (snapshot time, first token, first action, total) and
+the real token usage reported by the provider, plus your plan utilisation on
+the Claude subscription backend. `--dry-run` prints actions without executing.
+
+### Using your Claude subscription
+
+The default `claude-agent` backend drives **your own installed Claude Code**
+(the official, unmodified `claude` binary), the same way OpenCode and Zed do.
+Sign in once with `claude auth login`; Wingsuit never sees your credentials.
+It runs Claude Code headless with no tools, MCP servers, plugins or project
+files, keeps one process pre-started so startup doesn't add latency, and sends
+each step as a fresh single request. Usage counts against your Claude plan
+(Anthropic may bill third-party-app usage as extra usage; the plan line in the
+timeline shows when that happens).
+
+Measured on Windows 11 with `haiku`: first action 1.1-1.4 s after the command,
+~1.8-2.4k input tokens per step.
 
 ## Layout
 
@@ -47,7 +66,7 @@ action and total. `--dry-run` prints actions without executing them.
 |---|---|
 | `wingsuit-core` | Snapshot model, prompt rendering, the line-based action language |
 | `wingsuit-windows` | UI Automation snapshot (one cached call) and action execution |
-| `wingsuit-providers` | Streaming backends: Anthropic, any OpenAI-compatible server |
+| `wingsuit-providers` | Streaming backends with usage reporting: Claude Agent (your subscription), Anthropic API, any OpenAI-compatible server |
 | `wingsuit-cli` | The `wingsuit` binary |
 
 ## Roadmap
@@ -59,9 +78,8 @@ action and total. `--dry-run` prints actions without executing them.
    end-of-turn.
 3. **Overlay app:** Tauri 2 tray app with a click-through overlay showing what
    the agent is about to do; moving the mouse takes control back.
-4. **Subscription backends:** a "Claude Agent" backend that drives the user's own
-   installed Claude Code (signed in through Anthropic's flow; Wingsuit never sees
-   the token), Sign in with ChatGPT, GitHub Copilot SDK.
+4. **More subscription backends:** Sign in with ChatGPT, GitHub Copilot SDK
+   (Claude Agent is already in).
 5. **macOS backend:** ScreenCaptureKit, AXUIElement, CGEvent.
 6. **Linux backend:** portals + PipeWire, AT-SPI, libei.
 
