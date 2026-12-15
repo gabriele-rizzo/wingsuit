@@ -33,7 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 /// Base size of the overlay window at 96 DPI (room for the ripple).
-const BASE_SIZE: i32 = 56;
+const BASE_SIZE: i32 = 84;
+/// Ripple length.
+const RIPPLE: f32 = 0.6;
 /// Fade out after this long without a new target.
 const IDLE_AFTER: Duration = Duration::from_millis(1600);
 /// Fallback frame time when compositor sync isn't available.
@@ -222,6 +224,9 @@ impl Painter {
         let start = Instant::now();
         let mut prev = Instant::now();
         let mut quitting = false;
+        // WINGSUIT_OVERLAY_STATS=1 prints frame pacing and paint cost on exit.
+        let stats = std::env::var_os("WINGSUIT_OVERLAY_STATS").is_some();
+        let (mut frames, mut paint_total, mut max_gap, mut first_frame) = (0u32, Duration::ZERO, Duration::ZERO, None::<Instant>);
 
         loop {
             for cmd in rx.try_iter() {
@@ -293,12 +298,19 @@ impl Painter {
                 let t = start.elapsed().as_secs_f32();
                 // A ripple right after arriving, then a gentle breathing ring.
                 let since_arrival = now.saturating_duration_since(arrived_at).as_secs_f32();
-                let ripple = if now >= arrived_at && since_arrival < 0.45 { since_arrival / 0.45 } else { -1.0 };
+                let ripple = if now >= arrived_at && since_arrival < RIPPLE { since_arrival / RIPPLE } else { -1.0 };
                 // Whole pixels move the window; the fraction shifts the drawing,
                 // so slow movement glides instead of stepping pixel by pixel.
                 let fx = pos.0 - pos.0.floor();
                 let fy = pos.1 - pos.1.floor();
+                let tp = Instant::now();
                 self.paint(t, ripple, fx, fy);
+                if stats {
+                    paint_total += tp.elapsed();
+                    frames += 1;
+                    first_frame.get_or_insert(tp);
+                    max_gap = max_gap.max(Duration::from_secs_f32(dt));
+                }
                 self.present((pos.0.floor(), pos.1.floor()), alpha);
                 if !shown {
                     unsafe {
@@ -321,32 +333,63 @@ impl Painter {
                 std::thread::sleep(FRAME);
             }
         }
+        if stats && frames > 0 {
+            let span = first_frame.map(|f| f.elapsed().as_secs_f32()).unwrap_or(1.0);
+            eprintln!(
+                "overlay: {frames} frames, {:.0} fps, paint {:.0} µs/frame avg, worst frame gap {:.1} ms",
+                frames as f32 / span,
+                paint_total.as_secs_f64() * 1e6 / frames as f64,
+                max_gap.as_secs_f64() * 1e3
+            );
+        }
         restore_system_cursor();
     }
 
-    /// Draw the cursor into the DIB as premultiplied BGRA: a borderless,
-    /// soft-edged translucent white dot that breathes slightly, plus a faint
-    /// expanding glow when it arrives somewhere.
+    /// Draw the cursor into the DIB as premultiplied BGRA, fragment-shader
+    /// style (one function of distance per pixel):
+    /// - a borderless white dot with a crisp, ~1 px anti-aliased edge;
+    /// - on arrival: the dot flashes, then a sharp ring expands with an
+    ///   ease-out curve, thinning and fading, followed by a fainter echo ring.
     fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32) {
         let s = self.size as f32;
         let scale = s / BASE_SIZE as f32;
         let (cx, cy) = (s / 2.0 + fx, s / 2.0 + fy);
         let breathe = (t * 3.0).sin() * 0.5 + 0.5;
-        let r = (8.0 + breathe * 0.8) * scale;
-        let feather = 1.6 * scale;
+        let r = (8.0 + breathe * 0.6) * scale;
+        let aa = 0.75 * scale; // half-width of the anti-aliased edge, in px
+
+        // Ripple parameters for this frame.
+        let ring = |p: f32, strength: f32| -> Option<(f32, f32, f32)> {
+            if !(0.0..1.0).contains(&p) {
+                return None;
+            }
+            let e = 1.0 - (1.0 - p).powi(3); // ease-out cubic
+            let radius = r + e * 24.0 * scale;
+            let width = (1.6 - 0.9 * p) * scale; // thins as it grows
+            let alpha = (1.0 - p).powi(2) * strength;
+            Some((radius, width, alpha))
+        };
+        let (main, echo, flash) = if ripple >= 0.0 {
+            (ring(ripple, 0.75), ring((ripple - 0.18) / 0.82, 0.35), (1.0 - ripple / 0.35).max(0.0) * 0.35)
+        } else {
+            (None, None, 0.0)
+        };
+        let dot_alpha = 0.6 + flash;
+
         let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.size * self.size) as usize) };
         for y in 0..self.size {
             for x in 0..self.size {
                 let dx = x as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
                 let d = (dx * dx + dy * dy).sqrt();
-                let mut a = smooth(r + feather, r - feather, d) * 0.55;
-                if ripple >= 0.0 {
-                    // soft filled glow growing outwards, no edge line
-                    let gr = r + ripple * 12.0 * scale;
-                    a = a.max(smooth(gr + feather * 2.0, gr - feather * 2.0, d) * (1.0 - ripple) * 0.25);
+                // crisp disc: coverage falls from 1 to 0 across ~1.5 px at the edge
+                let mut a = ((r - d) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * dot_alpha;
+                for (radius, width, alpha) in [main, echo].into_iter().flatten() {
+                    // crisp ring: anti-aliased band of the given width
+                    let band = ((width * 0.5 - (d - radius).abs()) / (2.0 * aa) + 0.5).clamp(0.0, 1.0);
+                    a = a.max(band * alpha);
                 }
-                let a8 = (a * 255.0).round() as u32;
+                let a8 = (a.min(1.0) * 255.0).round() as u32;
                 px[(y * self.size + x) as usize] = (a8 << 24) | (a8 << 16) | (a8 << 8) | a8;
             }
         }
@@ -389,11 +432,6 @@ impl Drop for Painter {
             let _ = DestroyWindow(self.hwnd);
         }
     }
-}
-
-fn smooth(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
 }
 
 fn cursor_pos() -> (i32, i32) {
