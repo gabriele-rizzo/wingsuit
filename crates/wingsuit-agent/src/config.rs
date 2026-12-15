@@ -30,6 +30,8 @@ pub struct AgentConfig {
     /// Skip confirmation before risky clicks.
     pub yes: bool,
     pub pace: u64,
+    /// Remember tips and recipes per app (%APPDATA%\wingsuit\memory).
+    pub memory: bool,
 }
 
 impl Default for AgentConfig {
@@ -47,6 +49,7 @@ impl Default for AgentConfig {
             no_reflex: false,
             yes: false,
             pace: 0,
+            memory: true,
         }
     }
 }

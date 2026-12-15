@@ -41,6 +41,8 @@ pub enum Outcome {
     OpenApp(String),
     /// Switch to this window; the engine continues there.
     SwitchTo(String),
+    /// Remember this tip about the current app.
+    Learn(String),
     Done(String),
 }
 
@@ -117,6 +119,33 @@ impl Backend {
             .map(|(_, el)| el)
             .find(|el| el.get_process_id().unwrap_or(me) != me && !matches!(el.get_classname().unwrap_or_default().as_str(), "Shell_TrayWnd" | "Progman"))
             .ok_or_else(|| anyhow!("no other window to act on"))
+    }
+
+    /// Executable name of the window's process, lowercase without ".exe"
+    /// ("chrome", "calculatorapp").
+    pub fn process_name(&self, window: &UIElement) -> String {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        let Ok(pid) = window.get_process_id() else { return String::new() };
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return String::new();
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            std::path::Path::new(&path).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default()
+        }
+    }
+
+    /// The text value of an element in a snapshot (e.g. a browser's address bar).
+    pub fn element_value(&self, snap: &WindowSnapshot, id: usize) -> Option<String> {
+        let el = snap.elements.get(&id)?;
+        let p: UIValuePattern = el.get_pattern().ok()?;
+        p.get_value().ok()
     }
 
     /// Titles of the open app windows (for the model's context).
@@ -313,6 +342,7 @@ impl Backend {
             Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
             Action::OpenApp(n) => return Ok(Outcome::OpenApp(n.clone())),
             Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
+            Action::Learn(t) => return Ok(Outcome::Learn(t.clone())),
             Action::ClickAt(x, y) => {
                 let _ = snap.window.set_focus();
                 mouse().click(&at(*x, *y)?)?

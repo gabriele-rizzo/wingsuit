@@ -92,6 +92,8 @@ pub enum Action {
     OpenApp(String),
     /// Bring an open window to the front and continue there.
     SwitchTo(String),
+    /// A reusable tip about the current app, remembered for next time.
+    Learn(String),
     Say(String),
     /// Text that should appear on screen once the task succeeded.
     Expect(String),
@@ -122,7 +124,7 @@ pub enum ParseError {
 
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
-    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to",
+    "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to", "learn",
     "wait", "say", "expect", "done",
 ];
 
@@ -183,6 +185,8 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "open_app" if !rest.is_empty() => Ok(Action::OpenApp(unquote(rest))),
         "switch_to" if !rest.is_empty() => Ok(Action::SwitchTo(unquote(rest))),
         "open_app" | "switch_to" => Err(ParseError::MissingArg(verb.into())),
+        "learn" if !rest.is_empty() => Ok(Action::Learn(unquote(rest))),
+        "learn" => Err(ParseError::MissingArg(verb.into())),
         "click_at" | "double_click_at" | "right_click_at" | "hover" => {
             let n = numbers(rest);
             let [x, y] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };

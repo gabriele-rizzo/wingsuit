@@ -1,0 +1,309 @@
+//! App memory: what Wingsuit learned about each app, reused next time.
+//!
+//! One readable Markdown file per app in %APPDATA%\wingsuit\memory\ (edit or
+//! delete freely). Browsers are split by website, so YouTube and WhatsApp
+//! knowledge stay apart. Two kinds of entries:
+//!
+//! - **Tips**: short notes the model writes with `learn <tip>` when it figured
+//!   something out ("the sound toggle is the speaker icon top-right").
+//! - **Recipes**: the successful actions of a task that needed several steps
+//!   or the smart brain, stored under the instruction (element names, no ids).
+//!
+//! On each command the app's tips and the recipes of similar instructions are
+//! added to the model's context, so it doesn't have to explore again.
+
+use std::path::PathBuf;
+
+const MAX_TIPS: usize = 30;
+const MAX_RECIPES: usize = 30;
+const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"];
+
+/// Which app (and, for browsers, which website) a window belongs to.
+pub fn app_key(process: &str, title: &str, address: Option<&str>) -> String {
+    let process = if process.is_empty() { "app" } else { process };
+    // Store apps (Settings, Photos...) all run inside ApplicationFrameHost:
+    // name them by their window title instead.
+    if matches!(process, "applicationframehost" | "explorer") {
+        let name = title.split(" - ").last().unwrap_or(title).trim().to_lowercase();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if BROWSERS.contains(&process) {
+        if let Some(domain) = address.and_then(domain_of) {
+            return format!("{process} - {domain}");
+        }
+        // No address bar value: fall back to the site name in the title.
+        let parts: Vec<&str> = title.split(" - ").collect();
+        if parts.len() >= 2 {
+            return format!("{process} - {}", parts[parts.len() - 2].trim().to_lowercase());
+        }
+    }
+    process.to_string()
+}
+
+fn domain_of(url: &str) -> Option<String> {
+    let u = url.trim();
+    if u.is_empty() || u.contains(' ') {
+        return None;
+    }
+    let u = u.split("://").last()?;
+    let host = u.split(['/', '?', '#']).next()?.trim_start_matches("www.");
+    (host.contains('.') || host == "localhost").then(|| host.to_lowercase())
+}
+
+/// A recipe step as the model wrote it, without ids or results:
+/// `click "New Tab"#784 -> Button "New Tab"#784 -> ok` -> `click "New Tab"`.
+pub fn clean_step(logged: &str) -> Option<String> {
+    let (action, result) = logged.rsplit_once(" -> ")?;
+    if result.trim() != "ok" {
+        return None;
+    }
+    let action = action.split(" -> ").next()?.trim();
+    // drop #ids
+    let mut out = String::new();
+    let mut chars = action.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '#' && chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+            while chars.peek().is_some_and(|d| d.is_ascii_digit()) {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    let out = out.trim().to_string();
+    (!out.is_empty() && !out.starts_with("(user confirmed)")).then_some(out)
+}
+
+const STOP: &[&str] = &[
+    "the", "and", "then", "please", "can", "you", "could", "would", "for", "into", "with", "now", "also", "per", "favore", "poi",
+    "puoi", "the", "this", "that", "una", "uno", "della", "delle",
+];
+
+/// Content words of an instruction.
+fn words(s: &str) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_lowercase)
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// How similar two instructions are (Dice coefficient over content words, 0..1).
+fn similarity(a: &str, b: &str) -> f32 {
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wb.is_empty() {
+        return 0.0;
+    }
+    let common = wa.iter().filter(|w| wb.contains(w)).count() as f32;
+    2.0 * common / (wa.len() + wb.len()) as f32
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+struct AppNotes {
+    tips: Vec<String>,
+    /// (instruction, steps)
+    recipes: Vec<(String, String)>,
+}
+
+pub struct Memory {
+    dir: PathBuf,
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        Self { dir: base.join("wingsuit").join("memory") }
+    }
+}
+
+impl Memory {
+    pub fn at(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn dir(&self) -> &PathBuf {
+        &self.dir
+    }
+
+    fn file(&self, key: &str) -> PathBuf {
+        let safe: String = key.chars().map(|c| if c.is_alphanumeric() || " .-_".contains(c) { c } else { '_' }).collect();
+        self.dir.join(format!("{safe}.md"))
+    }
+
+    fn load(&self, key: &str) -> AppNotes {
+        let Ok(text) = std::fs::read_to_string(self.file(key)) else { return AppNotes::default() };
+        let mut notes = AppNotes::default();
+        let mut section = "";
+        for line in text.lines() {
+            let l = line.trim();
+            if l.starts_with("## ") {
+                section = if l.to_lowercase().contains("tip") { "tips" } else { "recipes" };
+                continue;
+            }
+            let Some(item) = l.strip_prefix("- ") else { continue };
+            match section {
+                "tips" => notes.tips.push(item.to_string()),
+                "recipes" => {
+                    if let Some(rest) = item.strip_prefix('"')
+                        && let Some((instr, steps)) = rest.split_once("\":")
+                    {
+                        notes.recipes.push((instr.to_string(), steps.trim().to_string()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        notes
+    }
+
+    fn save(&self, key: &str, notes: &AppNotes) {
+        let _ = std::fs::create_dir_all(&self.dir);
+        let mut s = format!("# {key}\n\nWhat Wingsuit learned about this app. Edit or delete freely.\n\n## Tips\n");
+        for t in &notes.tips {
+            s.push_str(&format!("- {t}\n"));
+        }
+        s.push_str("\n## Recipes\n");
+        for (i, steps) in &notes.recipes {
+            s.push_str(&format!("- \"{i}\": {steps}\n"));
+        }
+        let _ = std::fs::write(self.file(key), s);
+    }
+
+    pub fn learn_tip(&self, key: &str, tip: &str) {
+        let tip = tip.trim().replace('\n', " ");
+        if tip.len() < 8 {
+            return;
+        }
+        let mut n = self.load(key);
+        if n.tips.iter().any(|t| t.eq_ignore_ascii_case(&tip)) {
+            return;
+        }
+        n.tips.push(tip);
+        if n.tips.len() > MAX_TIPS {
+            n.tips.remove(0);
+        }
+        self.save(key, &n);
+    }
+
+    /// Store what worked for `instruction` (replacing an earlier recipe for it).
+    pub fn record_recipe(&self, key: &str, instruction: &str, logged_steps: &[String]) {
+        let steps: Vec<String> = logged_steps.iter().filter_map(|s| clean_step(s)).collect();
+        if steps.is_empty() {
+            return;
+        }
+        let instr = instruction.trim().trim_end_matches(['.', '?', '!']).replace('"', "'");
+        let mut n = self.load(key);
+        n.recipes.retain(|(i, _)| !i.eq_ignore_ascii_case(&instr));
+        n.recipes.push((instr, steps.join("; ")));
+        if n.recipes.len() > MAX_RECIPES {
+            n.recipes.remove(0);
+        }
+        self.save(key, &n);
+    }
+
+    /// What to tell the model about this app for this instruction, if anything.
+    pub fn recall(&self, key: &str, instruction: &str) -> Option<String> {
+        let n = self.load(key);
+        let mut recipes: Vec<(f32, &(String, String))> =
+            n.recipes.iter().map(|r| (similarity(instruction, &r.0), r)).filter(|(s, _)| *s >= 0.4).collect();
+        recipes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if n.tips.is_empty() && recipes.is_empty() {
+            return None;
+        }
+        let mut s = format!("From earlier sessions in this app ({key}):\n");
+        for t in n.tips.iter().rev().take(8) {
+            s.push_str(&format!("- {t}\n"));
+        }
+        for (_, (i, steps)) in recipes.iter().take(3) {
+            s.push_str(&format!("- For \"{i}\" this worked: {steps}\n"));
+        }
+        s.push_str("(Element ids change; use the names. Check the screen still matches.)");
+        Some(s)
+    }
+
+    /// The stored recipe for an instruction that means the same thing (for
+    /// replaying it without the model): its steps, if similar enough.
+    pub fn replayable(&self, key: &str, instruction: &str) -> Option<Vec<String>> {
+        let n = self.load(key);
+        let (score, steps) = n
+            .recipes
+            .iter()
+            .map(|(i, s)| (similarity(instruction, i), s))
+            .max_by(|a, b| a.0.total_cmp(&b.0))?;
+        (score >= 0.8).then(|| steps.split("; ").map(str::to_string).collect())
+    }
+
+    /// (apps, tips, recipes) stored.
+    pub fn stats(&self) -> (usize, usize, usize) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return (0, 0, 0) };
+        let mut out = (0, 0, 0);
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "md")
+                && let Some(stem) = p.file_stem()
+            {
+                let n = self.load(&stem.to_string_lossy());
+                out.0 += 1;
+                out.1 += n.tips.len();
+                out.2 += n.recipes.len();
+            }
+        }
+        out
+    }
+
+    pub fn forget_all(&self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_split_browsers_by_site() {
+        assert_eq!(app_key("chrome", "2Pac - Dear Mama - YouTube - Google Chrome", Some("https://www.youtube.com/watch?v=1")), "chrome - youtube.com");
+        assert_eq!(app_key("chrome", "WhatsApp - Google Chrome", Some("web.whatsapp.com")), "chrome - web.whatsapp.com");
+        assert_eq!(app_key("chrome", "Solitaire - Google Chrome", None), "chrome - solitaire");
+        assert_eq!(app_key("calculatorapp", "Calculator", None), "calculatorapp");
+        assert_eq!(app_key("applicationframehost", "Settings", None), "settings");
+    }
+
+    #[test]
+    fn cleans_logged_steps() {
+        assert_eq!(clean_step("click \"New Tab\"#784 -> Button \"New Tab\"#784 -> ok").as_deref(), Some("click \"New Tab\""));
+        assert_eq!(clean_step("key enter -> ok").as_deref(), Some("key enter"));
+        assert_eq!(clean_step("click \"Search\" -> FAILED: ambiguous"), None);
+    }
+
+    #[test]
+    fn learns_and_recalls() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-memory-test-{}", std::process::id()));
+        let m = Memory::at(dir.clone());
+        m.learn_tip("chrome - solitaire", "The sound toggle is the speaker icon top-right.");
+        m.record_recipe(
+            "chrome - solitaire",
+            "Disable the sound and pick hard mode",
+            &["click \"Sound\"#12 -> Button \"Sound\"#12 -> ok".into(), "click \"Hard\"#40 -> Button \"Hard\"#40 -> ok".into()],
+        );
+        let r = m.recall("chrome - solitaire", "disable the sound please").unwrap();
+        assert!(r.contains("speaker icon"));
+        assert!(r.contains("click \"Sound\"; click \"Hard\""));
+        assert!(m.recall("chrome - solitaire", "deal a new game").unwrap().contains("speaker icon"));
+        assert!(!m.recall("chrome - solitaire", "deal a new game").unwrap().contains("click \"Hard\""));
+        assert_eq!(m.stats(), (1, 1, 1));
+        // Same meaning, different words -> replayable; a different task -> not.
+        assert_eq!(
+            m.replayable("chrome - solitaire", "please disable sound and pick the hard mode"),
+            Some(vec!["click \"Sound\"".to_string(), "click \"Hard\"".to_string()])
+        );
+        assert!(m.replayable("chrome - solitaire", "pick easy mode").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

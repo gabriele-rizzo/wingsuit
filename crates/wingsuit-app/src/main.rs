@@ -569,6 +569,40 @@ impl MainView {
                     })))
                     .child(body(&format!("Models: {} for quick commands, {} when it needs to see the screen.", agent.model.as_deref().unwrap_or("haiku"), agent.smart_model))),
             )
+            .child({
+                let memory = wingsuit_agent::memory::Memory::default();
+                let (apps, tips, recipes) = memory.stats();
+                card()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Memory"))
+                    .child(body(&format!(
+                        "Wingsuit remembers what worked in each app (and website) so it doesn't have to figure it out again: {apps} apps, {tips} tips, {recipes} recipes."
+                    )))
+                    .child(Switch::new("memory").checked(agent.memory).label("Learn and reuse").on_click(cx.listener(|_, checked: &bool, _, cx| {
+                        let s = cx.global_mut::<Shared>();
+                        s.settings.agent.memory = *checked;
+                        s.settings.save();
+                        if !s.paused {
+                            let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
+                            s.service.start(a, g);
+                        }
+                        cx.notify();
+                    })))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(Button::new("memdir").label("Open memory folder").on_click(cx.listener(|_, _, _, _| {
+                                use std::os::windows::process::CommandExt;
+                                let dir = wingsuit_agent::memory::Memory::default().dir().clone();
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::process::Command::new("explorer.exe").arg(dir).creation_flags(0x0800_0000).spawn();
+                            })))
+                            .child(Button::new("forget").label("Forget everything").on_click(cx.listener(|_, _, _, cx| {
+                                wingsuit_agent::memory::Memory::default().forget_all();
+                                cx.notify();
+                            }))),
+                    )
+            })
             .child(card().child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Recent activity")).child(log))
     }
 }

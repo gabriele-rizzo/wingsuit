@@ -186,6 +186,9 @@ struct AgentArgs {
     /// Don't ask before risky clicks (delete, send, pay...). Careful.
     #[arg(long)]
     yes: bool,
+    /// Don't use or update app memory.
+    #[arg(long)]
+    no_memory: bool,
     /// Maximum steps for the smart model on one instruction.
     #[arg(long, default_value_t = 25)]
     max_smart_steps: usize,
@@ -211,6 +214,7 @@ impl AgentArgs {
             no_reflex: self.no_reflex,
             yes: self.yes,
             pace: self.pace,
+            memory: !self.no_memory,
         }
     }
 
@@ -709,7 +713,7 @@ mod win {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
                         }
-                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_) | Outcome::OpenApp(_) | Outcome::SwitchTo(_)) => {
+                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_) | Outcome::OpenApp(_) | Outcome::SwitchTo(_) | Outcome::Learn(_)) => {
                             log.push(format!("step {step}: {line} (not supported in one-off mode)"));
                         }
                         Ok(Outcome::Expand(id)) => {

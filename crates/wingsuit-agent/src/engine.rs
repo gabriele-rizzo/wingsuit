@@ -223,6 +223,7 @@ struct Engine<'a> {
     fast: Brain,
     smart: Brain,
     total: Usage,
+    memory: crate::memory::Memory,
 }
 
 impl<'a> Engine<'a> {
@@ -234,7 +235,79 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         wingsuit_windows::stop::watch_keys();
-        Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default() })
+        Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default(), memory: crate::memory::Memory::default() })
+    }
+
+    /// Run remembered steps by element name, waiting (up to ~2.5 s each) for
+    /// each element to appear. Pixel steps and risky clicks aren't replayed.
+    fn replay(&self, steps: &[String], window: &mut uiautomation::UIElement, t0: Instant) -> std::result::Result<(), String> {
+        let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
+        let actions: Vec<Action> = steps
+            .iter()
+            .map(|s| match parse_line(s) {
+                Some(Ok(a)) => Ok(a),
+                _ => Err(format!("can't read step \"{s}\"")),
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        if actions.iter().any(|a| pixel_of(a).is_some() || matches!(a, Action::Drag(..))) {
+            return Err("it involves pixel positions".into());
+        }
+        for action in actions {
+            if wingsuit_windows::stop::requested() {
+                return Err("stopped".into());
+            }
+            match &action {
+                Action::OpenApp(n) => *window = self.backend.open_app(n).map(|(_, w)| w).map_err(|e| e.to_string())?,
+                Action::SwitchTo(q) => *window = self.backend.switch_to(q).map_err(|e| e.to_string())?,
+                _ => {
+                    let deadline = Instant::now() + Duration::from_millis(2500);
+                    loop {
+                        let w = self.backend.foreground_window().ok().filter(|fg| self.backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+                        let snap = self.backend.snapshot(&w).map_err(|e| e.to_string())?;
+                        let target = match action.target() {
+                            // Remembered steps carry names only.
+                            Some(t) => match snap.snapshot.resolve(&wingsuit_core::Target { id: None, ..t.clone() }) {
+                                Ok(r) => Some(r.id),
+                                Err(e) if Instant::now() < deadline => {
+                                    let _ = e;
+                                    std::thread::sleep(Duration::from_millis(120));
+                                    continue;
+                                }
+                                Err(e) => return Err(e),
+                            },
+                            None => None,
+                        };
+                        if wingsuit_core::safety::needs_confirmation(&action, target.and_then(|i| snap.snapshot.find(i))).is_some() {
+                            return Err("a step needs your confirmation".into());
+                        }
+                        if let Some(n) = target.and_then(|i| snap.snapshot.find(i)) {
+                            self.look(n.rect);
+                        }
+                        self.backend.execute(&snap, &action, target).map_err(|e| e.to_string())?;
+                        log!("[end+{:>4} ms]   > {} (from memory)", ms(Instant::now()), short_action(&action));
+                        emit(AgentEvent::Acting(short_action(&action)));
+                        *window = w;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// App memory key: process name, plus the website for browsers (from the
+    /// address bar).
+    fn app_key(&self, window: &uiautomation::UIElement, snap: &wingsuit_windows::WindowSnapshot) -> String {
+        let process = self.backend.process_name(window);
+        fn find_address(n: &wingsuit_core::UiNode) -> Option<usize> {
+            let name = n.name.to_lowercase();
+            if n.role == "Edit" && (name.contains("address") || name.contains("indirizzo") || name.contains("search or enter")) {
+                return Some(n.id);
+            }
+            n.children.iter().find_map(find_address)
+        }
+        let address = find_address(&snap.snapshot.root).and_then(|id| self.backend.element_value(snap, id));
+        crate::memory::app_key(&process, &snap.snapshot.window_title, address.as_deref())
     }
 
     fn look(&self, rect: Rect) {
@@ -280,6 +353,8 @@ impl<'a> Engine<'a> {
         }
         let mut snap = self.backend.snapshot(&window)?;
         let mut watcher = Watcher::start(&window).ok();
+        // Which app (or website) this is, for app memory.
+        let app = self.app_key(&window, &snap);
         log!("[end+{:>4} ms]   ready to plan (window scan + snapshot of {} elements)", ms(Instant::now()), snap.snapshot.node_count);
 
         // 1. Reflex layer.
@@ -321,6 +396,24 @@ impl<'a> Engine<'a> {
                     return Ok(());
                 }
                 Err(e) => log!("[end+{:>4} ms] couldn't open {name}: {e:#}", ms(Instant::now())),
+            }
+        }
+
+        // 1c. Done this before? Replay what worked, by element name, no model.
+        if self.agent.memory
+            && !self.agent.dry_run
+            && let Some(steps) = self.memory.replayable(&app, text)
+        {
+            match self.replay(&steps, &mut window, t0) {
+                Ok(()) => {
+                    log!("[end+{:>4} ms] replayed from memory ({} steps, no model)", ms(Instant::now()), steps.len());
+                    emit(AgentEvent::Finished { finished: true, stopped: false });
+                    return Ok(());
+                }
+                Err(e) => {
+                    log!("[end+{:>4} ms] replay didn't fit ({e}); asking the model", ms(Instant::now()));
+                    snap = self.backend.snapshot(&window)?;
+                }
             }
         }
 
@@ -391,6 +484,13 @@ impl<'a> Engine<'a> {
                         .map(|(t, _)| t.clone())
                         .take(15)
                         .collect();
+                    if self.agent.memory
+                        && let Some(recall) = self.memory.recall(&app, text)
+                    {
+                        log!("[end+{:>4} ms]   using memory for {app} ({} notes)", ms(Instant::now()), recall.lines().filter(|l| l.starts_with("- ")).count());
+                        m.push_str(&recall);
+                        m.push('\n');
+                    }
                     m.push_str(&format!(
                         "You are in the window \"{}\". Other open windows: {}. To use another app: switch_to \"<window title>\" or open_app <app name>.\n",
                         snap.snapshot.window_title,
@@ -447,6 +547,7 @@ impl<'a> Engine<'a> {
             let mut halted = false;
             // (open a new app?, name or window title)
             let mut switch: Option<(bool, String)> = None;
+            let mut learned: Vec<String> = Vec::new();
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = match voice.as_mut() {
@@ -516,6 +617,7 @@ impl<'a> Engine<'a> {
                         question: &mut question,
                         halted: &mut halted,
                         switch: &mut switch,
+                        learned: &mut learned,
                     });
                 }
             }
@@ -534,6 +636,7 @@ impl<'a> Engine<'a> {
                     question: &mut question,
                     halted: &mut halted,
                     switch: &mut switch,
+                    learned: &mut learned,
                 });
             }
             let result = match done_rx.await.context("session stopped")? {
@@ -549,6 +652,12 @@ impl<'a> Engine<'a> {
                 self.smart.record(&result.usage);
             } else {
                 self.fast.record(&result.usage);
+            }
+            if self.agent.memory {
+                for tip in learned.drain(..) {
+                    log!("[end+{:>4} ms]   learned ({app}): {tip}", ms(Instant::now()));
+                    self.memory.learn_tip(&app, &tip);
+                }
             }
             history.extend(step_log.iter().cloned());
             if !smart {
@@ -597,7 +706,8 @@ impl<'a> Engine<'a> {
                         log!("[end+{:>4} ms]   > {} {name} -> now in \"{title}\"", ms(Instant::now()), if open { "opened" } else { "switched to" });
                         emit(AgentEvent::Acting(format!("{} {name}", if open { "opened" } else { "switched to" })));
                         first_action.get_or_insert(Instant::now());
-                        step_log.push(format!("{} {name}: now in the window \"{title}\"", if open { "opened" } else { "switched to" }));
+                        step_log.push(format!("{} {name} -> ok", if open { "open_app" } else { "switch_to" }));
+                        step_log.push(format!("(now in the window \"{title}\")"));
                         window = w;
                         watcher = Watcher::start(&window).ok();
                         // The new window may be a fresh screen for this brain.
@@ -664,6 +774,11 @@ impl<'a> Engine<'a> {
         }
         if stopped {
             log!("[end+{:>4} ms]   stopped by you (Esc or mouse)", ms(Instant::now()));
+        }
+        // Remember what worked when it took figuring out (several steps or vision).
+        if self.agent.memory && finished && !self.agent.dry_run && (smart_steps > 0 || fast_steps + smart_steps >= 2) {
+            self.memory.record_recipe(&app, text, &history);
+            log!("[end+{:>4} ms]   remembered how to do this in {app}", ms(Instant::now()));
         }
         log!(
             "--- first action {} ms, {}, {} fast + {} smart steps | total so far: {}",
@@ -738,6 +853,7 @@ impl<'a> Engine<'a> {
                 Action::Ask(q) => Outcome::Ask(q.clone()),
                 Action::OpenApp(n) => Outcome::OpenApp(n.clone()),
                 Action::SwitchTo(q) => Outcome::SwitchTo(q.clone()),
+                Action::Learn(t) => Outcome::Learn(t.clone()),
                 _ => Outcome::Ok,
             })
         } else {
@@ -772,6 +888,7 @@ impl<'a> Engine<'a> {
                 *st.switch = Some((false, q));
                 *st.halted = true;
             }
+            Ok(Outcome::Learn(t)) => st.learned.push(t),
             Ok(Outcome::Say(t)) => {
                 log!("wingsuit: {t}");
                 emit(AgentEvent::Say(t));
@@ -801,6 +918,7 @@ struct StepState<'s> {
     question: &'s mut Option<String>,
     halted: &'s mut bool,
     switch: &'s mut Option<(bool, String)>,
+    learned: &'s mut Vec<String>,
 }
 
 /// Wait for the user's answer: the next spoken utterance in live mode, or a
@@ -856,6 +974,15 @@ fn blank_main_area(s: &Snapshot) -> bool {
         blank || n.children.iter().any(|c| walk(c, total, area))
     }
     walk(&s.root, total, &area)
+}
+
+fn short_action(a: &Action) -> String {
+    match a {
+        Action::Click(t) | Action::DoubleClick(t) | Action::RightClick(t) | Action::Focus(t) => format!("click {t}"),
+        Action::Type { target, text } | Action::Set { target, text } => format!("type \"{text}\" into {target}"),
+        Action::Key(k) => format!("key {}", k.join("+")),
+        other => format!("{other:?}"),
+    }
 }
 
 fn pixel_of(a: &Action) -> Option<(f32, f32)> {
