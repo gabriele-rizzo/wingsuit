@@ -220,6 +220,35 @@ const DIGITS: &[(&str, &str)] = &[
     ("0", "zero"), ("1", "one"), ("2", "two"), ("3", "three"), ("4", "four"), ("5", "five"), ("6", "six"), ("7", "seven"), ("8", "eight"), ("9", "nine"),
 ];
 
+/// Words that name the same button in different apps (Windows Calculator
+/// says "Plus" and "Multiply by", macOS Calculator "Add" and "Multiply").
+const ALIASES: &[&[&str]] = &[
+    &["plus", "add", "più", "piu"],
+    &["minus", "subtract", "meno"],
+    &["multiply by", "multiply", "times", "multiplied by", "x", "per"],
+    &["divide by", "divide", "divided by", "diviso"],
+    &["equals", "equal", "is", "uguale"],
+    &["all clear", "clear", "ac"],
+    &["percent", "per cent", "percentage", "percento"],
+];
+
+/// Other names for the same button: digit words ("seven" <-> "7") and
+/// [`ALIASES`]. `name` is lowercase; the result excludes it.
+pub(crate) fn aliases_of(name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (d, w) in DIGITS {
+        if name == *d {
+            out.push(w.to_string());
+        } else if name == *w {
+            out.push(d.to_string());
+        }
+    }
+    if let Some(group) = ALIASES.iter().find(|g| g.contains(&name)) {
+        out.extend(group.iter().filter(|a| **a != name).map(|a| a.to_string()));
+    }
+    out
+}
+
 fn norm_name(s: &str) -> String {
     words_of(s).join(" ")
 }
@@ -254,6 +283,14 @@ fn find_element<'a>(snap: &'a Snapshot, object: &str) -> Option<&'a UiNode> {
     for c in &candidates {
         if let Some(n) = unique(&|name| name == c) {
             return Some(n);
+        }
+    }
+    // Same button, another app's word for it: the first alias present wins.
+    if let Some(group) = ALIASES.iter().find(|g| g.contains(&object)) {
+        for alias in group.iter().filter(|a| **a != object) {
+            if let Some(n) = unique(&|name| name == *alias) {
+                return Some(n);
+            }
         }
     }
     if object.chars().count() >= 4 {
@@ -398,6 +435,26 @@ mod tests {
 
     fn ok(u: &str) -> Vec<String> {
         ids(&plan(u, &snap()).unwrap_or_else(|| panic!("no plan for {u:?}")))
+    }
+
+    #[test]
+    fn operator_words_match_either_calculator() {
+        let mac = Snapshot {
+            window_title: "Calculator".into(),
+            root: node(0, "Window", "Calculator", vec![node(1, "Button", "9", vec![]), node(2, "Button", "Multiply", vec![]), node(3, "Button", "Equals", vec![]), node(4, "Button", "Add", vec![])]),
+            node_count: 5,
+        };
+        let p = plan("press 9, times, 9, equals", &mac).expect("plan");
+        assert_eq!(ids(&p), ["click#1", "click#2", "click#1", "click#3"]);
+        assert_eq!(ids(&plan("plus", &mac).unwrap()), ["click#4"]);
+        // Windows names still work.
+        let win = Snapshot {
+            window_title: "Calculator".into(),
+            root: node(0, "Window", "Calculator", vec![node(1, "Button", "Multiply by", vec![]), node(2, "Button", "Plus", vec![])]),
+            node_count: 3,
+        };
+        assert_eq!(ids(&plan("times", &win).unwrap()), ["click#1"]);
+        assert_eq!(ids(&plan("add", &win).unwrap()), ["click#2"]);
     }
 
     #[test]

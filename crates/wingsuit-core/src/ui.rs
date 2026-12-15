@@ -220,6 +220,13 @@ impl Snapshot {
         if let Some(r) = pick(exact, "") {
             return r;
         }
+        // Another app's word for the same button ("One" for "1", "Multiply by"
+        // for "Multiply"): as good as exact.
+        let aliases = crate::reflex::aliases_of(&name);
+        let aliased: Vec<&UiNode> = nodes.iter().copied().filter(|n| role_ok(n) && aliases.contains(&normalize(&n.name))).collect();
+        if let Some(r) = pick(aliased, "") {
+            return r;
+        }
         // The element's name contains what the model wrote ("Clear entr" -> "Clear entry")...
         let contains: Vec<&UiNode> =
             nodes.iter().copied().filter(|n| role_ok(n) && !name.is_empty() && normalize(&n.name).contains(&name)).collect();
@@ -238,10 +245,16 @@ impl Snapshot {
         if let Some(r) = pick(contained, "loose match") {
             return r;
         }
+        // A typo-level guess never overrides an id that exists: "One" is two
+        // edits from "Mode", but #20 was the "1" the model meant.
+        if let Some(n) = t.id.and_then(|id| self.find(id)) {
+            return Ok(Resolved { id: n.id, note: Some(format!("no element named \"{name}\"; used {}", label(n))) });
+        }
+        let max_edits = if name.chars().count() >= 5 { 2 } else { 1 };
         let close: Vec<&UiNode> = nodes
             .iter()
             .copied()
-            .filter(|n| role_ok(n) && !n.name.is_empty() && edit_distance(&normalize(&n.name), &name) <= 2)
+            .filter(|n| role_ok(n) && !n.name.is_empty() && edit_distance(&normalize(&n.name), &name) <= max_edits)
             .collect();
         if let Some(r) = pick(close, "fuzzy match") {
             return r;
@@ -275,17 +288,28 @@ fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// Edits (insert, delete, substitute, or swap two neighbouring letters)
+/// between two strings.
 fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
     }
-    prev[b.len()]
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
@@ -338,7 +362,10 @@ fn render_node(node: &UiNode, depth: usize, parent: Option<&UiNode>, opts: &Rend
     while i < node.children.len() {
         let role = &node.children[i].role;
         let run = node.children[i..].iter().take_while(|c| &c.role == role).count();
-        if !expanded && run > opts.collapse_over {
+        // Buttons are controls to use (a keypad, a toolbar), not a list to
+        // skim: only very long runs of them are collapsed.
+        let limit = if matches!(role.as_str(), "Button" | "CheckBox" | "RadioButton") { opts.collapse_over.max(40) } else { opts.collapse_over };
+        if !expanded && run > limit {
             for (k, c) in node.children[i..i + run].iter().enumerate() {
                 // keep the first few and anything focused
                 if k < opts.collapse_to || c.focused || subtree_focused(c) {
@@ -412,6 +439,32 @@ mod tests {
             text,
             "Window: Calculator\nWindow \"Calculator\" #0\n Text \"Display is 0\"\n Button \"One\" #3\n Button \"Two\" #4\n Button \"Clear entry\" #5\n Button \"Clear\" #6\n"
         );
+    }
+
+    #[test]
+    fn digit_words_and_ids_beat_fuzzy_names() {
+        let s = Snapshot {
+            window_title: "Calc".into(),
+            root: node(1, "Window", "Calc", vec![node(20, "Button", "1", vec![]), node(30, "Button", "Mode", vec![]), node(15, "Button", "Multiply", vec![])]),
+            node_count: 4,
+        };
+        let t = |name: &str, id: Option<usize>| crate::action::Target { id, name: Some(name.into()), role: None };
+        assert_eq!(s.resolve(&t("One", Some(20))).unwrap().id, 20);
+        assert_eq!(s.resolve(&t("One", None)).unwrap().id, 20);
+        assert_eq!(s.resolve(&t("Multiply by", Some(99))).unwrap().id, 15);
+        // No alias, no exact name: the existing id wins over a fuzzy guess.
+        assert_eq!(s.resolve(&t("Moda", Some(20))).unwrap().id, 20);
+        // Without an id a close name still works.
+        assert_eq!(s.resolve(&t("Mode1", None)).unwrap().id, 30);
+    }
+
+    #[test]
+    fn keeps_a_keypad_of_buttons_whole() {
+        let keys: Vec<UiNode> = (0..20).map(|i| node(100 + i, "Button", &format!("{i}"), vec![])).collect();
+        let s = Snapshot { window_title: "Calc".into(), root: node(1, "Window", "Calc", keys), node_count: 21 };
+        let text = s.render(RenderOptions::default());
+        assert!(text.contains("Button \"19\" #119"), "{text}");
+        assert!(!text.contains("more Button"), "{text}");
     }
 
     #[test]
