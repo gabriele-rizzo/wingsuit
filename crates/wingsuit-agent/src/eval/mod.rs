@@ -45,6 +45,7 @@ pub struct Task {
     #[serde(default)]
     pub launch: Option<String>,
     /// Action lines run without a model before the clock starts (reset the app).
+    /// `{evals_url}` is the file URL of the evals folder (for local pages).
     #[serde(default)]
     pub setup: Vec<String>,
     /// All of these must be visible afterwards: element names, field values
@@ -62,6 +63,10 @@ pub struct Task {
     /// not the sidebar item of the same name).
     #[serde(default)]
     pub check_title: Vec<String>,
+    /// Text field (label contains the key) -> its exact text afterwards:
+    /// { "Confirm reference" = "WS-48213-QX" }.
+    #[serde(default)]
+    pub check_field: BTreeMap<String, String>,
     /// Window to check (title substring); defaults to `app`. The foreground
     /// window is always checked too.
     #[serde(default)]
@@ -87,7 +92,7 @@ impl Suite {
             if !seen.insert(t.id.as_str()) {
                 bail!("task id \"{}\" is used twice", t.id);
             }
-            if t.check.is_empty() && t.check_absent.is_empty() && t.check_exact.is_empty() && t.check_title.is_empty() {
+            if t.check.is_empty() && t.check_absent.is_empty() && t.check_exact.is_empty() && t.check_title.is_empty() && t.check_field.is_empty() {
                 bail!("task \"{}\" has no check: nothing would tell whether it worked", t.id);
             }
             for line in &t.setup {
@@ -414,6 +419,12 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// File URL of a folder (for `{evals_url}` in setup lines).
+pub fn file_url(path: &std::path::Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
+}
+
 /// UTC timestamp "2026-12-15 17:33:30" from Unix seconds.
 pub fn utc_string(unix: u64) -> String {
     let (days, secs) = (unix / 86_400, unix % 86_400);
@@ -453,6 +464,7 @@ mod tests {
         assert!(Suite::parse("[[task]]\nid='a'\ninstruction='x'\n").is_err());
         assert!(Suite::parse("[[task]]\nid='a'\ninstruction='x'\ncheck=['y']\nsetup=['frobnicate']\n").is_err());
         assert!(Suite::parse("[[task]]\nid='a'\ninstruction='x'\ncheck=['y']\nsurprise=1\n").is_err());
+        assert!(Suite::parse("[[task]]\nid='a'\ninstruction='x'\ncheck_field={ Name = 'Ada' }\n").is_ok());
     }
 
     #[test]
@@ -496,6 +508,12 @@ mod tests {
         let out = render_compare(&f(old), &f(new));
         assert!(out.contains("  b "), "{out}");
         assert!(!out.contains("  a "), "{out}");
+    }
+
+    #[test]
+    fn file_urls() {
+        assert_eq!(file_url(std::path::Path::new("/Users/a b/evals")), "file:///Users/a%20b/evals");
+        assert_eq!(file_url(std::path::Path::new("C:\\work\\evals")), "file:///C:/work/evals");
     }
 
     #[test]

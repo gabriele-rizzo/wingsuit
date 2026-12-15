@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wingsuit test form</title>
+<style>
+  body { font: 16px -apple-system, "Segoe UI", sans-serif; margin: 40px; max-width: 520px; }
+  label { display: block; margin-top: 14px; font-weight: 600; }
+  input, textarea { width: 100%; font: inherit; padding: 6px; box-sizing: border-box; }
+  textarea { height: 70px; }
+</style>
+</head>
+<body>
+<!-- A local page for the eval: fields with and without text, nothing is sent anywhere. -->
+<h1>Wingsuit test form</h1>
+<form onsubmit="return false">
+  <label for="name">Name</label>
+  <input id="name" name="name" autocomplete="off">
+  <label for="email">Email</label>
+  <input id="email" name="email" type="text" autocomplete="off">
+  <label for="reference">Reference</label>
+  <input id="reference" name="reference" value="WS-48213-QX" autocomplete="off">
+  <label for="confirm">Confirm reference</label>
+  <input id="confirm" name="confirm" autocomplete="off">
+  <label for="message">Message</label>
+  <textarea id="message" name="message">Thank you for youre help with the order.</textarea>
+</form>
+</body>
+</html>

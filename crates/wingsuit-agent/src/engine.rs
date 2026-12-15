@@ -69,6 +69,9 @@ pub struct CommandReport {
     pub steps: Vec<String>,
 }
 
+/// Step-log marker for read/expand: shown in full in the next snapshot.
+const SHOWN_NEXT: &str = "-> shown in full next";
+
 /// Set while the agent waits for the user's answer: the next utterance counts
 /// as addressed to Wingsuit even without the wake phrase.
 static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -910,7 +913,9 @@ impl<'a> Engine<'a> {
             }
             history.extend(step_log.iter().cloned());
             if !smart {
-                fast_progress = step_log.iter().any(|l| l.ends_with("-> ok"));
+                // Asking to see more (read, expand) is progress too: the next
+                // step has what it asked for.
+                fast_progress = step_log.iter().any(|l| l.ends_with("-> ok") || l.ends_with(SHOWN_NEXT));
             }
             if crate::platform::stop::requested() {
                 stopped = true;
@@ -1186,12 +1191,15 @@ impl<'a> Engine<'a> {
             Ok(Outcome::Read(Some(i))) => {
                 log!("[end+{:>4} ms]   > read #{i} (its whole text next step)", ms(at));
                 st.read.insert(i);
+                st.step_log.push(format!("{shown} {SHOWN_NEXT}"));
             }
             Ok(Outcome::Read(None)) => {
                 log!("[end+{:>4} ms]   > read (every field's text next step)", ms(at));
                 *st.read_all = true;
+                st.step_log.push(format!("{line} {SHOWN_NEXT}"));
             }
             Ok(Outcome::Expand(i)) => {
+                st.step_log.push(format!("{shown} {SHOWN_NEXT}"));
                 st.expanded.insert(i);
             }
             Ok(Outcome::Look) => {

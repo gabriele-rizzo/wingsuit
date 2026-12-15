@@ -102,6 +102,12 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
     // Voice: speech-to-text on recordings (synthesized with Windows' own voice when missing).
     let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300, agent.language.as_deref())?) } else { None };
     let audio_dir = opts.out_dir.parent().unwrap_or(Path::new(".")).join("audio");
+    // The evals folder, for local test pages ({evals_url} in setup lines).
+    let evals_dir = match &opts.tasks_file {
+        Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
+        None => PathBuf::from("evals"),
+    };
+    let evals_url = super::file_url(&std::fs::canonicalize(&evals_dir).unwrap_or(evals_dir));
 
     let total_runs = suite.tasks.len() * opts.runs.max(1);
     eprintln!(
@@ -123,7 +129,7 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
         for task in &suite.tasks {
             n += 1;
             eprintln!("── [{n}/{total_runs}] {} (run {round}): \"{}\"", task.id, task.instruction);
-            let r = run_task(&mut engine, task, round, opts, pipeline.as_mut(), &audio_dir).await;
+            let r = run_task(&mut engine, task, round, opts, pipeline.as_mut(), &audio_dir, &evals_url).await;
             let line = if let Some(s) = &r.skipped {
                 format!("   SKIPPED: {s}")
             } else if r.passed {
@@ -162,11 +168,11 @@ fn engine_plan(engine: &Engine<'_>) -> Option<String> {
     engine.total_usage().plan.clone()
 }
 
-async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &EvalOptions, pipeline: Option<&mut Pipeline>, audio_dir: &Path) -> RunResult {
+async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &EvalOptions, pipeline: Option<&mut Pipeline>, audio_dir: &Path, evals_url: &str) -> RunResult {
     let mut r = RunResult { task: task.id.clone(), run: round, mode: if opts.voice { "voice" } else { "typed" }.into(), ..Default::default() };
 
     // 1. The app, reset to a known state (not timed).
-    if let Err(e) = prepare(&engine.backend, task) {
+    if let Err(e) = prepare(&engine.backend, task, evals_url) {
         r.skipped = Some(format!("{e:#}"));
         return r;
     }
@@ -239,10 +245,17 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
 
     // 4. Check the screen (after a moment for the UI to settle).
     std::thread::sleep(Duration::from_millis(500));
-    let (texts, screen) = visible(&engine.backend, task);
+    let (texts, fields, screen) = visible(&engine.backend, task);
     let front_title = engine.backend.foreground_window().ok().and_then(|w| w.get_name().ok()).map(|t| norm(&t)).unwrap_or_default();
     r.missing = task.check.iter().filter(|c| !texts.contains(&norm(c))).cloned().collect();
     r.missing.extend(task.check_exact.iter().filter(|c| !texts.lines().any(|l| l == norm(c))).map(|c| format!("exactly \"{c}\"")));
+    for (label, want) in &task.check_field {
+        let (label_n, want_n) = (norm(label), norm(want));
+        if !fields.iter().any(|(name, value)| norm(name).contains(&label_n) && norm(value) == want_n) {
+            let got: Vec<&str> = fields.iter().filter(|(name, _)| norm(name).contains(&label_n)).map(|(_, v)| v.as_str()).collect();
+            r.missing.push(format!("field \"{label}\" = \"{want}\" (is {got:?})"));
+        }
+    }
     r.missing.extend(task.check_title.iter().filter(|c| !front_title.contains(&norm(c))).map(|c| format!("title \"{c}\"")));
     r.unexpected = task.check_absent.iter().filter(|c| texts.contains(&norm(c))).cloned().collect();
     r.passed = r.error.is_none() && !r.timed_out && r.blocked.is_none() && r.missing.is_empty() && r.unexpected.is_empty();
@@ -253,7 +266,7 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
 }
 
 /// Find or launch the task's window, bring it forward, run the setup lines.
-fn prepare(backend: &Backend, task: &Task) -> Result<()> {
+fn prepare(backend: &Backend, task: &Task, evals_url: &str) -> Result<()> {
     let Some(app) = &task.app else { return Ok(()) };
     let window = match backend.find_window(app) {
         Ok(w) => w,
@@ -268,6 +281,7 @@ fn prepare(backend: &Backend, task: &Task) -> Result<()> {
     std::thread::sleep(Duration::from_millis(250));
     let mut window = window;
     for line in &task.setup {
+        let line = &line.replace("{evals_url}", evals_url);
         let action = match wingsuit_core::parse_line(line) {
             Some(Ok(a)) => a,
             _ => anyhow::bail!("setup line \"{line}\" is not an action"),
@@ -291,8 +305,9 @@ fn prepare(backend: &Backend, task: &Task) -> Result<()> {
 }
 
 /// Everything readable in the checked windows, normalized and joined: element
-/// names, field values and window titles. Plus a rendering for failure reports.
-fn visible(backend: &Backend, task: &Task) -> (String, String) {
+/// names, field values and window titles; each text field's (name, text);
+/// and a rendering for failure reports.
+fn visible(backend: &Backend, task: &Task) -> (String, Vec<(String, String)>, String) {
     let mut windows = Vec::new();
     if let Some(title) = task.check_window.as_ref().or(task.app.as_ref())
         && let Ok(w) = backend.find_window(title)
@@ -303,6 +318,7 @@ fn visible(backend: &Backend, task: &Task) -> (String, String) {
         windows.push(fg);
     }
     let mut texts = String::new();
+    let mut fields = Vec::new();
     let mut screen = String::new();
     for w in &windows {
         texts.push_str(&norm(&w.get_name().unwrap_or_default()));
@@ -315,17 +331,18 @@ fn visible(backend: &Backend, task: &Task) -> (String, String) {
             texts.push('\n');
             if n.editable
                 && !n.secret
-                && let Some(v) = backend.element_value(&snap, n.id)
+                && let Some(v) = backend.element_value(&snap, n.id).or_else(|| (!n.value.is_empty()).then(|| n.value.clone()))
             {
                 texts.push_str(&norm(&v));
                 texts.push('\n');
+                fields.push((n.name.clone(), v));
             }
         }
         if screen.is_empty() {
-            screen = snap.snapshot.render(RenderOptions::default());
+            screen = snap.snapshot.render(RenderOptions { field_text: wingsuit_core::FieldText::All, ..Default::default() });
         }
     }
-    (texts, screen)
+    (texts, fields, screen)
 }
 
 fn collect<'a>(n: &'a wingsuit_core::UiNode, out: &mut Vec<&'a wingsuit_core::UiNode>) {

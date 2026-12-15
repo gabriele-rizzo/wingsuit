@@ -376,7 +376,24 @@ impl Backend {
                 self.focus(&snap.window, el()?, center().ok())?;
                 input::type_text(snap.window.pid, text)?;
             }
-            Action::Set { text, .. } => el()?.set_string("AXValue", text).context("can't set this element's value; use type")?,
+            Action::Set { text, .. } => {
+                let e = el()?;
+                // Web fields (Safari) accept the new value without error and then
+                // don't change: check, and fall back to select-all + typing.
+                let ok = e.set_string("AXValue", text).is_ok() && {
+                    std::thread::sleep(Duration::from_millis(30));
+                    e.string("AXValue").is_some_and(|v| v == *text)
+                };
+                if !ok {
+                    self.focus(&snap.window, e, center().ok())?;
+                    input::key_combo(snap.window.pid, &["cmd".into(), "a".into()])?;
+                    if text.is_empty() {
+                        input::key_combo(snap.window.pid, &["delete".into()])?;
+                    } else {
+                        input::type_text(snap.window.pid, text)?;
+                    }
+                }
+            }
             // Keys and text go to the window's app directly, even if it isn't in front.
             Action::Key(keys) => input::key_combo(snap.window.pid, keys)?,
             Action::TypeText(text) => input::type_text(snap.window.pid, text)?,

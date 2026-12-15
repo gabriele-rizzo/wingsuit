@@ -181,3 +181,30 @@ app = "Safari"
 check_exact = ["81"]
 check_window = "Calculator"
 tags = ["fast", "cross-app"]
+# ── A local form (evals/fixtures/form.html, nothing is sent) ────────────────
+# Fields with text the model only sees when it asks (read) or when the
+# instruction is about text.
+
+[[task]]
+id = "form-copy-reference"
+instruction = "copy the reference code into the Confirm reference field"
+app = "Safari"
+setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+check_field = { "Confirm reference" = "WS-48213-QX" }
+tags = ["fast", "web", "read"]
+
+[[task]]
+id = "form-fill"
+instruction = "fill in the form: name Ada Lovelace, email ada@example.com"
+app = "Safari"
+setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+check_field = { "Name" = "Ada Lovelace", "Email" = "ada@example.com" }
+tags = ["fast", "web", "read"]
+
+[[task]]
+id = "form-fix-typo"
+instruction = "fix the typo in the message"
+app = "Safari"
+setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+check_field = { "Message" = "Thank you for your help with the order." }
+tags = ["fast", "web", "read"]
