@@ -742,6 +742,35 @@ mod voice {
         speech_end_at
     }
 
+    /// Mic level meter, printed twice a second so you can see the mic is alive.
+    struct Meter {
+        sum_sq: f64,
+        n: usize,
+        total: usize,
+        last: Instant,
+    }
+
+    impl Meter {
+        fn new() -> Self {
+            Self { sum_sq: 0.0, n: 0, total: 0, last: Instant::now() }
+        }
+
+        fn feed(&mut self, chunk: &[f32], label: &str) {
+            self.sum_sq += chunk.iter().map(|s| (*s as f64) * (*s as f64)).sum::<f64>();
+            self.n += chunk.len();
+            self.total += chunk.len();
+            if self.last.elapsed() >= Duration::from_millis(500) && self.n > 0 {
+                let rms = (self.sum_sq / self.n as f64).sqrt();
+                let db = 20.0 * rms.max(1e-9).log10();
+                let bars = (((db + 60.0) / 60.0).clamp(0.0, 1.0) * 30.0) as usize;
+                eprintln!("  mic {db:>6.1} dB |{:<30}| {label}", "#".repeat(bars));
+                self.sum_sq = 0.0;
+                self.n = 0;
+                self.last = Instant::now();
+            }
+        }
+    }
+
     fn print_event(e: &VoiceEvent, speech_end: Option<Instant>, origin: Instant) {
         let rel = |at: Instant| match speech_end {
             Some(end) if at >= end => format!("end+{:>4} ms", at.duration_since(end).as_millis()),
@@ -783,10 +812,12 @@ mod voice {
                 let mic = wingsuit_voice::mic::start()?;
                 eprintln!("mic: {} ({} Hz). {} for {seconds}s…", mic.device, mic.native_rate, if ptt { "Hold Right Ctrl and speak" } else { "Speak" });
                 let mut held = false;
+                let mut meter = Meter::new();
                 while origin.elapsed() < Duration::from_secs(seconds) {
                     let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(50)) else { continue };
+                    let down = ptt && wingsuit_windows::push_to_talk_down();
+                    meter.feed(&chunk, if !ptt { "listening" } else if down { "RECORDING (Right Ctrl held)" } else { "hold Right Ctrl to talk" });
                     if ptt {
-                        let down = wingsuit_windows::push_to_talk_down();
                         if down {
                             held = true;
                             for e in p.push(&chunk) {
@@ -805,6 +836,7 @@ mod voice {
                         }
                     }
                 }
+                eprintln!("received {:.1} s of audio from the mic", meter.total as f32 / SAMPLE_RATE as f32);
             }
         }
         Ok(())
@@ -832,11 +864,14 @@ mod voice {
             }
             None => {
                 let mic = wingsuit_voice::mic::start()?;
-                eprintln!("mic: {}. Hold Right Ctrl and say what to do…", mic.device);
+                eprintln!("mic: {}. Hold Right Ctrl and say what to do, then release…", mic.device);
                 let mut held = false;
+                let mut meter = Meter::new();
                 loop {
                     let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
-                    if wingsuit_windows::push_to_talk_down() {
+                    let down = wingsuit_windows::push_to_talk_down();
+                    meter.feed(&chunk, if down { "RECORDING" } else { "hold Right Ctrl to talk" });
+                    if down {
                         held = true;
                         for e in p.push(&chunk) {
                             print_event(&e, None, origin);
