@@ -18,6 +18,8 @@
 //! key ctrl+s               press a key combination
 //! wait 300                 pause, in milliseconds
 //! say Saved.               message for the user
+//! expect Display is 56     text that will appear when the task worked; checked
+//!                          locally from live UI events instead of another model call
 //! done Saved.              task finished
 //! ```
 
@@ -61,6 +63,8 @@ pub enum Action {
     Key(Vec<String>),
     Wait(u64),
     Say(String),
+    /// Text that should appear on screen once the task succeeded.
+    Expect(String),
     Done(String),
 }
 
@@ -87,7 +91,7 @@ pub enum ParseError {
 
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press",
-    "wait", "say", "done",
+    "wait", "say", "expect", "done",
 ];
 
 /// Parse one line. Blank lines, comments (`#`, `//`) and code fences return `None`.
@@ -135,6 +139,8 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         // "wait: the display..." is prose that happens to start with a verb.
         "wait" => rest.trim_end_matches("ms").trim().parse().map(Action::Wait).map_err(|_| ParseError::Prose),
         "say" => Ok(Action::Say(unquote(rest))),
+        "expect" if !rest.is_empty() => Ok(Action::Expect(unquote(rest))),
+        "expect" => Err(ParseError::MissingArg(verb.into())),
         "done" => Ok(Action::Done(unquote(rest))),
         _ => Err(ParseError::Prose),
     }
@@ -224,6 +230,7 @@ mod tests {
         assert_eq!(p("key Ctrl+Shift+S"), Action::Key(vec!["ctrl".into(), "shift".into(), "s".into()]));
         assert_eq!(p("wait 250ms"), Action::Wait(250));
         assert_eq!(p("done Saved."), Action::Done("Saved.".into()));
+        assert_eq!(p("expect \"Display is 56\""), Action::Expect("Display is 56".into()));
     }
 
     #[test]

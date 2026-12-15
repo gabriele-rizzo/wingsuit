@@ -24,6 +24,7 @@ use wingsuit_core::{Action, Rect, Snapshot, UiNode};
 pub enum Outcome {
     Ok,
     Say(String),
+    Expect(String),
     Done(String),
 }
 
@@ -188,6 +189,7 @@ impl Backend {
             }
             Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
             Action::Say(text) => return Ok(Outcome::Say(text.clone())),
+            Action::Expect(text) => return Ok(Outcome::Expect(text.clone())),
             Action::Done(text) => return Ok(Outcome::Done(text.clone())),
         }
         Ok(Outcome::Ok)

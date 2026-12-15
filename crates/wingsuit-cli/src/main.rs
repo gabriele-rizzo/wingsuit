@@ -408,6 +408,63 @@ mod win {
         Ok(())
     }
 
+    fn norm(s: &str) -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '.' || c == ':')
+            .to_string()
+    }
+
+    fn tree_contains(n: &wingsuit_core::UiNode, needle: &str) -> bool {
+        norm(&n.name).contains(needle) || n.children.iter().any(|c| tree_contains(c, needle))
+    }
+
+    /// Check that `expect` became visible after the last action. Live UI events
+    /// usually prove it within ~10-20 ms; a fresh snapshot is the fallback.
+    /// Text that was already on screen before acting only counts if an event
+    /// shows it (re)appearing.
+    fn verify(
+        expect: &str,
+        before: &wingsuit_core::Snapshot,
+        watcher: Option<&wingsuit_windows::events::Watcher>,
+        backend: &Backend,
+        window: &uiautomation::UIElement,
+        since: Instant,
+    ) -> Option<String> {
+        let needle = norm(expect);
+        if needle.is_empty() {
+            return None;
+        }
+        let already = tree_contains(&before.root, &needle);
+        let deadline = since + std::time::Duration::from_millis(1500);
+        let mut next_snapshot = Instant::now() + std::time::Duration::from_millis(250);
+        loop {
+            if let Some(w) = watcher {
+                while let Ok(ev) = w.rx.try_recv() {
+                    if ev.at >= since && norm(&ev.text).contains(&needle) {
+                        return Some(format!("from a UI event ({})", ev.text));
+                    }
+                }
+            }
+            let now = Instant::now();
+            if !already && (now >= next_snapshot || watcher.is_none() || now >= deadline) {
+                let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+                if let Ok(s) = backend.snapshot(&target)
+                    && tree_contains(&s.snapshot.root, &needle)
+                {
+                    return Some("in a fresh snapshot".to_string());
+                }
+                next_snapshot = now + std::time::Duration::from_millis(250);
+            }
+            if now >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
         if n.focused && !n.rect.is_empty() && n.children.is_empty() {
             return Some(n.rect);
@@ -495,6 +552,8 @@ mod win {
         let mut window = pick_window(&backend, target)?;
         warm.await;
         eprintln!("model: {}", provider.label());
+        // Live UI events, used to verify `expect` lines without another model call.
+        let watcher = wingsuit_windows::events::Watcher::start(&window).ok();
 
         let mut log: Vec<String> = Vec::new();
         let mut total = Usage::default();
@@ -565,6 +624,8 @@ mod win {
             let t_req = Instant::now();
             let stream = provider.stream(&client, &req, tx);
 
+            let mut expectation: Option<String> = None;
+            let mut last_action_at: Option<Instant> = None;
             let consume = async {
                 let mut pending = String::new();
                 let mut done = false;
@@ -618,6 +679,7 @@ mod win {
                         Ok(match &action {
                             Action::Done(t) => Outcome::Done(t.clone()),
                             Action::Say(t) => Outcome::Say(t.clone()),
+                            Action::Expect(t) => Outcome::Expect(t.clone()),
                             _ => Outcome::Ok,
                         })
                     } else {
@@ -628,6 +690,11 @@ mod win {
                         Ok(Outcome::Ok) => {
                             eprintln!("[{:>5} ms]   > {shown}  ({took} ms)", ms(at));
                             log.push(format!("step {step}: {shown} -> ok"));
+                            last_action_at = Some(Instant::now());
+                        }
+                        Ok(Outcome::Expect(t)) => {
+                            eprintln!("[{:>5} ms]   expect \"{t}\"", ms(at));
+                            expectation = Some(t);
                         }
                         Ok(Outcome::Say(t)) => {
                             println!("wingsuit: {t}");
@@ -667,6 +734,27 @@ mod win {
             if done {
                 finished = true;
                 break;
+            }
+            // Verify the model's expectation on the device instead of asking it again.
+            if let Some(exp) = expectation.take()
+                && !dry_run
+            {
+                let since = last_action_at.unwrap_or_else(Instant::now);
+                match verify(&exp, &snap.snapshot, watcher.as_ref(), &backend, &window, since) {
+                    Some(how) => {
+                        eprintln!(
+                            "[{:>5} ms]   verified \"{exp}\" {how} ({} ms after the last action, no model call)",
+                            ms(Instant::now()),
+                            since.elapsed().as_millis()
+                        );
+                        finished = true;
+                        break;
+                    }
+                    None => {
+                        eprintln!("[{:>5} ms]   expected \"{exp}\" did not appear; asking the model again", ms(Instant::now()));
+                        log.push(format!("step {step}: expected \"{exp}\" but it did not appear"));
+                    }
+                }
             }
             if dry_run {
                 // Nothing was executed, so another step would just repeat this one.
