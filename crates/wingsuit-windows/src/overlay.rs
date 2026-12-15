@@ -34,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 /// Base size of the overlay window at 96 DPI (room for the ripple).
-const BASE_SIZE: i32 = 72;
+const BASE_SIZE: i32 = 104;
 /// Ripple length.
 const RIPPLE: f32 = 0.6;
 /// Fade out after this long without a new target.
@@ -45,6 +45,20 @@ const FRAME: Duration = Duration::from_millis(8);
 const OMEGA: f32 = 18.0;
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Arrival ripple lifecycle. The clock only starts once the dot has settled
+/// and the background under it has been captured, so the wave never pops in
+/// late or restarts mid-way.
+#[derive(Clone, Copy, PartialEq)]
+enum Ripple {
+    Idle,
+    /// Waiting for the dot to settle on its target.
+    Pending,
+    /// Settled; waiting for the screen patch under it (since `Instant`).
+    Capturing(Instant),
+    /// Animating since `Instant`.
+    Running(Instant),
+}
 
 enum Cmd {
     Look(i32, i32),
@@ -322,7 +336,7 @@ impl Painter {
         let mut alpha = 0.0f32;
         let mut want_visible = false;
         let mut last_look = Instant::now();
-        let mut arrived_at = Instant::now();
+        let mut ripple_state = Ripple::Idle;
         let mut shown = false;
         let mut last_cursor = cursor_pos();
         let start = Instant::now();
@@ -346,10 +360,16 @@ impl Painter {
                             pos = (cx as f32, cy as f32);
                             vel = (0.0, 0.0);
                         }
-                        target = (x as f32, y as f32);
+                        let new = (x as f32, y as f32);
+                        // Same spot again (e.g. looked at while thinking, then acted on):
+                        // don't restart the ripple.
+                        let same = (new.0 - target.0).abs() < 3.0 && (new.1 - target.1).abs() < 3.0;
+                        if !same || ripple_state == Ripple::Idle && alpha < 0.05 {
+                            ripple_state = Ripple::Pending;
+                        }
+                        target = new;
                         want_visible = true;
                         last_look = Instant::now();
-                        arrived_at = Instant::now() + Duration::from_millis(180);
                         hide_system_cursor();
                     }
                     Cmd::Idle => want_visible = false,
@@ -404,24 +424,53 @@ impl Painter {
                 }
             } else {
                 let t = start.elapsed().as_secs_f32();
-                // A ripple right after arriving, then a gentle breathing ring.
-                let since_arrival = now.saturating_duration_since(arrived_at).as_secs_f32();
-                let ripple = if now >= arrived_at && since_arrival < RIPPLE { since_arrival / RIPPLE } else { -1.0 };
+                // Ripple lifecycle: settle -> capture -> run.
+                let half = self.size / 2;
+                let at = (target.0.floor() as i32 - half, target.1.floor() as i32 - half);
+                if ripple_state == Ripple::Pending {
+                    let dist = (target.0 - pos.0).abs() + (target.1 - pos.1).abs();
+                    let speed = vel.0.abs() + vel.1.abs();
+                    if dist < 1.0 && speed < 30.0 {
+                        ripple_state = Ripple::Capturing(now);
+                    }
+                }
+                if matches!(ripple_state, Ripple::Capturing(_) | Ripple::Running(_)) {
+                    // Hold perfectly still while rippling so the captured patch lines up.
+                    pos = (target.0.floor(), target.1.floor());
+                    vel = (0.0, 0.0);
+                }
+                let capturing = matches!(ripple_state, Ripple::Capturing(_) | Ripple::Running(_));
+                if capturing != excluded {
+                    excluded = capturing;
+                    unsafe {
+                        let _ = SetWindowDisplayAffinity(self.hwnd, if capturing { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+                    }
+                }
+                let tc = Instant::now();
+                let have_bg = self.update_background(capturing, at);
+                if let Ripple::Capturing(since) = ripple_state
+                    && (have_bg || now.duration_since(since) > Duration::from_millis(120))
+                {
+                    ripple_state = Ripple::Running(now);
+                }
+                let ripple = match ripple_state {
+                    Ripple::Running(since) => {
+                        let p = now.duration_since(since).as_secs_f32() / RIPPLE;
+                        if p >= 1.0 {
+                            ripple_state = Ripple::Idle;
+                            -1.0
+                        } else {
+                            p
+                        }
+                    }
+                    _ => -1.0,
+                };
                 // Whole pixels move the window; the fraction shifts the drawing,
                 // so slow movement glides instead of stepping pixel by pixel.
                 let fx = pos.0 - pos.0.floor();
                 let fy = pos.1 - pos.1.floor();
-                // Refraction needs the pixels under us: while the ripple runs, keep
-                // the overlay out of screen capture and grab the patch beneath it.
                 let rippling = ripple >= 0.0;
-                if rippling != excluded {
-                    excluded = rippling;
-                    unsafe {
-                        let _ = SetWindowDisplayAffinity(self.hwnd, if rippling { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-                    }
-                }
-                let tc = Instant::now();
-                let have_bg = self.update_background(rippling, (pos.0.floor(), pos.1.floor()));
+                let have_bg = have_bg && rippling;
                 if stats && have_bg {
                     captures += 1;
                     capture_total += tc.elapsed();
@@ -485,16 +534,15 @@ impl Painter {
 
     /// Point the grabber at the patch under the overlay (or idle it) and take
     /// its newest capture. Returns whether a background is available.
-    fn update_background(&mut self, rippling: bool, pos: (f32, f32)) -> bool {
-        let half = self.size / 2;
-        let at = (pos.0 as i32 - half, pos.1 as i32 - half);
-        *self.grabber.want.lock().unwrap() = rippling.then_some(at);
-        if !rippling {
+    /// Point the grabber at `at` (top-left of the patch) or idle it, and take
+    /// its newest capture of exactly that spot. Returns whether one is available.
+    fn update_background(&mut self, active: bool, at: (i32, i32)) -> bool {
+        *self.grabber.want.lock().unwrap() = active.then_some(at);
+        if !active {
             self.bg_seq = 0;
             return false;
         }
         let g = self.grabber.latest.lock().unwrap();
-        // Only use a patch captured at this exact spot (not the previous ripple's).
         if g.2 == at && g.1 != self.bg_seq {
             self.bg.copy_from_slice(&g.0);
             self.bg_seq = g.1;
@@ -522,9 +570,9 @@ impl Painter {
         let wave = (ripple >= 0.0 && have_bg).then(|| {
             let p = ripple;
             let e = 1.0 - (1.0 - p).powi(3); // ease-out cubic
-            let radius = r + (2.0 + e * 15.0) * scale; // small: travels ~15 px
-            let width = (3.0 + 2.5 * p) * scale; // spreads as it travels
-            let amp = (1.0 - p).powf(1.6); // fades out
+            let radius = r + (3.0 + e * 16.0) * scale; // travels ~16 px
+            let width = (5.5 + 3.5 * p) * scale; // full-bodied, spreads as it travels
+            let amp = (1.0 - p).powf(1.4); // fades out
             (radius, width, amp)
         });
         let flash = if ripple >= 0.0 { (1.0 - ripple / 0.3).max(0.0) * 0.3 } else { 0.0 };
@@ -566,14 +614,14 @@ impl Painter {
                     let u = (d - radius) / width;
                     let g = (-u * u).exp(); // bump profile
                     let slope = -2.0 * u * g; // its derivative, sign = which side of the crest
-                    let mask = (g * 2.2).min(1.0) * amp.min(1.0).sqrt();
+                    let mask = (g * 1.8).min(1.0) * amp.min(1.0).sqrt();
                     if mask > 0.004 {
-                        // bend: sample further out on the inner side, inward on the outer side
-                        let disp = slope * amp * 2.6 * scale;
+                        // bend: a lens bulge travelling outwards
+                        let disp = slope * amp * 4.5 * scale;
                         let (sx, sy) = (x as f32 + 0.5 - dx / d * disp - 0.5, y as f32 + 0.5 - dy / d * disp - 0.5);
                         let (b, gg, rr) = sample(sx, sy);
-                        // faint sheen where the wave faces outwards (leading edge)
-                        let sheen = (slope.max(0.0) * amp * 38.0).min(40.0);
+                        // soft light across the crest, a little more on the leading edge
+                        let sheen = (g * amp * 14.0 + slope.max(0.0) * amp * 20.0).min(36.0);
                         lb = (b + sheen).min(255.0) * mask;
                         lg = (gg + sheen).min(255.0) * mask;
                         lr = (rr + sheen).min(255.0) * mask;
