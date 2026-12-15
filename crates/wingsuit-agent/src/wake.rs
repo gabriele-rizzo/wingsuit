@@ -5,7 +5,10 @@
 //! recognition hears a made-up word in many ways: "wing suit", "wingsuits",
 //! "winksuit"...
 
-const GREETINGS: &[&str] = &["hey", "hi", "ok", "okay", "ehi", "ei", "hei", "hello", "yo", "ciao"];
+/// "Hey" is often transcribed as "A", "Ah", "Eh", "Hay"...
+const GREETINGS: &[&str] = &["hey", "hi", "ok", "okay", "ehi", "ei", "hei", "hello", "yo", "ciao", "a", "ah", "eh", "hay", "ay", "hej"];
+/// Look for the phrase this far into an utterance (people start talking, then wake it).
+const SEARCH_WORDS: usize = 8;
 const WAKE: &str = "wingsuit";
 
 fn norm(w: &str) -> String {
@@ -29,25 +32,45 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// leading punctuation removed; empty if the user only said the phrase).
 pub fn strip_wake(text: &str) -> Option<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return None;
+    // The last place the phrase starts within the first few words wins:
+    // "can you place another num hey Wingsuit, can you place…" -> "can you place…".
+    let mut found = None;
+    for start in 0..words.len().min(SEARCH_WORDS) {
+        if let Some(after) = wake_at(&words, start) {
+            found = Some(after);
+        }
     }
-    let mut i = 0;
-    if GREETINGS.contains(&norm(words[0]).as_str()) {
-        i = 1;
+    found.map(|i| words[i..].join(" ").trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string())
+}
+
+/// If the wake phrase starts at word `i`, the index of the first word after it.
+fn wake_at(words: &[&str], i: usize) -> Option<usize> {
+    let mut j = i;
+    let greeted = j < words.len() && GREETINGS.contains(&norm(words[j]).as_str());
+    if greeted {
+        j += 1;
     }
-    // The wake word may be heard as one or two words ("wing suit").
     for take in [1usize, 2] {
-        if i + take > words.len() {
+        if j + take > words.len() {
             break;
         }
-        let joined: String = words[i..i + take].iter().map(|w| norm(w)).collect();
-        if joined.len() >= 6 && edit_distance(&joined, WAKE) <= 2 && (i == 1 || joined.starts_with('w')) {
-            let rest = words[i + take..].join(" ");
-            return Some(rest.trim_start_matches(|c: char| !c.is_alphanumeric()).trim().to_string());
+        let joined: String = words[j..j + take].iter().map(|w| norm(w)).collect();
+        // Without a greeting, require the word to start like "wingsuit" (avoid
+        // matching ordinary words mid-sentence).
+        if joined.len() >= 6 && edit_distance(&joined, WAKE) <= 2 && (greeted || joined.starts_with("win")) {
+            // A bare mid-sentence match only counts at the start or after a greeting.
+            if !greeted && i > 0 {
+                return None;
+            }
+            return Some(j + take);
         }
     }
     None
+}
+
+/// True if the utterance is nothing but the wake phrase (and fillers).
+pub fn only_wake(text: &str) -> bool {
+    strip_wake(text).is_some_and(|rest| rest.split_whitespace().all(|w| matches!(norm(w).as_str(), "" | "please" | "um" | "uh" | "eh")))
 }
 
 #[cfg(test)]
@@ -65,6 +88,14 @@ mod tests {
         // Exactly what Parakeet transcribed from synthetic speech:
         assert_eq!(strip_wake("Hey Wing suit, open the settings.").as_deref(), Some("open the settings."));
         assert_eq!(strip_wake("Hey Wing Soot.").as_deref(), Some(""));
+        // Seen in the field:
+        assert_eq!(strip_wake("A windsuit.").as_deref(), Some(""));
+        assert_eq!(
+            strip_wake("can you place another num hey Wingsuit, can you place another number?").as_deref(),
+            Some("can you place another number?")
+        );
+        assert!(only_wake("A windsuit."));
+        assert!(!only_wake("Hey Wingsuit, open settings"));
     }
 
     #[test]

@@ -181,7 +181,7 @@ struct AgentArgs {
     #[arg(long, default_value = "sonnet")]
     smart_model: String,
     /// Reasoning effort for the smart model.
-    #[arg(long, default_value = "medium")]
+    #[arg(long, default_value = "low")]
     smart_effort: String,
     /// Don't ask before risky clicks (delete, send, pay...). Careful.
     #[arg(long)]

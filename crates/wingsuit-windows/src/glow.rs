@@ -149,6 +149,15 @@ impl Strip {
         }
     }
 
+    /// Back to the very top: the taskbar and other topmost windows can rise
+    /// above us when they're clicked or refresh.
+    fn raise(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     fn hide(&mut self) {
         if self.shown {
             unsafe {
@@ -239,6 +248,7 @@ impl Painter {
         let start = Instant::now();
         let mut prev = Instant::now();
         let mut energy = 0.0f32; // eases between listening (calm) and working (lively)
+        let mut last_raise = Instant::now() - Duration::from_secs(1);
         loop {
             // Idle: block until something happens.
             if mode == GlowMode::Off && alpha <= 0.0 {
@@ -283,8 +293,15 @@ impl Painter {
             let t = start.elapsed().as_secs_f32();
             let sweep = (now.duration_since(activated_at).as_secs_f32() / 0.55).min(1.0);
             self.paint(t, sweep, energy);
+            let raise = last_raise.elapsed() > Duration::from_millis(250);
             for s in &mut self.strips {
                 s.present(alpha);
+                if raise {
+                    s.raise();
+                }
+            }
+            if raise {
+                last_raise = Instant::now();
             }
             unsafe {
                 let mut msg = MSG::default();
@@ -361,7 +378,8 @@ impl Painter {
                     let (i, u) = self.intensity(gx, gy, t, sweep, energy);
                     // Dither: jitter each dot a little so the field shimmers like film grain.
                     let i = (i * (0.82 + 0.36 * hash(gcx, gcy + (t * 6.0) as i32))).min(1.0);
-                    let radius = half * 1.05 * i.sqrt();
+                    // Skinny dots: at most ~55% of the cell, so the grid stays airy.
+                    let radius = half * 0.55 * i.sqrt();
                     let (rr, gg, bb) = palette(u * 2.0 + hue_shift + (gcy as f32) * 0.002);
                     let a = (0.35 + 0.65 * i).min(1.0);
                     let col = ((a * 255.0) as u32) << 24 | (((rr * a) as u32) << 16) | (((gg * a) as u32) << 8) | (bb * a) as u32;

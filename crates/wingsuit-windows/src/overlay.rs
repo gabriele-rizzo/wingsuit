@@ -596,6 +596,7 @@ impl Painter {
         let mut prev = Instant::now();
         let mut quitting = false;
         let mut dot_excluded = false;
+        let mut last_raise = Instant::now() - Duration::from_secs(1);
         let mut frame_no = 0u32;
         // WINGSUIT_OVERLAY_STATS=1 prints frame pacing and paint cost on exit.
         let stats = std::env::var_os("WINGSUIT_OVERLAY_STATS").is_some();
@@ -723,6 +724,16 @@ impl Painter {
                 // Sub-pixel glide: the window moves in whole pixels, the fraction is drawn.
                 self.paint_dot(t, flash, (pos.0 - center.0, pos.1 - center.1));
                 self.dot.present((center.0 as i32, center.1 as i32), alpha);
+                // Stay above the taskbar and other topmost windows.
+                if last_raise.elapsed() > Duration::from_millis(250) {
+                    for r in &self.ripples {
+                        if r.layer.shown {
+                            r.layer.raise();
+                        }
+                    }
+                    self.dot.raise();
+                    last_raise = Instant::now();
+                }
             }
             frame_no += 1;
             if stats && (alpha > 0.0 || rippling) {

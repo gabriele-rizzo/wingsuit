@@ -38,7 +38,8 @@ impl Default for AgentConfig {
             model: None,
             effort: "low".into(),
             smart_model: "sonnet".into(),
-            smart_effort: "medium".into(),
+            // "medium" sometimes thought for 45 s (6k tokens) before acting.
+            smart_effort: "low".into(),
             max_steps: 6,
             max_smart_steps: 25,
             dry_run: false,

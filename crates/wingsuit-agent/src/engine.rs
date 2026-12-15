@@ -39,6 +39,51 @@ use crate::config::{Activation, AgentConfig as AgentArgs, Target};
 use crate::events::{AgentEvent, emit};
 use crate::{audio as voice, helpers as win, log, prompt};
 
+/// Set while the agent waits for the user's answer: the next utterance counts
+/// as addressed to Wingsuit even without the wake phrase.
+static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns multi-line tool-call XML into one action line:
+/// `<invoke name="wait">` / `<parameter name="ms">2000</parameter>` / `</invoke>`
+/// -> `wait 2000`. Other lines pass through.
+#[derive(Default)]
+struct XmlLines {
+    open: Option<(String, Vec<String>)>,
+}
+
+impl XmlLines {
+    fn feed(&mut self, line: &str) -> Option<String> {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("<invoke name=\"")
+            && !l.contains("</invoke>")
+        {
+            let name = rest.split('"').next().unwrap_or_default().to_string();
+            let inline = rest.split_once('>').map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
+            self.open = Some((name, inline.into_iter().collect()));
+            return None;
+        }
+        if let Some((name, args)) = self.open.as_mut() {
+            if l.starts_with("</invoke>") {
+                let line = format!("{name} {}", args.join(" "));
+                self.open = None;
+                return Some(line);
+            }
+            let value = if l.starts_with("<parameter") {
+                l.split_once('>').map(|(_, v)| v.trim_end_matches("</parameter>").trim().to_string())
+            } else if !l.is_empty() {
+                Some(l.to_string())
+            } else {
+                None
+            };
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                args.push(v);
+            }
+            return None;
+        }
+        Some(line.to_string())
+    }
+}
+
 /// Marker for "no chunk, just woke up to check the stop button".
 const TICK: &str = "\u{0}";
 
@@ -257,14 +302,18 @@ impl<'a> Engine<'a> {
         let mut step_log: Vec<String> = Vec::new();
 
         let mut stopped = false;
+        // Did the last fast step get anything done?
+        let mut fast_progress = true;
         loop {
             if wingsuit_windows::stop::requested() {
                 stopped = true;
                 break;
             }
             // Escalation rules.
-            if !smart && fast_steps >= 2.min(max_steps) {
-                log!("[end+{:>4} ms]   not done after {fast_steps} quick steps: switching to the smart brain", ms(Instant::now()));
+            // Escalate when the fast brain stalls (a step that achieved nothing), or
+            // at its step limit; not just because the task has many parts.
+            if !smart && fast_steps > 0 && (!fast_progress || fast_steps >= max_steps) {
+                log!("[end+{:>4} ms]   quick steps aren't getting there: switching to the smart brain", ms(Instant::now()));
                 smart = true;
             }
             if smart && smart_steps >= max_smart {
@@ -341,6 +390,7 @@ impl<'a> Engine<'a> {
             let mut interrupted = false;
             // Watchdog: a reply that rambles without acting costs time and tokens.
             let mut reply_chars = 0usize;
+            let mut xml = XmlLines::default();
             let mut rambled = false;
             let mut pending_confirm: Option<(Action, Option<usize>, String)> = None;
             let mut question: Option<String> = None;
@@ -393,7 +443,8 @@ impl<'a> Engine<'a> {
                 }
                 pending.push_str(&chunk);
                 while let Some(pos) = pending.find('\n') {
-                    let line: String = pending.drain(..=pos).collect();
+                    let raw: String = pending.drain(..=pos).collect();
+                    let Some(line) = xml.feed(raw.trim()) else { continue };
                     self.handle_line(line.trim(), &snap, frame.as_ref(), t0, &mut StepState {
                         step_log: &mut step_log,
                         expectation: &mut expectation,
@@ -410,8 +461,8 @@ impl<'a> Engine<'a> {
                     });
                 }
             }
-            if !pending.trim().is_empty() {
-                let line = pending.trim().to_string();
+            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty());
+            if let Some(line) = tail {
                 self.handle_line(&line, &snap, frame.as_ref(), t0, &mut StepState {
                     step_log: &mut step_log,
                     expectation: &mut expectation,
@@ -442,6 +493,9 @@ impl<'a> Engine<'a> {
                 self.fast.record(&result.usage);
             }
             history.extend(step_log.iter().cloned());
+            if !smart {
+                fast_progress = step_log.iter().any(|l| l.ends_with("-> ok"));
+            }
             if wingsuit_windows::stop::requested() {
                 stopped = true;
                 break;
@@ -694,6 +748,14 @@ struct StepState<'s> {
 /// Wait for the user's answer: the next spoken utterance in live mode, or a
 /// typed line otherwise. `None` on timeout.
 async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration) -> Option<String> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            EXPECT_REPLY.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _reset = Reset;
     let deadline = tokio::time::Instant::now() + timeout;
     match voice {
         Some((rx, _)) => loop {
@@ -858,6 +920,10 @@ pub async fn live_until(
             if !wake_word {
                 continue;
             }
+            if EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst) && awaiting_until.is_none() {
+                // The agent asked something: the next utterance is the answer.
+                awaiting_until = Some(Instant::now() + Duration::from_secs(60));
+            }
             if awaiting_until.is_some_and(|t| Instant::now() > t) {
                 awaiting_until = None;
                 emit(AgentEvent::Finished { finished: false, stopped: false });
@@ -979,4 +1045,21 @@ pub async fn live_until(
         std::thread::sleep(Duration::from_millis(500));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::XmlLines;
+
+    #[test]
+    fn multi_line_tool_xml_becomes_one_action() {
+        let mut x = XmlLines::default();
+        assert_eq!(x.feed("<invoke name=\"wait\">"), None);
+        assert_eq!(x.feed("<parameter name=\"ms\">2000</parameter>"), None);
+        assert_eq!(x.feed("</invoke>").as_deref(), Some("wait 2000"));
+        assert_eq!(x.feed("click_at 10 20").as_deref(), Some("click_at 10 20"));
+        assert_eq!(x.feed("<invoke name=\"click_at\">"), None);
+        assert_eq!(x.feed("412 230"), None);
+        assert_eq!(x.feed("</invoke>").as_deref(), Some("click_at 412 230"));
+    }
 }
