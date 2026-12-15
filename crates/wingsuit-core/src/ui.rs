@@ -50,16 +50,31 @@ pub struct Snapshot {
 }
 
 /// Limits for rendering a snapshot into prompt text.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub max_nodes: usize,
     pub max_name_chars: usize,
+    /// Runs of more than this many same-role siblings are collapsed...
+    pub collapse_over: usize,
+    /// ...to this many, plus a "… N more (expand #id)" line.
+    pub collapse_to: usize,
+    /// Containers the model asked to see in full (`expand`).
+    pub expanded: std::collections::HashSet<usize>,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { max_nodes: 600, max_name_chars: 80 }
+        Self { max_nodes: 600, max_name_chars: 60, collapse_over: 12, collapse_to: 8, expanded: Default::default() }
     }
+}
+
+/// One rendered line: its indentation depth, its text, and the label of the
+/// nearest rendered ancestor (used to say where a change happened).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Line {
+    depth: usize,
+    text: String,
+    parent: Option<String>,
 }
 
 /// Container roles that add nothing when unnamed; their children are hoisted.
@@ -78,16 +93,71 @@ pub struct Resolved {
 impl Snapshot {
     /// Render as indented lines, name first and id last: `Button "Save" #12`.
     /// Putting the name before the id makes the model read the label it means
-    /// before copying a number. Unnamed, non-interactive containers are flattened.
+    /// before copying a number. Lean by default: unnamed containers are
+    /// flattened, unnamed or duplicate static text is dropped, and long runs of
+    /// same-role siblings are collapsed (the model can `expand` them).
     pub fn render(&self, opts: RenderOptions) -> String {
         let mut out = String::new();
-        let mut emitted = 0usize;
         let _ = writeln!(out, "Window: {}", truncate(&self.window_title, 120));
-        render_node(&self.root, 0, opts, &mut emitted, &mut out);
-        if emitted >= opts.max_nodes {
+        let lines = self.lines(&opts);
+        let truncated = lines.len() >= opts.max_nodes;
+        for l in lines {
+            let _ = writeln!(out, "{}{}", " ".repeat(l.depth), l.text);
+        }
+        if truncated {
             let _ = writeln!(out, "... (tree truncated at {} elements)", opts.max_nodes);
         }
         out
+    }
+
+    fn lines(&self, opts: &RenderOptions) -> Vec<Line> {
+        let mut lines = Vec::new();
+        render_node(&self.root, 0, None, opts, &mut lines);
+        lines
+    }
+
+    /// What changed between `prev` (the screen the model already has) and this
+    /// snapshot, as `+`/`-` lines with where they are. `None` when a full
+    /// snapshot would be clearer: a different window, or more than half changed.
+    /// Requires stable ids across snapshots.
+    pub fn diff_from(&self, prev: &Snapshot, opts: &RenderOptions) -> Option<String> {
+        if prev.root.id != self.root.id {
+            return None;
+        }
+        let old = prev.lines(opts);
+        let new = self.lines(opts);
+        let mut remaining: Vec<&Line> = old.iter().collect();
+        let mut added = Vec::new();
+        for l in &new {
+            if let Some(i) = remaining.iter().position(|o| o.text == l.text) {
+                remaining.swap_remove(i);
+            } else {
+                added.push(l);
+            }
+        }
+        let removed = remaining;
+        let changes = added.len() + removed.len();
+        if changes == 0 {
+            return Some(String::new());
+        }
+        if changes * 2 > new.len().max(1) || changes > 120 {
+            return None;
+        }
+        let mut out = String::new();
+        for l in removed {
+            let _ = writeln!(out, "- {}", l.text);
+        }
+        for l in added {
+            match &l.parent {
+                Some(p) => {
+                    let _ = writeln!(out, "+ {}  (in {p})", l.text);
+                }
+                None => {
+                    let _ = writeln!(out, "+ {}", l.text);
+                }
+            }
+        }
+        Some(out)
     }
 
     pub fn find(&self, id: usize) -> Option<&UiNode> {
@@ -218,38 +288,80 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-fn render_node(node: &UiNode, depth: usize, opts: RenderOptions, emitted: &mut usize, out: &mut String) {
-    if *emitted >= opts.max_nodes {
+fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
+    let mut s = node.role.clone();
+    let name = node.name.trim();
+    if !name.is_empty() {
+        let _ = write!(s, " \"{}\"", truncate(&name.replace(['\n', '\r'], " "), opts.max_name_chars));
+    }
+    if !STATIC_ROLES.contains(&node.role.as_str()) {
+        let _ = write!(s, " #{}", node.id);
+    }
+    if node.secret {
+        s.push_str(" (secret)");
+    }
+    if !node.enabled {
+        s.push_str(" (disabled)");
+    }
+    if node.focused {
+        s.push_str(" (focused)");
+    }
+    s
+}
+
+/// Whether a node adds nothing on its own line.
+fn is_noise(node: &UiNode, parent_name: &str) -> bool {
+    let name = node.name.trim();
+    let interesting = !name.is_empty() || node.actionable || node.editable || node.focused;
+    if !interesting && (NOISE_ROLES.contains(&node.role.as_str()) || STATIC_ROLES.contains(&node.role.as_str())) {
+        return true;
+    }
+    // A text label that just repeats its parent's name ("Button "Save"" > "Text "Save"").
+    STATIC_ROLES.contains(&node.role.as_str()) && !name.is_empty() && name.eq_ignore_ascii_case(parent_name.trim())
+}
+
+fn render_node(node: &UiNode, depth: usize, parent: Option<&UiNode>, opts: &RenderOptions, lines: &mut Vec<Line>) {
+    if lines.len() >= opts.max_nodes {
         return;
     }
-    let interesting = !node.name.trim().is_empty() || node.actionable || node.editable || node.focused;
-    let skip = !interesting && NOISE_ROLES.contains(&node.role.as_str());
+    let parent_name = parent.map(|p| p.name.as_str()).unwrap_or("");
+    let skip = is_noise(node, parent_name);
     let child_depth = if skip { depth } else { depth + 1 };
-
+    let shown_parent = if skip { parent } else { Some(node) };
     if !skip {
-        *emitted += 1;
-        let _ = write!(out, "{}{}", " ".repeat(depth), node.role);
-        let name = node.name.trim();
-        if !name.is_empty() {
-            let _ = write!(out, " \"{}\"", truncate(&name.replace(['\n', '\r'], " "), opts.max_name_chars));
-        }
-        if !STATIC_ROLES.contains(&node.role.as_str()) {
-            let _ = write!(out, " #{}", node.id);
-        }
-        if node.secret {
-            out.push_str(" (secret)");
-        }
-        if !node.enabled {
-            out.push_str(" (disabled)");
-        }
-        if node.focused {
-            out.push_str(" (focused)");
-        }
-        out.push('\n');
+        lines.push(Line { depth, text: node_text(node, opts), parent: parent.map(label) });
     }
-    for child in &node.children {
-        render_node(child, child_depth, opts, emitted, out);
+
+    // Collapse long runs of same-role siblings (lists, grids, menus).
+    let expanded = opts.expanded.contains(&node.id);
+    let mut i = 0;
+    while i < node.children.len() {
+        let role = &node.children[i].role;
+        let run = node.children[i..].iter().take_while(|c| &c.role == role).count();
+        if !expanded && run > opts.collapse_over {
+            for (k, c) in node.children[i..i + run].iter().enumerate() {
+                // keep the first few and anything focused
+                if k < opts.collapse_to || c.focused || subtree_focused(c) {
+                    render_node(c, child_depth, shown_parent, opts, lines);
+                }
+            }
+            let hidden = run - opts.collapse_to;
+            lines.push(Line {
+                depth: child_depth,
+                text: format!("… {hidden} more {role} (expand \"{}\"#{} to list them)", truncate(node.name.trim(), 40), node.id),
+                parent: None,
+            });
+        } else {
+            for c in &node.children[i..i + run] {
+                render_node(c, child_depth, shown_parent, opts, lines);
+            }
+        }
+        i += run;
     }
+}
+
+fn subtree_focused(n: &UiNode) -> bool {
+    n.focused || n.children.iter().any(subtree_focused)
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -300,6 +412,43 @@ mod tests {
             text,
             "Window: Calculator\nWindow \"Calculator\" #0\n Text \"Display is 0\"\n Button \"One\" #3\n Button \"Two\" #4\n Button \"Clear entry\" #5\n Button \"Clear\" #6\n"
         );
+    }
+
+    #[test]
+    fn collapses_long_lists_and_expands_on_request() {
+        let items: Vec<UiNode> = (0..30).map(|i| node(100 + i, "ListItem", &format!("File {i}"), vec![])).collect();
+        let snap = Snapshot { window_title: "X".into(), root: node(1, "List", "Files", items), node_count: 31 };
+        let text = snap.render(RenderOptions::default());
+        assert!(text.contains("File 7"));
+        assert!(!text.contains("File 8\""));
+        assert!(text.contains("… 22 more ListItem (expand \"Files\"#1 to list them)"));
+        let mut opts = RenderOptions::default();
+        opts.expanded.insert(1);
+        assert!(snap.render(opts).contains("File 29"));
+    }
+
+    #[test]
+    fn drops_noise_text() {
+        let snap = Snapshot {
+            window_title: "X".into(),
+            root: node(1, "Window", "X", vec![node(2, "Button", "Save", vec![node(3, "Text", "Save", vec![])]), node(4, "Text", "", vec![])]),
+            node_count: 4,
+        };
+        assert_eq!(snap.render(RenderOptions::default()), "Window: X\nWindow \"X\" #1\n Button \"Save\" #2\n");
+    }
+
+    #[test]
+    fn diffs_only_what_changed() {
+        let before = calc();
+        let mut after = calc();
+        after.root.children[0].name = "Display is 7".into();
+        let d = after.diff_from(&before, &RenderOptions::default()).unwrap();
+        assert_eq!(d, "- Text \"Display is 0\"\n+ Text \"Display is 7\"  (in Window \"Calculator\"#0)\n");
+        assert_eq!(after.diff_from(&after, &RenderOptions::default()).unwrap(), "");
+        // a different window -> full snapshot
+        let mut other = calc();
+        other.root.id = 99;
+        assert!(other.diff_from(&before, &RenderOptions::default()).is_none());
     }
 
     #[test]

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::{mpsc, oneshot};
+use wingsuit_core::Snapshot;
 use wingsuit_core::ui::{RenderOptions, label};
 use wingsuit_core::{Action, ParseError, parse_line};
 use wingsuit_providers::{ClaudeSession, TurnResult, Usage};
@@ -83,7 +84,8 @@ const SESSION_RULES: &str = "
 This is an ongoing session: you will receive several messages over time.
 - A message starting with CONTEXT ONLY gives you the current screen while the user is still speaking: reply with exactly: ok
 - An Instruction message is something to do now. If it says the screen is unchanged, use the most recent snapshot.
-- Element ids are only valid for the most recent snapshot.
+- Element ids are stable for the whole session: an element keeps its #id across snapshots.
+- \"Screen changes\" messages list only what changed since the previous screen (+ appeared, - disappeared); everything else is as before.
 - Earlier instructions and what you did are in the conversation, so follow-ups like \"do it again\" or \"undo that\" refer to them.";
 
 pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &AgentArgs) -> Result<()> {
@@ -184,8 +186,9 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
     let mut primed: Option<(WindowSnapshot, uiautomation::UIElement, Watcher)> = None;
     let mut prime_pending: Option<oneshot::Receiver<Result<TurnResult>>> = None;
     let mut session_total = Usage::default();
-    // The last screen the session has seen (rendered text), to skip resending it.
-    let mut session_screen: Option<String> = None;
+    // The last screen the session has seen. With stable ids, later screens are
+    // sent as a list of changes against it.
+    let mut session_screen: Option<Snapshot> = None;
     // Priming waits for the first partial (skipped if the reflex layer will handle it).
     let mut prime_due = false;
     // Voice events that arrived while a task was running (handled afterwards).
@@ -248,14 +251,12 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                         meter = SessionMeter { context: 0, last_turn: None };
                         session_screen = None;
                     }
-                    let tree = snap.snapshot.render(RenderOptions::default());
-                    if session_screen.as_deref() != Some(tree.as_str()) {
+                    if let Some(screen) = screen_message(&snap.snapshot, &mut session_screen, &RenderOptions::default()) {
                         let (tx, _rx) = mpsc::unbounded_channel();
                         let (done_tx, done_rx) = oneshot::channel();
-                        let text = format!("CONTEXT ONLY (the user is still speaking, don't act). Current snapshot:\n{tree}");
+                        let text = format!("CONTEXT ONLY (the user is still speaking, don't act).\n{screen}");
                         let _ = turn_tx.send(Req::Turn(TurnRequest { text, chunks: tx, done: done_tx }));
                         prime_pending = Some(done_rx);
-                        session_screen = Some(tree);
                     }
                 }
             }
@@ -325,18 +326,14 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                     meter = SessionMeter { context: 0, last_turn: None };
                     session_screen = None;
                 }
-                // Send the screen only if the session doesn't already have it.
-                let fresh_tree = fresh.snapshot.render(RenderOptions::default());
-                let primed_tree = primed_snap.snapshot.render(RenderOptions::default());
-                let (snap, mut message) = if changed == 0 && session_screen.as_deref() == Some(primed_tree.as_str()) {
-                    (primed_snap, format!("Instruction: {text}\n(The screen is unchanged since the last snapshot.)"))
-                } else if session_screen.as_deref() == Some(fresh_tree.as_str()) {
-                    (fresh, format!("Instruction: {text}\n(The screen is unchanged since the last snapshot.)"))
-                } else {
-                    let m = format!("Instruction: {text}\nCurrent snapshot:\n{fresh_tree}");
-                    session_screen = Some(fresh_tree);
-                    (fresh, m)
-                };
+                // Ids are stable, so the fresh snapshot can always be used for
+                // execution; the session gets nothing, a change list, or a full view.
+                let _ = (changed, primed_snap);
+                let mut expanded: std::collections::HashSet<usize> = Default::default();
+                let screen = screen_message(&fresh.snapshot, &mut session_screen, &RenderOptions::default())
+                    .unwrap_or_else(|| "(The screen is unchanged since the last snapshot.)".into());
+                let snap = fresh;
+                let mut message = format!("Instruction: {text}\n{screen}");
                 let mut first_token: Option<Instant> = None;
                 let mut first_action: Option<Instant> = None;
                 let mut finished = false;
@@ -394,6 +391,10 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                                 log.push(format!("{shown} -> ok"));
                             }
                             Ok(Outcome::Expect(t)) => expectation = Some(t),
+                            Ok(Outcome::Expand(id)) => {
+                                eprintln!("[end+{:>4} ms]   expand #{id}", ms(at));
+                                expanded.insert(id);
+                            }
                             Ok(Outcome::Say(t)) => println!("wingsuit: {t}"),
                             Ok(Outcome::Done(t)) => {
                                 *done = true;
@@ -476,9 +477,16 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                             break;
                         }
                     };
-                    let tree = snap.snapshot.render(RenderOptions::default());
-                    session_screen = Some(tree.clone());
-                    message = format!("Result of step {step}:\n{}\nCurrent snapshot:\n{tree}\nContinue the instruction, or reply done if it is complete.", log.join("\n"));
+                    let opts = RenderOptions { expanded: expanded.clone(), ..Default::default() };
+                    let screen = if expanded.is_empty() {
+                        screen_message(&snap.snapshot, &mut session_screen, &opts)
+                            .unwrap_or_else(|| "(The screen is unchanged since the last snapshot.)".into())
+                    } else {
+                        // Expanded lists are shown in full.
+                        session_screen = Some(snap.snapshot.clone());
+                        format!("Current snapshot:\n{}", snap.snapshot.render(opts))
+                    };
+                    message = format!("Result of step {step}:\n{}\n{screen}\nContinue the instruction, or reply done if it is complete.", log.join("\n"));
                 }
                 if let Some(o) = &overlay {
                     o.idle();
@@ -503,4 +511,17 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
         drop(o);
     }
     Ok(())
+}
+
+/// What to tell the session about the screen: `None` if it already has exactly
+/// this screen, a change list when that is smaller, or the full snapshot.
+/// Updates `session_screen` to what the session now knows.
+fn screen_message(snap: &Snapshot, session_screen: &mut Option<Snapshot>, opts: &RenderOptions) -> Option<String> {
+    let msg = match session_screen.as_ref().and_then(|prev| snap.diff_from(prev, opts)) {
+        Some(d) if d.is_empty() => return None,
+        Some(d) => format!("Screen changes since the last snapshot (+ appeared, - disappeared; other ids unchanged):\n{d}"),
+        None => format!("Current snapshot:\n{}", snap.render(opts.clone())),
+    };
+    *session_screen = Some(snap.clone());
+    Some(msg)
 }

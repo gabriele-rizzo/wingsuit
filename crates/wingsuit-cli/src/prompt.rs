@@ -14,6 +14,7 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
   set "Search"#7 hello world       replace the field's whole value
   key ctrl+s                       key combination: key enter, key alt+f4, key ctrl+shift+t
   wait 300
+  expand "Files"#12                show a collapsed list ("… N more") in full next time
   say <text>                       short message for the user
   expect <text>                    text that will be visible once your actions worked
   done <summary>                   the task is complete

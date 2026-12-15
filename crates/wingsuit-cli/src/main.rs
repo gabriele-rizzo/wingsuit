@@ -573,6 +573,8 @@ mod win {
 
         let mut log: Vec<String> = Vec::new();
         let mut total = Usage::default();
+        // Containers the model asked to see in full.
+        let mut expanded: std::collections::HashSet<usize> = Default::default();
         let mut first_action_at: Option<Instant> = None;
         let mut first_token_at: Option<Instant> = None;
         let mut finished = false;
@@ -583,7 +585,7 @@ mod win {
                 let _ = backend.activate(&window);
             }
             let snap = backend.snapshot(&window)?;
-            let tree = snap.snapshot.render(RenderOptions::default());
+            let tree = snap.snapshot.render(RenderOptions { expanded: expanded.clone(), ..Default::default() });
             // Show where the agent is looking while the model thinks: the focused element, else the window.
             look(focused_rect(&snap.snapshot.root).unwrap_or(snap.snapshot.root.rect));
             eprintln!(
@@ -715,6 +717,11 @@ mod win {
                         Ok(Outcome::Say(t)) => {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
+                        }
+                        Ok(Outcome::Expand(id)) => {
+                            eprintln!("[{:>5} ms]   expand #{id} (shown in full next step)", ms(at));
+                            log.push(format!("step {step}: expanded #{id}"));
+                            expanded.insert(id);
                         }
                         Ok(Outcome::Done(t)) => {
                             *done = true;

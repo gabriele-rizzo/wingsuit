@@ -25,18 +25,24 @@ pub enum Outcome {
     Ok,
     Say(String),
     Expect(String),
+    /// Show this container in full in the next snapshot.
+    Expand(usize),
     Done(String),
 }
 
 pub struct Backend {
     automation: UIAutomation,
+    /// Stable element ids: UI Automation runtime id -> small number. An element
+    /// keeps its id across snapshots, so the model can reuse ids and the live
+    /// session can be sent only what changed.
+    ids: std::cell::RefCell<std::collections::HashMap<String, usize>>,
 }
 
 /// A snapshot plus the live elements its ids point to.
 pub struct WindowSnapshot {
     pub snapshot: Snapshot,
     window: UIElement,
-    elements: Vec<UIElement>,
+    elements: std::collections::HashMap<usize, UIElement>,
 }
 
 impl Backend {
@@ -47,7 +53,7 @@ impl Backend {
                 windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
             );
         }
-        Ok(Self { automation: new_automation().context("initialising UI Automation")? })
+        Ok(Self { automation: new_automation().context("initialising UI Automation")?, ids: Default::default() })
     }
 
     /// Top-level window whose title contains `needle` (case-insensitive).
@@ -136,6 +142,7 @@ impl Backend {
             UIProperty::IsOffscreen,
             UIProperty::IsPassword,
             UIProperty::HasKeyboardFocus,
+            UIProperty::RuntimeId,
         ] {
             req.add_property(p)?;
         }
@@ -151,8 +158,9 @@ impl Backend {
         req.set_tree_scope(TreeScope::Subtree)?;
         let root = window.build_updated_cache(&req).context("caching window subtree")?;
 
-        let mut elements = Vec::new();
-        let root_node = build_node(&root, &mut elements, 0).ok_or_else(|| anyhow!("window is not visible"))?;
+        let mut elements = std::collections::HashMap::new();
+        let mut ids = self.ids.borrow_mut();
+        let root_node = build_node(&root, &mut elements, &mut ids, "", 0).ok_or_else(|| anyhow!("window is not visible"))?;
         let snapshot = Snapshot {
             window_title: root.get_cached_name().unwrap_or_default(),
             root: root_node,
@@ -166,7 +174,7 @@ impl Backend {
     pub fn execute(&self, snap: &WindowSnapshot, action: &Action, target: Option<usize>) -> Result<Outcome> {
         let el = || {
             let id = target.ok_or_else(|| anyhow!("action has no resolved target"))?;
-            snap.elements.get(id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
+            snap.elements.get(&id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"))
         };
         match action {
             Action::Click(_) => click(el()?)?,
@@ -190,6 +198,7 @@ impl Backend {
             Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
             Action::Say(text) => return Ok(Outcome::Say(text.clone())),
             Action::Expect(text) => return Ok(Outcome::Expect(text.clone())),
+            Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
             Action::Done(text) => return Ok(Outcome::Done(text.clone())),
         }
         Ok(Outcome::Ok)
@@ -290,12 +299,32 @@ fn cached_bool(el: &UIElement, prop: UIProperty) -> bool {
     el.get_cached_property_value(prop).ok().and_then(|v| v.try_into().ok()).unwrap_or(false)
 }
 
-fn build_node(el: &UIElement, table: &mut Vec<UIElement>, depth: usize) -> Option<UiNode> {
+fn build_node(
+    el: &UIElement,
+    table: &mut std::collections::HashMap<usize, UIElement>,
+    ids: &mut std::collections::HashMap<String, usize>,
+    parent_key: &str,
+    depth: usize,
+) -> Option<UiNode> {
     if depth > 0 && cached_bool(el, UIProperty::IsOffscreen) {
         return None;
     }
-    let id = table.len();
-    table.push(el.clone());
+    // Stable identity: the runtime id when the provider gives one, else the
+    // path (parent + role + name + sibling position) as a fallback.
+    let runtime = el.get_cached_property_value(UIProperty::RuntimeId).map(|v| v.to_string()).unwrap_or_default();
+    let role_name = format!(
+        "{}|{}",
+        el.get_cached_control_type().map(|t| format!("{t:?}")).unwrap_or_default(),
+        el.get_cached_name().unwrap_or_default()
+    );
+    let key = if runtime.len() > 2 && !runtime.contains("EMPTY") {
+        runtime
+    } else {
+        format!("{parent_key}/{role_name}#{}", table.len())
+    };
+    let next = ids.len() + 1;
+    let id = *ids.entry(key.clone()).or_insert(next);
+    table.insert(id, el.clone());
 
     let rect = el
         .get_cached_bounding_rectangle()
@@ -312,7 +341,7 @@ fn build_node(el: &UIElement, table: &mut Vec<UIElement>, depth: usize) -> Optio
         .get_cached_children()
         .unwrap_or_default()
         .iter()
-        .filter_map(|c| build_node(c, table, depth + 1))
+        .filter_map(|c| build_node(c, table, ids, &key, depth + 1))
         .collect();
 
     Some(UiNode {

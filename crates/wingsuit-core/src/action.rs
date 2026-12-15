@@ -17,6 +17,7 @@
 //! set "Search"#7 hello     replace the element's value directly
 //! key ctrl+s               press a key combination
 //! wait 300                 pause, in milliseconds
+//! expand "Files"#12        show a collapsed list in full in the next snapshot
 //! say Saved.               message for the user
 //! expect Display is 56     text that will appear when the task worked; checked
 //!                          locally from live UI events instead of another model call
@@ -62,6 +63,8 @@ pub enum Action {
     Set { target: Target, text: String },
     Key(Vec<String>),
     Wait(u64),
+    /// Show a collapsed container in full next time.
+    Expand(Target),
     Say(String),
     /// Text that should appear on screen once the task succeeded.
     Expect(String),
@@ -73,6 +76,7 @@ impl Action {
         match self {
             Action::Click(t) | Action::DoubleClick(t) | Action::RightClick(t) | Action::Focus(t) => Some(t),
             Action::Type { target, .. } | Action::Set { target, .. } => Some(target),
+            Action::Expand(t) => Some(t),
             _ => None,
         }
     }
@@ -90,7 +94,7 @@ pub enum ParseError {
 }
 
 const VERBS: &[&str] = &[
-    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press",
+    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand",
     "wait", "say", "expect", "done",
 ];
 
@@ -128,6 +132,7 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "double_click" | "doubleclick" => Ok(Action::DoubleClick(target_only(rest)?)),
         "right_click" | "rightclick" => Ok(Action::RightClick(target_only(rest)?)),
         "focus" => Ok(Action::Focus(target_only(rest)?)),
+        "expand" => Ok(Action::Expand(target_only(rest)?)),
         "type" => target_and_text(rest).map(|(target, text)| Action::Type { target, text }),
         "set" => target_and_text(rest).map(|(target, text)| Action::Set { target, text }),
         "key" | "keys" | "press" => {
