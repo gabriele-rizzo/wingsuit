@@ -325,8 +325,8 @@ impl Painter {
         let front = if sweep < 1.0 { (-((d - reach) / (depth * 0.15)).powi(2)).exp() * (1.0 - sweep) * 0.8 } else { 0.0 };
         let falloff = (-d / (depth * 0.32)).exp() * if d < reach { 1.0 } else { (-(d - reach) / (depth * 0.08)).exp() };
         // Calm breathing that turns into running bands while working.
-        let breathe = 0.78 + 0.22 * (t * 2.4 + u * 6.283 * 2.0).sin();
-        let bands = 0.55 + 0.45 * ((u * 5.0 - t * 1.1) * 6.283).sin();
+        let breathe = 0.78 + 0.22 * (t * 2.4 + u * std::f32::consts::TAU * 2.0).sin();
+        let bands = 0.55 + 0.45 * ((u * 5.0 - t * 1.1) * std::f32::consts::TAU).sin();
         let wave = breathe * (1.0 - energy) + bands * energy;
         ((falloff * wave + front).min(1.0), u)
     }
