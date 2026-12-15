@@ -152,7 +152,7 @@ impl ClaudeAgent {
 }
 
 /// "plan: 5h 8% used, 7d 5% used" (+ a warning if extra usage is being billed).
-fn describe_plan(info: &Value) -> Option<String> {
+pub(crate) fn describe_plan(info: &Value) -> Option<String> {
     let windows = info["unifiedWindows"].as_object()?;
     let mut parts: Vec<String> = windows
         .iter()

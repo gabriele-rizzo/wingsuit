@@ -11,6 +11,7 @@
 //!   with their Claude subscription (see [`claude_agent`]).
 
 pub mod claude_agent;
+pub mod session;
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 pub use claude_agent::ClaudeAgent;
+pub use session::{ClaudeSession, Interrupter, TurnResult};
 
 #[derive(Debug, Clone)]
 pub enum Provider {

@@ -5,6 +5,8 @@
 //! snapshot time, time to first token, time to first action, total.
 
 mod prompt;
+#[cfg(windows)]
+mod runtime;
 
 use std::time::Instant;
 
@@ -79,11 +81,19 @@ enum Command {
         #[command(flatten)]
         agent: AgentArgs,
     },
-    /// Speak an instruction (hold Right Ctrl, or --file) and carry it out.
+    /// Talk to your computer: hold Right Ctrl, speak, release. Runs continuously
+    /// with a persistent session (follow-ups work) until Ctrl+C.
     Live {
-        /// Use a WAV file as the microphone (played in real time) instead of the mic.
+        /// Use WAV files as the microphone (played in real time, one command
+        /// each, in order) instead of the mic.
+        #[arg(long = "file")]
+        files: Vec<std::path::PathBuf>,
+        /// Don't prime the session with the screen while you're speaking.
         #[arg(long)]
-        file: Option<std::path::PathBuf>,
+        no_prime: bool,
+        /// Use one-off requests instead of the persistent session (the old path).
+        #[arg(long)]
+        oneshot: bool,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
@@ -239,7 +249,13 @@ async fn main() -> Result<()> {
             let opts = win::RunOptions::from_args(&agent, None);
             win::run(&instruction, &target, provider, opts).await
         }
-        Command::Live { file, target, agent } => voice::live(file, &target, &agent).await,
+        Command::Live { files, no_prime, oneshot, target, agent } => {
+            if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
+                voice::live(files.into_iter().next(), &target, &agent).await
+            } else {
+                runtime::live(files, !no_prime, &target, &agent).await
+            }
+        }
         Command::Listen { file, ptt, partial_ms, silence_ms, seconds } => {
             voice::listen(file, ptt, partial_ms, silence_ms, seconds)
         }
@@ -252,7 +268,7 @@ mod win {
     use super::*;
     use wingsuit_windows::{Backend, Outcome};
 
-    fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::UIElement> {
+    pub(crate) fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::UIElement> {
         if target.delay > 0 {
             eprintln!("Switch to the target window — using the foreground window in {}s…", target.delay);
             std::thread::sleep(std::time::Duration::from_secs(target.delay));
@@ -425,7 +441,7 @@ mod win {
     /// usually prove it within ~10-20 ms; a fresh snapshot is the fallback.
     /// Text that was already on screen before acting only counts if an event
     /// shows it (re)appearing.
-    fn verify(
+    pub(crate) fn verify(
         expect: &str,
         before: &wingsuit_core::Snapshot,
         watcher: Option<&wingsuit_windows::events::Watcher>,
@@ -465,14 +481,14 @@ mod win {
         }
     }
 
-    fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
+    pub(crate) fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
         if n.focused && !n.rect.is_empty() && n.children.is_empty() {
             return Some(n.rect);
         }
         n.children.iter().find_map(focused_rect)
     }
 
-    fn short(s: &str, n: usize) -> String {
+    pub(crate) fn short(s: &str, n: usize) -> String {
         let s: String = s.chars().filter(|c| !c.is_control()).collect();
         if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s }
     }
@@ -821,7 +837,7 @@ mod voice {
         Ok(())
     }
 
-    fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64) -> Result<Pipeline> {
+    pub(crate) fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64) -> Result<Pipeline> {
         let paths = models::paths();
         if !paths.installed() {
             anyhow::bail!("speech models missing: run `wingsuit voice setup` first");
@@ -841,7 +857,7 @@ mod voice {
     }
 
     /// A WAV as 16 kHz mono, plus where speech really ends (last loud sample).
-    fn load_wav(path: &std::path::Path) -> Result<(Vec<f32>, Duration)> {
+    pub(crate) fn load_wav(path: &std::path::Path) -> Result<(Vec<f32>, Duration)> {
         let wave = sherpa_onnx::Wave::read(&path.to_string_lossy()).context("reading WAV")?;
         let samples = if wave.sample_rate() == SAMPLE_RATE {
             wave.samples().to_vec()
@@ -856,7 +872,7 @@ mod voice {
 
     /// Feed audio in 20 ms chunks at real-time pace, like a microphone would.
     /// Returns the wall-clock instant at which speech ended.
-    fn play_file(p: &mut Pipeline, samples: &[f32], speech_end: Duration, ptt: bool, on: &mut impl FnMut(VoiceEvent)) -> Instant {
+    pub(crate) fn play_file(p: &mut Pipeline, samples: &[f32], speech_end: Duration, ptt: bool, on: &mut impl FnMut(VoiceEvent)) -> Instant {
         let chunk = SAMPLE_RATE as usize / 50;
         let start = Instant::now();
         let speech_end_at = start + speech_end;

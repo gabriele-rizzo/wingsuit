@@ -1,0 +1,181 @@
+//! A persistent Claude session: one long-running Claude Code process that
+//! receives a stream of messages (instructions, screen context, events) and
+//! remembers the conversation.
+//!
+//! Compared with one-off requests ([`crate::ClaudeAgent`]):
+//! - no per-request process overhead (first token ~450-650 ms vs ~1.1-1.5 s);
+//! - follow-ups work ("do it again", "no, the other one");
+//! - earlier turns are read from the prompt cache instead of being resent;
+//! - a running turn can be interrupted (the user speaks again).
+//!
+//! The history grows, so the session is rotated (restarted fresh, using a
+//! pre-started spare process) once it passes a token budget.
+//!
+//! Same rules as ClaudeAgent: the user's own unmodified `claude`, signed in
+//! through Anthropic's flow; Wingsuit never touches credentials.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::{Usage, extract_text, update_usage};
+
+struct Proc {
+    child: Child,
+    stdin: Arc<Mutex<ChildStdin>>,
+    lines: Lines<BufReader<ChildStdout>>,
+}
+
+/// Handle that can interrupt the running turn from another task.
+#[derive(Clone)]
+pub struct Interrupter {
+    stdin: Arc<Mutex<Arc<Mutex<ChildStdin>>>>,
+}
+
+impl Interrupter {
+    pub async fn interrupt(&self) {
+        let stdin = self.stdin.lock().await.clone();
+        let mut s = stdin.lock().await;
+        let msg = json!({ "type": "control_request", "request_id": "wingsuit-interrupt", "request": { "subtype": "interrupt" } });
+        let _ = s.write_all(format!("{msg}\n").as_bytes()).await;
+        let _ = s.flush().await;
+    }
+}
+
+pub struct ClaudeSession {
+    binary: PathBuf,
+    model: String,
+    system: String,
+    effort: Option<String>,
+    proc: Proc,
+    spare: Option<Proc>,
+    interrupter: Interrupter,
+    /// Context size after the last turn (input + cache read + cache write + output).
+    pub context_tokens: u64,
+    /// Rotate once the context passes this many tokens.
+    pub budget: u64,
+    pub turns: u32,
+}
+
+impl ClaudeSession {
+    pub async fn start(binary: Option<PathBuf>, model: impl Into<String>, system: impl Into<String>, effort: Option<String>) -> Result<Self> {
+        let binary = binary.unwrap_or_else(|| PathBuf::from("claude"));
+        let model = model.into();
+        let system = system.into();
+        let proc = spawn(&binary, &model, &system, effort.as_deref())?;
+        let interrupter = Interrupter { stdin: Arc::new(Mutex::new(proc.stdin.clone())) };
+        let spare = spawn(&binary, &model, &system, effort.as_deref()).ok();
+        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 40_000, turns: 0 })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub fn interrupter(&self) -> Interrupter {
+        self.interrupter.clone()
+    }
+
+    /// Whether the history has grown past the budget.
+    pub fn needs_rotation(&self) -> bool {
+        self.context_tokens > self.budget
+    }
+
+    /// Start over with a fresh conversation (instantly, using the spare).
+    pub async fn rotate(&mut self) -> Result<()> {
+        let next = match self.spare.take() {
+            Some(p) => p,
+            None => spawn(&self.binary, &self.model, &self.system, self.effort.as_deref())?,
+        };
+        let mut old = std::mem::replace(&mut self.proc, next);
+        *self.interrupter.stdin.lock().await = self.proc.stdin.clone();
+        let _ = old.child.start_kill();
+        self.spare = spawn(&self.binary, &self.model, &self.system, self.effort.as_deref()).ok();
+        self.context_tokens = 0;
+        self.turns = 0;
+        Ok(())
+    }
+
+    /// Send one message and stream the reply's text into `tx` until the turn
+    /// ends. Returns usage; `interrupted` is set if the turn was cut short.
+    pub async fn turn(&mut self, user: &str, tx: mpsc::UnboundedSender<String>) -> Result<TurnResult> {
+        {
+            let mut s = self.proc.stdin.lock().await;
+            let msg = json!({ "type": "user", "message": { "role": "user", "content": user } });
+            s.write_all(format!("{msg}\n").as_bytes()).await.context("writing to claude")?;
+            s.flush().await?;
+        }
+        let mut usage = Usage::default();
+        while let Some(line) = self.proc.lines.next_line().await? {
+            let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+            match ev["type"].as_str() {
+                Some("stream_event") => {
+                    let event = &ev["event"];
+                    if let Some(text) = extract_text(event)? {
+                        let _ = tx.send(text);
+                    }
+                    update_usage(event, &mut usage);
+                }
+                Some("rate_limit_event") => usage.plan = crate::claude_agent::describe_plan(&ev["rate_limit_info"]),
+                Some("result") => {
+                    let u = &ev["usage"];
+                    let n = |v: &Value| v.as_u64().unwrap_or(0);
+                    usage.input = n(&u["input_tokens"]);
+                    usage.output = n(&u["output_tokens"]);
+                    usage.cache_read = n(&u["cache_read_input_tokens"]);
+                    usage.cache_write = n(&u["cache_creation_input_tokens"]);
+                    usage.thinking = n(&u["output_tokens_details"]["thinking_tokens"]);
+                    usage.cost_usd = ev["total_cost_usd"].as_f64();
+                    let interrupted = ev["subtype"] == "error_during_execution";
+                    if ev["is_error"].as_bool() == Some(true) && !interrupted {
+                        bail!("Claude Code error: {}", ev["result"].as_str().unwrap_or("unknown"));
+                    }
+                    self.turns += 1;
+                    if !interrupted {
+                        self.context_tokens = usage.total_input() + usage.output;
+                    }
+                    return Ok(TurnResult { usage, interrupted });
+                }
+                _ => {}
+            }
+        }
+        bail!("Claude Code exited mid-session. Signed in? Try `claude auth login`.")
+    }
+}
+
+pub struct TurnResult {
+    pub usage: Usage,
+    pub interrupted: bool,
+}
+
+fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> Result<Proc> {
+    let cwd = std::env::temp_dir().join("wingsuit-claude-agent");
+    std::fs::create_dir_all(&cwd).ok();
+    let mut cmd = Command::new(binary);
+    if let Some(e) = effort {
+        cmd.args(["--effort", e]);
+    }
+    let mut child = cmd
+        .current_dir(&cwd)
+        .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        .arg("--include-partial-messages")
+        .args(["--model", model])
+        .args(["--system-prompt", system])
+        .args(["--tools", ""])
+        .args(["--strict-mcp-config", "--safe-mode", "--disable-slash-commands", "--no-session-persistence"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("starting {} (is Claude Code installed and on PATH?)", binary.display()))?;
+    let stdin = Arc::new(Mutex::new(child.stdin.take().context("claude stdin")?));
+    let lines = BufReader::new(child.stdout.take().context("claude stdout")?).lines();
+    Ok(Proc { child, stdin, lines })
+}
