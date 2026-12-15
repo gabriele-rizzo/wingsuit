@@ -63,6 +63,12 @@ enum Command {
         #[arg(long = "act")]
         acts: Vec<String>,
     },
+    /// Show the activation glow: listening, then working, then off (no model calls).
+    GlowDemo {
+        /// Seconds per phase.
+        #[arg(long, default_value_t = 2.5)]
+        seconds: f32,
+    },
     /// Put the mouse cursor back if a crash left it hidden.
     RestoreCursor,
     /// Measure snapshot speed and size for every visible top-level window.
@@ -282,6 +288,21 @@ async fn main() -> Result<()> {
         Command::Demo { target, interval } => win::demo(&target, interval),
         Command::Act { line, target } => win::act(&line, &target),
         Command::Watch { target, seconds, acts } => win::watch(&target, seconds, &acts),
+        Command::GlowDemo { seconds } => {
+            use wingsuit_windows::glow::{Glow, GlowMode};
+            let glow = Glow::start()?;
+            let phase = std::time::Duration::from_secs_f32(seconds);
+            eprintln!("listening…");
+            glow.set(GlowMode::Listening);
+            std::thread::sleep(phase);
+            eprintln!("working…");
+            glow.set(GlowMode::Working);
+            std::thread::sleep(phase);
+            eprintln!("off");
+            glow.set(GlowMode::Off);
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            Ok(())
+        }
         Command::RestoreCursor => {
             wingsuit_windows::overlay::restore_system_cursor();
             Ok(())

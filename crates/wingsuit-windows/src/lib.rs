@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 pub mod events;
+pub mod glow;
 pub mod overlay;
 pub mod stop;
 pub mod vision;
