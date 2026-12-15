@@ -1,0 +1,12 @@
+[package]
+name = "wingsuit-windows"
+description = "Windows backend for Wingsuit: UI Automation snapshots and actions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+wingsuit-core = { path = "../wingsuit-core" }
+anyhow = { workspace = true }
+uiautomation = { workspace = true }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

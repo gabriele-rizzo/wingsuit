@@ -1,0 +1,12 @@
+//! Platform-independent core of Wingsuit.
+//!
+//! - [`ui`]: a snapshot of the target window's accessibility tree, rendered as
+//!   compact text for the model.
+//! - [`action`]: the one-action-per-line language the model answers in, so each
+//!   action can run as soon as its line has streamed in.
+
+pub mod action;
+pub mod ui;
+
+pub use action::{Action, ParseError, parse_line};
+pub use ui::{Rect, Snapshot, UiNode};

@@ -1,0 +1,9 @@
+[package]
+name = "wingsuit-core"
+description = "Platform-independent types for Wingsuit: UI snapshots and the action language."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

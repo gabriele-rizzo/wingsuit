@@ -1,0 +1,253 @@
+//! Windows backend: reads a window's UI Automation tree in one cached call and
+//! executes [`wingsuit_core::Action`]s against it.
+
+#![cfg(windows)]
+
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use uiautomation::inputs::{Keyboard, Mouse};
+use uiautomation::patterns::{
+    UIExpandCollapsePattern, UIInvokePattern, UIPatternType, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+};
+use uiautomation::types::{Handle, Point, TreeScope, UIProperty};
+use uiautomation::{UIAutomation, UIElement};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use wingsuit_core::{Action, Rect, Snapshot, UiNode};
+
+/// What happened when an action ran.
+#[derive(Debug)]
+pub enum Outcome {
+    Ok,
+    Say(String),
+    Done(String),
+}
+
+pub struct Backend {
+    automation: UIAutomation,
+}
+
+/// A snapshot plus the live elements its ids point to.
+pub struct WindowSnapshot {
+    pub snapshot: Snapshot,
+    window: UIElement,
+    elements: Vec<UIElement>,
+}
+
+impl Backend {
+    pub fn new() -> Result<Self> {
+        Ok(Self { automation: UIAutomation::new().context("initialising UI Automation")? })
+    }
+
+    /// Top-level window whose title contains `needle` (case-insensitive).
+    pub fn find_window(&self, needle: &str) -> Result<UIElement> {
+        let needle = needle.to_lowercase();
+        let root = self.automation.get_root_element()?;
+        let walker = self.automation.get_control_view_walker()?;
+        let mut child = walker.get_first_child(&root).ok();
+        while let Some(el) = child {
+            if el.get_name().unwrap_or_default().to_lowercase().contains(&needle) {
+                return Ok(el);
+            }
+            child = walker.get_next_sibling(&el).ok();
+        }
+        bail!("no top-level window title contains \"{needle}\"")
+    }
+
+    pub fn foreground_window(&self) -> Result<UIElement> {
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.is_invalid() {
+            bail!("no foreground window");
+        }
+        Ok(self.automation.element_from_handle(Handle::from(hwnd))?)
+    }
+
+    /// Bring a window to the front.
+    pub fn activate(&self, window: &UIElement) -> Result<()> {
+        window.set_focus().context("focusing target window")?;
+        Ok(())
+    }
+
+    /// Snapshot the whole subtree of `window` with a single cross-process call.
+    pub fn snapshot(&self, window: &UIElement) -> Result<WindowSnapshot> {
+        let req = self.automation.create_cache_request()?;
+        for p in [
+            UIProperty::Name,
+            UIProperty::ControlType,
+            UIProperty::BoundingRectangle,
+            UIProperty::IsEnabled,
+            UIProperty::IsOffscreen,
+            UIProperty::IsPassword,
+            UIProperty::HasKeyboardFocus,
+        ] {
+            req.add_property(p)?;
+        }
+        for p in [
+            UIPatternType::Invoke,
+            UIPatternType::Toggle,
+            UIPatternType::SelectionItem,
+            UIPatternType::ExpandCollapse,
+            UIPatternType::Value,
+        ] {
+            req.add_pattern(p)?;
+        }
+        req.set_tree_scope(TreeScope::Subtree)?;
+        let root = window.build_updated_cache(&req).context("caching window subtree")?;
+
+        let mut elements = Vec::new();
+        let root_node = build_node(&root, &mut elements, 0).ok_or_else(|| anyhow!("window is not visible"))?;
+        let snapshot = Snapshot {
+            window_title: root.get_cached_name().unwrap_or_default(),
+            root: root_node,
+            node_count: elements.len(),
+        };
+        Ok(WindowSnapshot { snapshot, window: window.clone(), elements })
+    }
+
+    pub fn execute(&self, snap: &WindowSnapshot, action: &Action) -> Result<Outcome> {
+        let el = |id: usize| snap.elements.get(id).ok_or_else(|| anyhow!("element {id} is not in the snapshot"));
+        match action {
+            Action::Click(id) => click(el(*id)?)?,
+            Action::DoubleClick(id) => Mouse::default().double_click(&center(el(*id)?)?)?,
+            Action::RightClick(id) => Mouse::default().right_click(&center(el(*id)?)?)?,
+            Action::Focus(id) => el(*id)?.set_focus()?,
+            Action::Type { id, text } => {
+                let e = el(*id)?;
+                e.set_focus()?;
+                Keyboard::default().send_text(text)?;
+            }
+            Action::Set { id, text } => {
+                let e = el(*id)?;
+                let value: UIValuePattern = e.get_pattern().context("element has no Value pattern; use type")?;
+                value.set_value(text)?;
+            }
+            Action::Key(keys) => {
+                let _ = snap.window.set_focus();
+                Keyboard::default().send_keys(&key_expression(keys))?;
+            }
+            Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+            Action::Say(text) => return Ok(Outcome::Say(text.clone())),
+            Action::Done(text) => return Ok(Outcome::Done(text.clone())),
+        }
+        Ok(Outcome::Ok)
+    }
+}
+
+/// Activate an element the cheapest reliable way: patterns first (no cursor
+/// movement, works off-screen), then a real mouse click.
+fn click(el: &UIElement) -> Result<()> {
+    if let Ok(p) = el.get_pattern::<UIInvokePattern>()
+        && p.invoke().is_ok()
+    {
+        return Ok(());
+    }
+    if let Ok(p) = el.get_pattern::<UITogglePattern>()
+        && p.toggle().is_ok()
+    {
+        return Ok(());
+    }
+    if let Ok(p) = el.get_pattern::<UISelectionItemPattern>()
+        && p.select().is_ok()
+    {
+        return Ok(());
+    }
+    if let Ok(p) = el.get_pattern::<UIExpandCollapsePattern>()
+        && p.expand().is_ok()
+    {
+        return Ok(());
+    }
+    Mouse::default().click(&center(el)?)?;
+    Ok(())
+}
+
+fn center(el: &UIElement) -> Result<Point> {
+    let r = el.get_cached_bounding_rectangle().or_else(|_| el.get_bounding_rectangle())?;
+    if r.get_width() <= 0 {
+        bail!("element has no on-screen area");
+    }
+    Ok(Point::new((r.get_left() + r.get_right()) / 2, (r.get_top() + r.get_bottom()) / 2))
+}
+
+/// `["ctrl","shift","s"]` -> `{ctrl}{shift}(s)` (uiautomation's send_keys syntax).
+fn key_expression(keys: &[String]) -> String {
+    const MODIFIERS: &[&str] = &["ctrl", "control", "alt", "shift", "win", "windows", "cmd", "super"];
+    let mut mods = String::new();
+    let mut main = String::new();
+    for k in keys {
+        let k = k.as_str();
+        if MODIFIERS.contains(&k) {
+            let k = match k {
+                "cmd" | "super" => "win",
+                other => other,
+            };
+            mods.push_str(&format!("{{{k}}}"));
+        } else if k.chars().count() == 1 {
+            main.push_str(k);
+        } else {
+            let k = match k {
+                "escape" => "esc",
+                "return" => "enter",
+                other => other,
+            };
+            main.push_str(&format!("{{{k}}}"));
+        }
+    }
+    if mods.is_empty() { main } else { format!("{mods}({main})") }
+}
+
+fn cached_bool(el: &UIElement, prop: UIProperty) -> bool {
+    el.get_cached_property_value(prop).ok().and_then(|v| v.try_into().ok()).unwrap_or(false)
+}
+
+fn build_node(el: &UIElement, table: &mut Vec<UIElement>, depth: usize) -> Option<UiNode> {
+    if depth > 0 && cached_bool(el, UIProperty::IsOffscreen) {
+        return None;
+    }
+    let id = table.len();
+    table.push(el.clone());
+
+    let rect = el
+        .get_cached_bounding_rectangle()
+        .map(|r| Rect { left: r.get_left(), top: r.get_top(), right: r.get_right(), bottom: r.get_bottom() })
+        .unwrap_or_default();
+    let secret = cached_bool(el, UIProperty::IsPassword);
+    let actionable = el.get_cached_pattern::<UIInvokePattern>().is_ok()
+        || el.get_cached_pattern::<UITogglePattern>().is_ok()
+        || el.get_cached_pattern::<UISelectionItemPattern>().is_ok()
+        || el.get_cached_pattern::<UIExpandCollapsePattern>().is_ok();
+    let editable = el.get_cached_pattern::<UIValuePattern>().is_ok();
+
+    let children = el
+        .get_cached_children()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| build_node(c, table, depth + 1))
+        .collect();
+
+    Some(UiNode {
+        id,
+        role: el.get_cached_control_type().map(|t| format!("{t:?}")).unwrap_or_else(|_| "Unknown".into()),
+        name: el.get_cached_name().unwrap_or_default(),
+        rect,
+        enabled: el.get_cached_property_value(UIProperty::IsEnabled).ok().and_then(|v| v.try_into().ok()).unwrap_or(true),
+        focused: cached_bool(el, UIProperty::HasKeyboardFocus),
+        secret,
+        actionable,
+        editable,
+        children,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::key_expression;
+
+    #[test]
+    fn builds_key_expressions() {
+        let k = |s: &[&str]| key_expression(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(k(&["ctrl", "s"]), "{ctrl}(s)");
+        assert_eq!(k(&["ctrl", "shift", "esc"]), "{ctrl}{shift}({esc})");
+        assert_eq!(k(&["enter"]), "{enter}");
+        assert_eq!(k(&["cmd", "a"]), "{win}(a)");
+    }
+}
