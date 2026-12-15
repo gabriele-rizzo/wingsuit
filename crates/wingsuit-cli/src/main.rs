@@ -836,7 +836,11 @@ mod voice {
                         }
                     }
                 }
-                eprintln!("received {:.1} s of audio from the mic", meter.total as f32 / SAMPLE_RATE as f32);
+                eprintln!(
+                    "received {:.1} s of audio from the mic ({} driver glitches, harmless unless many)",
+                    meter.total as f32 / SAMPLE_RATE as f32,
+                    mic.glitches()
+                );
             }
         }
         Ok(())

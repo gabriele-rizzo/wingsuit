@@ -1,5 +1,7 @@
 //! Microphone capture: default input device, mixed to mono, resampled to 16 kHz.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use anyhow::{Context, Result, anyhow};
@@ -14,6 +16,15 @@ pub struct Mic {
     pub rx: Receiver<Vec<f32>>,
     pub device: String,
     pub native_rate: u32,
+    glitches: Arc<AtomicUsize>,
+}
+
+impl Mic {
+    /// Buffer underruns/overruns reported by the audio driver. Usually one at
+    /// startup on USB mics; harmless unless it keeps climbing.
+    pub fn glitches(&self) -> usize {
+        self.glitches.load(Ordering::Relaxed)
+    }
 }
 
 pub fn start() -> Result<Mic> {
@@ -34,7 +45,16 @@ pub fn start() -> Result<Mic> {
             None => m,
         }
     };
-    let err = |e| eprintln!("microphone error: {e}");
+    let glitches = Arc::new(AtomicUsize::new(0));
+    let g = glitches.clone();
+    let err = move |e: cpal::Error| {
+        if e.kind() == cpal::ErrorKind::Xrun {
+            // Common on USB mics when the stream starts; audio keeps flowing.
+            g.fetch_add(1, Ordering::Relaxed);
+        } else {
+            eprintln!("microphone error: {e}");
+        }
+    };
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(config, move |d, _| { let _ = tx.send(mono(d)); }, err, None)?,
         cpal::SampleFormat::I16 => device.build_input_stream::<i16, _, _>(
@@ -49,5 +69,5 @@ pub fn start() -> Result<Mic> {
         other => return Err(anyhow!("unsupported microphone sample format {other:?}")),
     };
     stream.play()?;
-    Ok(Mic { _stream: stream, rx, device: name, native_rate: rate })
+    Ok(Mic { _stream: stream, rx, device: name, native_rate: rate, glitches })
 }
