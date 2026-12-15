@@ -80,18 +80,32 @@ impl Router {
 /// The state and questions for one call.
 pub fn request(utterance: &str, snap: &Snapshot, candidates: &[&UiNode]) -> (Value, Vec<(String, Question)>) {
     let state = json!({ "request": utterance, "window": snap.window_title });
-    let mut qs = vec![
-        ("vision".to_string(), Question::Noul {
-            instructions: "Does this request need to see pictures, colors, positions or drawn content on the screen, rather than named buttons and fields?".into(),
-        }),
-    ];
+    // Two-option choices, not `noul`: on Laya's English checkpoint a noul
+    // answer tracks the option labels more than the text.
+    let two = |instructions: &str, a: (&str, &str), b: (&str, &str)| Question::Choice {
+        instructions: instructions.into(),
+        options: vec![(a.0.into(), a.1.into()), (b.0.into(), b.1.into())],
+    };
+    let mut qs = vec![(
+        "vision".to_string(),
+        two(
+            "What does the assistant need in order to do this request?",
+            ("names", "only the names of buttons, menus and fields"),
+            ("picture", "to look at the picture: cards, drawings, colors, positions"),
+        ),
+    )];
     if !candidates.is_empty() {
         let mut options: Vec<(String, String)> = candidates.iter().map(|n| (format!("e{}", n.id), format!("{} \"{}\"", n.role, n.name.trim()))).collect();
         options.push((NONE.into(), "none of these controls".into()));
         qs.push(("target".into(), Question::Choice { instructions: "Which control does the request ask to click?".into(), options }));
-        qs.push(("one_click".into(), Question::Noul {
-            instructions: "Is the whole request a single click on one control, with nothing to type and no other step?".into(),
-        }));
+        qs.push((
+            "one_click".into(),
+            two(
+                "How much work is this request?",
+                ("one", "a single click on one control does all of it"),
+                ("more", "typing text, or several steps or controls"),
+            ),
+        ));
     }
     (state, qs)
 }
@@ -99,7 +113,7 @@ pub fn request(utterance: &str, snap: &Snapshot, candidates: &[&UiNode]) -> (Val
 /// Turn answers into a route. Acting needs a confident pick, a confident
 /// "one click", and a control that isn't risky.
 pub fn decide(d: &Decision, candidates: &[&UiNode], cfg: &RouteConfig) -> Route {
-    if let (Some((choice, conf)), Some(one)) = (d.choice("target"), d.noul("one_click"))
+    if let (Some((choice, conf)), Some(one)) = (d.choice("target"), p_of(d, "one_click", "one"))
         && choice != NONE
         && conf >= cfg.act_at
         && one >= cfg.act_at
@@ -110,12 +124,18 @@ pub fn decide(d: &Decision, candidates: &[&UiNode], cfg: &RouteConfig) -> Route 
             return Route::Act(Plan { actions: vec![action], summary: format!("click {} ({conf:.2})", label(node)) });
         }
     }
-    let vision = d.noul("vision").unwrap_or(0.0);
+    let vision = p_of(d, "vision", "picture").unwrap_or(0.0);
     if vision >= cfg.vision_at {
         return Route::Smart(format!("needs vision ({vision:.2})"));
     }
     let pick = d.choice("target").map(|(c, p)| format!(", target {c} {p:.2}")).unwrap_or_default();
     Route::Pass(format!("vision {vision:.2}{pick}"))
+}
+
+/// P(`option`) for a two-option choice question.
+fn p_of(d: &Decision, id: &str, option: &str) -> Option<f64> {
+    let (choice, conf) = d.choice(id)?;
+    Some(if choice == option { conf } else { 1.0 - conf })
 }
 
 const SKIP: &[&str] = &[
@@ -194,8 +214,8 @@ mod tests {
         Decision {
             answers: vec![
                 ("target".into(), Answer::Choice { choice: target.into(), confidence: conf }),
-                ("one_click".into(), Answer::Noul { p: one }),
-                ("vision".into(), Answer::Noul { p: vision }),
+                ("one_click".into(), Answer::Choice { choice: "one".into(), confidence: one }),
+                ("vision".into(), Answer::Choice { choice: "picture".into(), confidence: vision }),
             ],
             input_tokens: 0,
         }
