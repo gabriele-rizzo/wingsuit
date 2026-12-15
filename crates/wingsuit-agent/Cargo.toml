@@ -1,0 +1,19 @@
+[package]
+name = "wingsuit-agent"
+description = "The Wingsuit engine: reflex layer, fast and smart brains, voice runtime. Shared by the CLI and the app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wingsuit-core = { path = "../wingsuit-core" }
+wingsuit-providers = { path = "../wingsuit-providers" }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+wingsuit-windows = { path = "../wingsuit-windows" }
+wingsuit-voice = { path = "../wingsuit-voice" }
+uiautomation = { workspace = true }
+sherpa-onnx = "2"

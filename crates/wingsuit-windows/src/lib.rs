@@ -298,6 +298,12 @@ pub fn push_to_talk_down() -> bool {
     unsafe { GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000 != 0 }
 }
 
+/// All of these virtual-key codes are held right now (a push-to-talk combo).
+pub fn keys_down(vks: &[u16]) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    !vks.is_empty() && vks.iter().all(|vk| unsafe { GetAsyncKeyState(*vk as i32) as u16 & 0x8000 != 0 })
+}
+
 /// A Chromium page with content: a Document that has children.
 fn has_web_content(node: &UiNode) -> bool {
     (node.role == "Document" && !node.children.is_empty()) || node.children.iter().any(has_web_content)

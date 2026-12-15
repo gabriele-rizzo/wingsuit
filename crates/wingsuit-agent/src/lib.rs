@@ -1,0 +1,20 @@
+//! The Wingsuit engine, shared by the `wingsuit` CLI and the desktop app.
+//!
+//! - [`engine`]: reflex layer -> fast brain -> smart brain (vision), the voice
+//!   runtime (`live`) and typed instructions (`ask`).
+//! - [`events`]: what the engine is doing, for the CLI to print and the app to show.
+//! - [`config`]: settings (target window, models, activation).
+
+pub mod config;
+pub mod events;
+pub mod prompt;
+
+#[cfg(windows)]
+pub mod audio;
+#[cfg(windows)]
+pub mod engine;
+#[cfg(windows)]
+pub mod helpers;
+
+pub use config::{Activation, AgentConfig, Target};
+pub use events::AgentEvent;

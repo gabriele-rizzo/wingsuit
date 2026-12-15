@@ -1,0 +1,72 @@
+//! Engine settings, independent of how they were chosen (CLI flags or the
+//! app's settings screen).
+
+use serde::{Deserialize, Serialize};
+
+/// Which window to act on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Target {
+    /// Top-level window whose title contains this text; `None` = foreground.
+    pub window: Option<String>,
+    /// Seconds to wait before using the foreground window.
+    #[serde(default)]
+    pub delay: u64,
+}
+
+/// How the agent works.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    /// Fast brain model (`None` = haiku).
+    pub model: Option<String>,
+    pub effort: String,
+    pub smart_model: String,
+    pub smart_effort: String,
+    pub max_steps: usize,
+    pub max_smart_steps: usize,
+    pub dry_run: bool,
+    pub no_overlay: bool,
+    pub no_reflex: bool,
+    /// Skip confirmation before risky clicks.
+    pub yes: bool,
+    pub pace: u64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            effort: "low".into(),
+            smart_model: "sonnet".into(),
+            smart_effort: "medium".into(),
+            max_steps: 6,
+            max_smart_steps: 25,
+            dry_run: false,
+            no_overlay: false,
+            no_reflex: false,
+            yes: false,
+            pace: 0,
+        }
+    }
+}
+
+/// How the user starts talking to Wingsuit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Activation {
+    /// Push-to-talk: all of these virtual-key codes held (default Right Ctrl).
+    pub ptt_keys: Vec<u16>,
+    /// Listen for "Hey Wingsuit" (on-device).
+    pub wake_word: bool,
+    /// Prime the session with the screen while the user talks.
+    pub prime: bool,
+}
+
+/// Windows virtual-key code for Right Ctrl.
+pub const VK_RCONTROL: u16 = 0xA3;
+
+impl Default for Activation {
+    fn default() -> Self {
+        Self { ptt_keys: vec![VK_RCONTROL], wake_word: false, prime: true }
+    }
+}

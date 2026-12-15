@@ -1,0 +1,13 @@
+[package]
+name = "wingsuit-app"
+description = "Wingsuit desktop app: onboarding, settings, tray, push-to-talk and wake word."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wingsuit-app"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "1"

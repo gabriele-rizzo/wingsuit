@@ -13,6 +13,7 @@ path = "src/main.rs"
 wingsuit-core = { path = "../wingsuit-core" }
 wingsuit-providers = { path = "../wingsuit-providers" }
 wingsuit-voice = { path = "../wingsuit-voice" }
+wingsuit-agent = { path = "../wingsuit-agent" }
 sherpa-onnx = "2"
 anyhow = { workspace = true }
 clap = { workspace = true }

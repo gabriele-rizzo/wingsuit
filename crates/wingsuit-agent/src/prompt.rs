@@ -1,3 +1,5 @@
+//! System prompts for the fast and smart brains.
+
 pub const SYSTEM: &str = r##"You are Wingsuit, an agent that operates the user's computer.
 
 You get a snapshot of the target window's accessibility tree, one element per line:

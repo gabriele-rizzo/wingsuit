@@ -4,9 +4,7 @@
 //! `wingsuit do "<instruction>"` runs the agent loop and prints a timeline:
 //! snapshot time, time to first token, time to first action, total.
 
-mod prompt;
-#[cfg(windows)]
-mod runtime;
+use wingsuit_agent::prompt;
 
 use std::time::Instant;
 
@@ -24,7 +22,7 @@ struct Cli {
 }
 
 #[derive(clap::Args, Clone)]
-struct Target {
+pub(crate) struct Target {
     /// Target the top-level window whose title contains this text.
     #[arg(long, short)]
     window: Option<String>,
@@ -187,7 +185,29 @@ struct AgentArgs {
     max_smart_steps: usize,
 }
 
+impl Target {
+    fn agent(&self) -> wingsuit_agent::Target {
+        wingsuit_agent::Target { window: self.window.clone(), delay: self.delay }
+    }
+}
+
 impl AgentArgs {
+    fn config(&self) -> wingsuit_agent::AgentConfig {
+        wingsuit_agent::AgentConfig {
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            smart_model: self.smart_model.clone(),
+            smart_effort: self.smart_effort.clone(),
+            max_steps: self.max_steps,
+            max_smart_steps: self.max_smart_steps,
+            dry_run: self.dry_run,
+            no_overlay: self.no_overlay,
+            no_reflex: self.no_reflex,
+            yes: self.yes,
+            pace: self.pace,
+        }
+    }
+
     fn provider(&self) -> Result<Provider> {
         let mut provider = build_provider(self.provider, self.model.clone(), self.base_url.clone())?;
         if let Provider::ClaudeAgent(agent) = &mut provider {
@@ -249,6 +269,7 @@ fn build_provider(kind: ProviderKind, model: Option<String>, base_url: Option<St
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    wingsuit_agent::events::install(None, true);
     #[cfg(not(windows))]
     {
         let _ = cli;
@@ -270,12 +291,13 @@ async fn main() -> Result<()> {
             let opts = win::RunOptions::from_args(&agent, None);
             win::run(&instruction, &target, provider, opts).await
         }
-        Command::Ask { instruction, target, agent } => runtime::ask(&instruction, &target, &agent).await,
+        Command::Ask { instruction, target, agent } => wingsuit_agent::engine::ask(&instruction, &target.agent(), &agent.config()).await,
         Command::Live { files, no_prime, oneshot, target, agent } => {
             if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
                 voice::live(files.into_iter().next(), &target, &agent).await
             } else {
-                runtime::live(files, !no_prime, &target, &agent).await
+                let activation = wingsuit_agent::Activation { prime: !no_prime, ..Default::default() };
+                wingsuit_agent::engine::live(files, &activation, &target.agent(), &agent.config()).await
             }
         }
         Command::Listen { file, ptt, partial_ms, silence_ms, seconds } => {
@@ -288,22 +310,12 @@ async fn main() -> Result<()> {
 #[cfg(windows)]
 mod win {
     use super::*;
+    pub(crate) use wingsuit_agent::helpers::{focused_rect, short, verify};
+    pub(crate) fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::UIElement> {
+        wingsuit_agent::helpers::pick_window(backend, &target.agent())
+    }
     use wingsuit_windows::{Backend, Outcome};
 
-    pub(crate) fn pick_window(backend: &Backend, target: &Target) -> Result<uiautomation::UIElement> {
-        if target.delay > 0 {
-            eprintln!("Switch to the target window — using the foreground window in {}s…", target.delay);
-            std::thread::sleep(std::time::Duration::from_secs(target.delay));
-        }
-        match &target.window {
-            Some(title) => {
-                let w = backend.find_window(title)?;
-                backend.activate(&w)?;
-                Ok(w)
-            }
-            None => backend.foreground_window(),
-        }
-    }
 
     pub fn tree(target: &Target) -> Result<()> {
         let backend = Backend::new()?;
@@ -446,74 +458,10 @@ mod win {
         Ok(())
     }
 
-    fn norm(s: &str) -> String {
-        s.split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_lowercase()
-            .trim_matches(|c: char| c == '"' || c == '\'' || c == '.' || c == ':')
-            .to_string()
-    }
 
-    fn tree_contains(n: &wingsuit_core::UiNode, needle: &str) -> bool {
-        norm(&n.name).contains(needle) || n.children.iter().any(|c| tree_contains(c, needle))
-    }
 
-    /// Check that `expect` became visible after the last action. Live UI events
-    /// usually prove it within ~10-20 ms; a fresh snapshot is the fallback.
-    /// Text that was already on screen before acting only counts if an event
-    /// shows it (re)appearing.
-    pub(crate) fn verify(
-        expect: &str,
-        before: &wingsuit_core::Snapshot,
-        watcher: Option<&wingsuit_windows::events::Watcher>,
-        backend: &Backend,
-        window: &uiautomation::UIElement,
-        since: Instant,
-    ) -> Option<String> {
-        let needle = norm(expect);
-        if needle.is_empty() {
-            return None;
-        }
-        let already = tree_contains(&before.root, &needle);
-        let deadline = since + std::time::Duration::from_millis(1500);
-        let mut next_snapshot = Instant::now() + std::time::Duration::from_millis(250);
-        loop {
-            if let Some(w) = watcher {
-                while let Ok(ev) = w.rx.try_recv() {
-                    if ev.at >= since && norm(&ev.text).contains(&needle) {
-                        return Some(format!("from a UI event ({})", ev.text));
-                    }
-                }
-            }
-            let now = Instant::now();
-            if !already && (now >= next_snapshot || watcher.is_none() || now >= deadline) {
-                let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
-                if let Ok(s) = backend.snapshot(&target)
-                    && tree_contains(&s.snapshot.root, &needle)
-                {
-                    return Some("in a fresh snapshot".to_string());
-                }
-                next_snapshot = now + std::time::Duration::from_millis(250);
-            }
-            if now >= deadline {
-                return None;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
 
-    pub(crate) fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
-        if n.focused && !n.rect.is_empty() && n.children.is_empty() {
-            return Some(n.rect);
-        }
-        n.children.iter().find_map(focused_rect)
-    }
 
-    pub(crate) fn short(s: &str, n: usize) -> String {
-        let s: String = s.chars().filter(|c| !c.is_control()).collect();
-        if s.chars().count() > n { s.chars().take(n - 1).collect::<String>() + "…" } else { s }
-    }
 
     /// One request per step: instruction + what was done so far + the latest
     /// snapshot only. Old snapshots are never resent.
@@ -843,11 +791,12 @@ mod win {
 
 #[cfg(windows)]
 mod voice {
+    pub(crate) use wingsuit_agent::audio::{load_wav, pipeline, play_file};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
     use super::*;
-    use wingsuit_voice::{Mode, Pipeline, PipelineConfig, SAMPLE_RATE, VoiceEvent, models};
+    use wingsuit_voice::{Mode, SAMPLE_RATE, VoiceEvent, models};
 
     pub async fn setup() -> Result<()> {
         let paths = models::paths();
@@ -869,73 +818,8 @@ mod voice {
         Ok(())
     }
 
-    pub(crate) fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64) -> Result<Pipeline> {
-        let paths = models::paths();
-        if !paths.installed() {
-            anyhow::bail!("speech models missing: run `wingsuit voice setup` first");
-        }
-        let t = Instant::now();
-        let p = Pipeline::new(
-            &paths,
-            PipelineConfig {
-                mode,
-                partial_every: Duration::from_millis(partial_ms),
-                min_silence: Duration::from_millis(silence_ms),
-                ..Default::default()
-            },
-        )?;
-        eprintln!("speech model loaded in {} ms", t.elapsed().as_millis());
-        Ok(p)
-    }
 
-    /// A WAV as 16 kHz mono, plus where speech really ends (last loud sample).
-    pub(crate) fn load_wav(path: &std::path::Path) -> Result<(Vec<f32>, Duration)> {
-        let wave = sherpa_onnx::Wave::read(&path.to_string_lossy()).context("reading WAV")?;
-        let samples = if wave.sample_rate() == SAMPLE_RATE {
-            wave.samples().to_vec()
-        } else {
-            sherpa_onnx::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE)
-                .context("resampler")?
-                .resample(wave.samples(), true)
-        };
-        let last = samples.iter().rposition(|s| s.abs() > 0.02).unwrap_or(samples.len());
-        Ok((samples, Duration::from_secs_f32(last as f32 / SAMPLE_RATE as f32)))
-    }
 
-    /// Feed audio in 20 ms chunks at real-time pace, like a microphone would.
-    /// Returns the wall-clock instant at which speech ended.
-    pub(crate) fn play_file(p: &mut Pipeline, samples: &[f32], speech_end: Duration, ptt: bool, on: &mut impl FnMut(VoiceEvent)) -> Instant {
-        let chunk = SAMPLE_RATE as usize / 50;
-        let start = Instant::now();
-        let speech_end_at = start + speech_end;
-        // PTT: you let go of the key ~100 ms after your last word.
-        let release_at = speech_end + Duration::from_millis(100);
-        let mut silence = vec![0.0f32; SAMPLE_RATE as usize * 3 / 2];
-        let mut all: Vec<f32> = samples.to_vec();
-        if !ptt {
-            all.append(&mut silence);
-        }
-        for (i, c) in all.chunks(chunk).enumerate() {
-            let offset = Duration::from_secs_f32((i * chunk) as f32 / SAMPLE_RATE as f32);
-            if ptt && offset >= release_at {
-                break;
-            }
-            if let Some(wait) = (start + offset).checked_duration_since(Instant::now()) {
-                std::thread::sleep(wait);
-            }
-            for e in p.push(c) {
-                let fin = matches!(e, VoiceEvent::Final { .. });
-                on(e);
-                if fin {
-                    return speech_end_at;
-                }
-            }
-        }
-        if ptt && let Some(e) = p.end_turn() {
-            on(e);
-        }
-        speech_end_at
-    }
 
     /// Mic level meter, printed twice a second so you can see the mic is alive.
     struct Meter {

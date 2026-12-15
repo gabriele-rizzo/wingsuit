@@ -1,4 +1,5 @@
-//! Event-driven runtime for `wingsuit live` and `wingsuit ask`.
+//! The engine: event-driven runtime behind `wingsuit live`, `wingsuit ask`
+//! and the desktop app.
 //!
 //! Independent workers talk through channels:
 //!
@@ -34,7 +35,9 @@ use wingsuit_windows::events::Watcher;
 use wingsuit_windows::vision::{self, Frame};
 use wingsuit_windows::{Backend, Outcome};
 
-use crate::{AgentArgs, Target, prompt, voice, win};
+use crate::config::{Activation, AgentConfig as AgentArgs, Target};
+use crate::events::{AgentEvent, emit};
+use crate::{audio as voice, helpers as win, log, prompt};
 
 /// Marker for "no chunk, just woke up to check the stop button".
 const TICK: &str = "\u{0}";
@@ -115,7 +118,7 @@ impl Brain {
             let (d, w) = oneshot::channel();
             let _ = self.tx.send(Req::Rotate(d));
             let _ = w.await;
-            eprintln!("({} brain: fresh session, history was {} tokens)", self.name, self.context);
+            log!("({} brain: fresh session, history was {} tokens)", self.name, self.context);
             self.screen = None;
             self.context = 0;
             self.last_turn = None;
@@ -173,6 +176,7 @@ impl<'a> Engine<'a> {
     async fn command(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         wingsuit_windows::stop::reset();
+        emit(AgentEvent::Working(text.to_string()));
         let window = win::pick_window(&self.backend, self.target)?;
         let mut snap = self.backend.snapshot(&window)?;
         let watcher = Watcher::start(&window).ok();
@@ -181,7 +185,7 @@ impl<'a> Engine<'a> {
         if !self.agent.no_reflex
             && let Some(plan) = wingsuit_core::reflex::plan(text, &snap.snapshot)
         {
-            eprintln!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
+            log!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
             for a in &plan.actions {
                 let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
                 if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
@@ -190,10 +194,11 @@ impl<'a> Engine<'a> {
                 if !self.agent.dry_run
                     && let Err(e) = self.backend.execute(&snap, a, id)
                 {
-                    eprintln!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
                 }
             }
-            eprintln!("[end+{:>4} ms] done (0 tokens)", ms(Instant::now()));
+            log!("[end+{:>4} ms] done (0 tokens)", ms(Instant::now()));
+            emit(AgentEvent::Finished { finished: true, stopped: false });
             return Ok(());
         }
 
@@ -202,7 +207,7 @@ impl<'a> Engine<'a> {
         // straight to the smart brain.
         let mut smart = blank_main_area(&snap.snapshot);
         if smart {
-            eprintln!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
+            log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
         }
         let mut expanded: HashSet<usize> = HashSet::new();
         let mut want_look = false;
@@ -223,11 +228,11 @@ impl<'a> Engine<'a> {
             }
             // Escalation rules.
             if !smart && fast_steps >= 2.min(max_steps) {
-                eprintln!("[end+{:>4} ms]   not done after {fast_steps} quick steps: switching to the smart brain", ms(Instant::now()));
+                log!("[end+{:>4} ms]   not done after {fast_steps} quick steps: switching to the smart brain", ms(Instant::now()));
                 smart = true;
             }
             if smart && smart_steps >= max_smart {
-                eprintln!("[end+{:>4} ms]   stopped after {smart_steps} smart steps", ms(Instant::now()));
+                log!("[end+{:>4} ms]   stopped after {smart_steps} smart steps", ms(Instant::now()));
                 break;
             }
             let brain_name = if smart { "smart" } else { "fast" };
@@ -305,7 +310,7 @@ impl<'a> Engine<'a> {
                         c = rx.recv() => c,
                         Some(v) = vrx.recv() => {
                             if matches!(v, Voice::SpeechStart) {
-                                eprintln!("[end+{:>4} ms]   you started talking: interrupting", ms(Instant::now()));
+                                log!("[end+{:>4} ms]   you started talking: interrupting", ms(Instant::now()));
                                 interrupted = true;
                                 let brain = if smart { &self.smart } else { &self.fast };
                                 brain.interrupter.interrupt().await;
@@ -322,7 +327,7 @@ impl<'a> Engine<'a> {
                     },
                 };
                 if wingsuit_windows::stop::requested() && !interrupted {
-                    eprintln!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
                     interrupted = true;
                     let brain = if smart { &self.smart } else { &self.fast };
                     brain.interrupter.interrupt().await;
@@ -334,13 +339,13 @@ impl<'a> Engine<'a> {
                 reply_chars += chunk.len();
                 if !rambled && !interrupted && step_log.is_empty() && !done && reply_chars > 1200 {
                     rambled = true;
-                    eprintln!("[end+{:>4} ms]   {brain_name} is writing prose instead of acting: cutting it off", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   {brain_name} is writing prose instead of acting: cutting it off", ms(Instant::now()));
                     let brain = if smart { &self.smart } else { &self.fast };
                     brain.interrupter.interrupt().await;
                 }
                 if first_token {
                     first_token = false;
-                    eprintln!("[end+{:>4} ms]   {brain_name}: first token", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   {brain_name}: first token", ms(Instant::now()));
                 }
                 pending.push_str(&chunk);
                 while let Some(pos) = pending.find('\n') {
@@ -379,11 +384,11 @@ impl<'a> Engine<'a> {
             let result = match done_rx.await.context("session stopped")? {
                 Ok(r) => r,
                 Err(e) => {
-                    eprintln!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
                     break;
                 }
             };
-            eprintln!("[end+{:>4} ms]   {brain_name} usage: {}", ms(Instant::now()), result.usage);
+            log!("[end+{:>4} ms]   {brain_name} usage: {}", ms(Instant::now()), result.usage);
             self.total.add(&result.usage);
             if smart {
                 self.smart.record(&result.usage);
@@ -403,15 +408,16 @@ impl<'a> Engine<'a> {
                 continue;
             }
             if interrupted || result.interrupted {
-                eprintln!("[end+{:>4} ms]   interrupted", ms(Instant::now()));
+                log!("[end+{:>4} ms]   interrupted", ms(Instant::now()));
                 break;
             }
             // A risky action waits for the user's OK.
             if let Some((action, id, reason)) = pending_confirm.take() {
-                eprintln!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
+                log!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
+                emit(AgentEvent::Confirm(reason.clone()));
                 let answer = listen_answer(&mut voice, Duration::from_secs(30)).await;
                 if answer.as_deref().is_some_and(wingsuit_core::safety::is_yes) {
-                    eprintln!("  confirmed");
+                    log!("  confirmed");
                     match self.backend.execute_with(&snap, &action, id, frame.as_ref()) {
                         Ok(_) => {
                             first_action.get_or_insert(Instant::now());
@@ -420,21 +426,22 @@ impl<'a> Engine<'a> {
                         Err(e) => step_log.push(format!("{reason} -> FAILED: {e:#}")),
                     }
                 } else {
-                    eprintln!("  cancelled ({})", answer.unwrap_or_else(|| "no answer".into()));
+                    log!("  cancelled ({})", answer.unwrap_or_else(|| "no answer".into()));
                     break;
                 }
             }
             // The model asked something: get the answer and keep going.
             if let Some(q) = question.take() {
-                println!("\nwingsuit asks: {q}");
-                eprintln!("  (answer by voice: hold Right Ctrl; or type it)");
+                log!("\nwingsuit asks: {q}");
+                emit(AgentEvent::Asking(q.clone()));
+                log!("  (answer by voice: hold Right Ctrl; or type it)");
                 match listen_answer(&mut voice, Duration::from_secs(60)).await {
                     Some(a) => {
-                        eprintln!("  you answered: {a}");
+                        log!("  you answered: {a}");
                         step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\""));
                     }
                     None => {
-                        eprintln!("  no answer: stopping");
+                        log!("  no answer: stopping");
                         break;
                     }
                 }
@@ -444,13 +451,13 @@ impl<'a> Engine<'a> {
                 break;
             }
             if escalate && !smart {
-                eprintln!("[end+{:>4} ms]   fast brain escalated: the smart brain (with vision) takes over", ms(Instant::now()));
+                log!("[end+{:>4} ms]   fast brain escalated: the smart brain (with vision) takes over", ms(Instant::now()));
                 smart = true;
             }
             if let (Some(exp), false) = (expectation, self.agent.dry_run) {
                 let since = last_action.unwrap_or_else(Instant::now);
                 if let Some(how) = win::verify(&exp, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since) {
-                    eprintln!("[end+{:>4} ms]   verified \"{exp}\" {how}", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   verified \"{exp}\" {how}", ms(Instant::now()));
                     finished = true;
                     break;
                 }
@@ -467,7 +474,7 @@ impl<'a> Engine<'a> {
             snap = match self.backend.snapshot(&target_window) {
                 Ok(s) => s,
                 Err(_) => {
-                    eprintln!("[end+{:>4} ms]   the window closed: done", ms(Instant::now()));
+                    log!("[end+{:>4} ms]   the window closed: done", ms(Instant::now()));
                     finished = true;
                     break;
                 }
@@ -477,9 +484,9 @@ impl<'a> Engine<'a> {
             o.idle();
         }
         if stopped {
-            eprintln!("[end+{:>4} ms]   stopped by you (Esc or mouse)", ms(Instant::now()));
+            log!("[end+{:>4} ms]   stopped by you (Esc or mouse)", ms(Instant::now()));
         }
-        eprintln!(
+        log!(
             "--- first action {} ms, {}, {} fast + {} smart steps | total so far: {}",
             first_action.map(ms).map(|v| v.to_string()).unwrap_or("-".into()),
             if finished { "finished" } else if stopped { "stopped" } else { "not finished" },
@@ -488,8 +495,9 @@ impl<'a> Engine<'a> {
             self.total
         );
         if let Some(p) = &self.total.plan {
-            eprintln!("    {p}");
+            log!("    {p}");
         }
+        emit(AgentEvent::Finished { finished, stopped });
         Ok(())
     }
 
@@ -503,7 +511,7 @@ impl<'a> Engine<'a> {
         let action = match parsed {
             Ok(a) => a,
             Err(ParseError::Prose) => {
-                eprintln!("[end+{:>4} ms]   ~ ignored: {}", ms(Instant::now()), win::short(line, 90));
+                log!("[end+{:>4} ms]   ~ ignored: {}", ms(Instant::now()), win::short(line, 90));
                 return;
             }
             Err(e) => {
@@ -516,7 +524,7 @@ impl<'a> Engine<'a> {
             Some(t) => match snap.snapshot.resolve(t) {
                 Ok(r) => Some(r.id),
                 Err(e) => {
-                    eprintln!("[end+{:>4} ms]   x {line} ({e})", ms(at));
+                    log!("[end+{:>4} ms]   x {line} ({e})", ms(at));
                     st.step_log.push(format!("{line} -> FAILED: {e}"));
                     return;
                 }
@@ -558,7 +566,8 @@ impl<'a> Engine<'a> {
             Ok(Outcome::Ok) => {
                 st.first_action.get_or_insert(at);
                 *st.last_action = Some(Instant::now());
-                eprintln!("[end+{:>4} ms]   > {shown}", ms(at));
+                log!("[end+{:>4} ms]   > {shown}", ms(at));
+                emit(AgentEvent::Acting(shown.clone()));
                 st.step_log.push(format!("{shown} -> ok"));
             }
             Ok(Outcome::Expect(t)) => *st.expectation = Some(t),
@@ -566,7 +575,7 @@ impl<'a> Engine<'a> {
                 st.expanded.insert(i);
             }
             Ok(Outcome::Look) => {
-                eprintln!("[end+{:>4} ms]   > look (fresh screenshot next step)", ms(at));
+                log!("[end+{:>4} ms]   > look (fresh screenshot next step)", ms(at));
                 *st.want_look = true;
             }
             Ok(Outcome::Escalate) => *st.escalate = true,
@@ -574,13 +583,16 @@ impl<'a> Engine<'a> {
                 *st.question = Some(q);
                 *st.halted = true;
             }
-            Ok(Outcome::Say(t)) => println!("wingsuit: {t}"),
+            Ok(Outcome::Say(t)) => {
+                log!("wingsuit: {t}");
+                emit(AgentEvent::Say(t));
+            }
             Ok(Outcome::Done(t)) => {
                 *st.done = true;
-                eprintln!("[end+{:>4} ms]   done {t}", ms(at));
+                log!("[end+{:>4} ms]   done {t}", ms(at));
             }
             Err(e) => {
-                eprintln!("[end+{:>4} ms]   x {shown} ({e:#})", ms(at));
+                log!("[end+{:>4} ms]   x {shown} ({e:#})", ms(at));
                 st.step_log.push(format!("{shown} -> FAILED: {e:#}"));
             }
         }
@@ -661,7 +673,9 @@ pub async fn ask(text: &str, target: &Target, agent: &AgentArgs) -> Result<()> {
 }
 
 /// `wingsuit live`: continuous voice control.
-pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &AgentArgs) -> Result<()> {
+pub async fn live(files: Vec<PathBuf>, activation: &Activation, target: &Target, agent: &AgentArgs) -> Result<()> {
+    let prime = activation.prime;
+    let ptt_keys = activation.ptt_keys.clone();
     let mut engine = Engine::start(agent, target).await?;
 
     // Voice worker.
@@ -697,15 +711,15 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
             return;
         }
         let Ok(mic) = wingsuit_voice::mic::start() else {
-            eprintln!("no microphone");
+            log!("no microphone");
             send(Voice::End);
             return;
         };
-        eprintln!("mic: {}. Hold Right Ctrl and talk; release to send. Ctrl+C to quit.", mic.device);
+        log!("mic: {}. Hold Right Ctrl and talk; release to send. Ctrl+C to quit.", mic.device);
         let mut held = false;
         loop {
             let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
-            if wingsuit_windows::push_to_talk_down() {
+            if wingsuit_windows::keys_down(&ptt_keys) {
                 held = true;
                 for e in pipeline.push(&chunk) {
                     forward(e, &send);
@@ -739,6 +753,7 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
         match v {
             Voice::End => break,
             Voice::SpeechStart => {
+                emit(AgentEvent::Listening);
                 // Read the screen now (cheap) for previews and priming.
                 speech_snap = win::pick_window(&engine.backend, target).ok().and_then(|w| engine.backend.snapshot(&w).ok()).map(|s| {
                     if let Some(r) = win::focused_rect(&s.snapshot.root) {
@@ -750,6 +765,7 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                 prime_pending = None;
             }
             Voice::Partial(text) => {
+                emit(AgentEvent::Partial(text.clone()));
                 let Some(snap) = &speech_snap else { continue };
                 let plan = if agent.no_reflex { None } else { wingsuit_core::reflex::plan(&text, snap) };
                 if let Some(p) = &plan
@@ -770,7 +786,8 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                 }
             }
             Voice::Final { text, speech_end } => {
-                eprintln!("\n[end+{:>4} ms] heard: \"{text}\"", speech_end.elapsed().as_millis());
+                log!("\n[end+{:>4} ms] heard: \"{text}\"", speech_end.elapsed().as_millis());
+                emit(AgentEvent::Heard(text.clone()));
                 if let Some(rx) = prime_pending.take()
                     && let Ok(Ok(r)) = rx.await
                 {
@@ -780,7 +797,7 @@ pub async fn live(files: Vec<PathBuf>, prime: bool, target: &Target, agent: &Age
                 if !text.trim().is_empty()
                     && let Err(e) = engine.command(&text, speech_end, Some((&mut voice_rx, &mut stash))).await
                 {
-                    eprintln!("(command failed: {e:#})");
+                    log!("(command failed: {e:#})");
                 }
                 let _ = next_tx.send(());
             }
