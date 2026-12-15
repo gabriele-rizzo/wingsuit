@@ -131,34 +131,4 @@ pub fn record_shortcut(timeout: Duration) -> Vec<u16> {
     best
 }
 
-/// Human name of a virtual-key code.
-pub fn key_name(vk: u16) -> String {
-    match vk {
-        0xA0 => "Left Shift".into(),
-        0xA1 => "Right Shift".into(),
-        0xA2 => "Left Ctrl".into(),
-        0xA3 => "Right Ctrl".into(),
-        0xA4 => "Left Alt".into(),
-        0xA5 => "Right Alt".into(),
-        0x5B => "Left Win".into(),
-        0x5C => "Right Win".into(),
-        0x20 => "Space".into(),
-        0x09 => "Tab".into(),
-        0x14 => "Caps Lock".into(),
-        0x1B => "Esc".into(),
-        0x0D => "Enter".into(),
-        0x70..=0x87 => format!("F{}", vk - 0x6F),
-        0x30..=0x39 | 0x41..=0x5A => (vk as u8 as char).to_string(),
-        0xC0 => "`".into(),
-        0x05 => "Mouse 4".into(),
-        0x06 => "Mouse 5".into(),
-        other => format!("Key {other:#04x}"),
-    }
-}
-
-pub fn shortcut_label(keys: &[u16]) -> String {
-    if keys.is_empty() {
-        return "(none)".into();
-    }
-    keys.iter().map(|k| key_name(*k)).collect::<Vec<_>>().join(" + ")
-}
+pub use wingsuit_agent::keys::{key_name, shortcut_label};

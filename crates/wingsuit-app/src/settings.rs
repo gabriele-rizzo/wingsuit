@@ -1,4 +1,5 @@
-//! The app's settings, saved as JSON in %APPDATA%\wingsuit\settings.json.
+//! The app's settings, saved as JSON in %APPDATA%\wingsuit\settings.json
+//! (shared with the CLI, see [`wingsuit_agent::settings`]).
 
 use std::path::PathBuf;
 
@@ -15,8 +16,7 @@ pub struct AppSettings {
 }
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("wingsuit").join("settings.json")
+    wingsuit_agent::settings::path()
 }
 
 impl AppSettings {

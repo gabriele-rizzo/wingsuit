@@ -69,7 +69,8 @@ impl Default for AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Activation {
-    /// Push-to-talk: all of these virtual-key codes held (default Right Ctrl).
+    /// Push-to-talk: all of these Windows virtual-key codes held (default
+    /// Right Ctrl, Right Option on macOS). See [`crate::keys`].
     pub ptt_keys: Vec<u16>,
     /// Listen for "Hey Wingsuit" (on-device).
     pub wake_word: bool,

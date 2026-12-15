@@ -9,9 +9,11 @@
 pub mod config;
 pub mod eval;
 pub mod events;
+pub mod keys;
 pub mod memory;
 pub mod prompt;
 pub mod route;
+pub mod settings;
 pub mod wake;
 
 pub mod audio;

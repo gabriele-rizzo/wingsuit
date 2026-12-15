@@ -88,7 +88,8 @@ enum Command {
         #[command(flatten)]
         agent: AgentArgs,
     },
-    /// Talk to your computer: hold Right Ctrl, speak, release. Runs continuously
+    /// Talk to your computer: hold the push-to-talk key (Right Ctrl; Right
+    /// Option on macOS), speak, release. Runs continuously
     /// with a persistent session (follow-ups work) until Ctrl+C.
     Live {
         /// Use WAV files as the microphone (played in real time, one command
@@ -101,6 +102,10 @@ enum Command {
         /// Use one-off requests instead of the persistent session (the old path).
         #[arg(long)]
         oneshot: bool,
+        /// Push-to-talk shortcut, e.g. "right option", "ctrl+space", "f13"
+        /// (default: the saved one, see `wingsuit voice shortcut`).
+        #[arg(long, value_name = "KEYS")]
+        ptt_key: Option<String>,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
@@ -162,9 +167,13 @@ enum Command {
         /// Use a WAV file as the microphone (played in real time).
         #[arg(long)]
         file: Option<std::path::PathBuf>,
-        /// Push-to-talk (hold Right Ctrl) instead of voice activity detection.
+        /// Push-to-talk (hold the push-to-talk key) instead of voice activity detection.
         #[arg(long)]
         ptt: bool,
+        /// Push-to-talk shortcut, e.g. "right option", "ctrl+space", "f13"
+        /// (default: the saved one, see `wingsuit voice shortcut`). Implies --ptt.
+        #[arg(long, value_name = "KEYS")]
+        ptt_key: Option<String>,
         /// Partial transcript interval in ms (0 = off).
         #[arg(long, default_value_t = 500)]
         partial_ms: u64,
@@ -193,6 +202,13 @@ enum VoiceCommand {
     Setup,
     /// List the languages speech-to-text understands.
     Languages,
+    /// Show or save the push-to-talk shortcut (shared with the app).
+    /// Default: Right Ctrl; Right Option on macOS.
+    Shortcut {
+        /// Keys joined with "+", e.g. "right option", "ctrl+space", "f13";
+        /// "default" goes back to the default. Omit to show the current one.
+        keys: Option<String>,
+    },
 }
 
 #[derive(clap::Args, Clone)]
@@ -375,7 +391,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
     #[cfg(target_os = "macos")]
-    if matches!(cli.command, Command::Listen { .. } | Command::Voice { .. }) {
+    // Everything that uses speech recognition (see become_responsible).
+    if matches!(
+        cli.command,
+        Command::Listen { .. } | Command::Live { .. } | Command::Eval { voice: true, .. } | Command::Voice { command: VoiceCommand::Setup | VoiceCommand::Languages }
+    ) {
         wingsuit_macos::speech::become_responsible();
     }
     #[cfg(target_os = "macos")]
@@ -383,18 +403,20 @@ async fn main() -> Result<()> {
         Command::Tree { target } => mac::tree(&target),
         Command::Act { line, target } => mac::act(&line, &target),
         Command::Bench { runs } => mac::bench(runs),
-        Command::Listen { file, ptt, partial_ms, silence_ms, seconds, language } => {
-            voice::listen(file, ptt, partial_ms, silence_ms, seconds, language.as_deref())
+        Command::Listen { file, ptt, ptt_key, partial_ms, silence_ms, seconds, language } => {
+            let keys = (ptt || ptt_key.is_some()).then(|| ptt_keys(ptt_key.as_deref())).transpose()?;
+            voice::listen(file, keys, partial_ms, silence_ms, seconds, language.as_deref())
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
         Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
+        Command::Voice { command: VoiceCommand::Shortcut { keys } } => shortcut(keys.as_deref()),
         Command::Ask { instruction, target, agent } => wingsuit_agent::engine::ask(&instruction, &target.agent(), &agent.config()).await,
-        Command::Live { files, no_prime, oneshot, target, agent } => {
+        Command::Live { files, no_prime, oneshot, ptt_key, target, agent } => {
             if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
                 anyhow::bail!("on macOS, live uses the claude-agent backend with a persistent session");
             }
-            let activation = wingsuit_agent::Activation { prime: !no_prime, ..Default::default() };
-            eprintln!("Push-to-talk: hold Right Option.");
+            let activation = wingsuit_agent::Activation { prime: !no_prime, ptt_keys: ptt_keys(ptt_key.as_deref())?, ..Default::default() };
+            eprintln!("Push-to-talk: hold {}.", wingsuit_agent::keys::shortcut_label(&activation.ptt_keys));
             wingsuit_agent::engine::live(files, &activation, &target.agent(), &agent.config()).await
         }
         Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
@@ -439,22 +461,25 @@ async fn main() -> Result<()> {
             win::run(&instruction, &target, provider, opts).await
         }
         Command::Ask { instruction, target, agent } => wingsuit_agent::engine::ask(&instruction, &target.agent(), &agent.config()).await,
-        Command::Live { files, no_prime, oneshot, target, agent } => {
+        Command::Live { files, no_prime, oneshot, ptt_key, target, agent } => {
+            let keys = ptt_keys(ptt_key.as_deref())?;
             if oneshot || !matches!(agent.provider, ProviderKind::ClaudeAgent) {
-                voice::live(files.into_iter().next(), &target, &agent).await
+                voice::live(files.into_iter().next(), &keys, &target, &agent).await
             } else {
-                let activation = wingsuit_agent::Activation { prime: !no_prime, ..Default::default() };
+                let activation = wingsuit_agent::Activation { prime: !no_prime, ptt_keys: keys, ..Default::default() };
                 wingsuit_agent::engine::live(files, &activation, &target.agent(), &agent.config()).await
             }
         }
         Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
             eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
-        Command::Listen { file, ptt, partial_ms, silence_ms, seconds, language } => {
-            voice::listen(file, ptt, partial_ms, silence_ms, seconds, language.as_deref())
+        Command::Listen { file, ptt, ptt_key, partial_ms, silence_ms, seconds, language } => {
+            let keys = (ptt || ptt_key.is_some()).then(|| ptt_keys(ptt_key.as_deref())).transpose()?;
+            voice::listen(file, keys, partial_ms, silence_ms, seconds, language.as_deref())
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
         Command::Voice { command: VoiceCommand::Languages } => voice::languages(),
+        Command::Voice { command: VoiceCommand::Shortcut { keys } } => shortcut(keys.as_deref()),
     }
 }
 
@@ -1076,6 +1101,40 @@ mod win {
     }
 }
 
+/// The push-to-talk shortcut from --ptt-key, else the saved one (`wingsuit
+/// voice shortcut`, or the app's setting), else the platform default.
+fn ptt_keys(arg: Option<&str>) -> Result<Vec<u16>> {
+    let Some(text) = arg else {
+        let saved = wingsuit_agent::settings::activation().ptt_keys;
+        return Ok(if saved.is_empty() { wingsuit_agent::Activation::default().ptt_keys } else { saved });
+    };
+    parse_ptt(text)
+}
+
+/// `wingsuit voice shortcut [KEYS]`.
+fn shortcut(keys: Option<&str>) -> Result<()> {
+    use wingsuit_agent::keys::shortcut_label;
+    match keys {
+        None => println!("push-to-talk: {}", shortcut_label(&ptt_keys(None)?)),
+        Some(text) => {
+            let keys = if text.trim().eq_ignore_ascii_case("default") { wingsuit_agent::Activation::default().ptt_keys } else { parse_ptt(text)? };
+            wingsuit_agent::settings::save_ptt_keys(&keys)?;
+            println!("push-to-talk: {} (saved in {})", shortcut_label(&keys), wingsuit_agent::settings::path().display());
+        }
+    }
+    Ok(())
+}
+
+/// Parse a shortcut and check this platform can watch every key in it.
+fn parse_ptt(text: &str) -> Result<Vec<u16>> {
+    let keys = wingsuit_agent::keys::parse_shortcut(text)?;
+    #[cfg(target_os = "macos")]
+    if let Some(k) = keys.iter().find(|k| wingsuit_macos::input::vk_to_keycode(**k).is_none()) {
+        anyhow::bail!("{} can't be used for push-to-talk on macOS", wingsuit_agent::keys::key_name(*k));
+    }
+    Ok(keys)
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod voice {
     pub(crate) use wingsuit_agent::audio::{load_wav, pipeline, play_file};
@@ -1085,12 +1144,12 @@ mod voice {
     use super::*;
     use wingsuit_voice::{Mode, SAMPLE_RATE, VoiceEvent};
 
-    /// Push-to-talk key held? (Right Ctrl on Windows, Right Option on macOS.)
-    fn push_to_talk_down() -> bool {
+    /// All the push-to-talk keys held?
+    fn keys_down(keys: &[u16]) -> bool {
         #[cfg(windows)]
-        return wingsuit_windows::push_to_talk_down();
+        return wingsuit_windows::keys_down(keys);
         #[cfg(target_os = "macos")]
-        return wingsuit_macos::push_to_talk_down();
+        return wingsuit_macos::input::keys_down(keys);
     }
 
     /// macOS: nothing to download; ask for the permission and check the
@@ -1101,6 +1160,7 @@ mod voice {
         eprintln!("macOS has speech recognition built in: nothing to download.");
         speech::authorize()?;
         let r = speech::Recognizer::new(None, &[])?;
+        r.check()?;
         eprintln!("speech recognition allowed; system language {} works on-device", r.language());
         eprintln!("other languages: `wingsuit voice languages`, then --language <tag>");
         Ok(())
@@ -1202,10 +1262,11 @@ mod voice {
         }
     }
 
-    pub fn listen(file: Option<PathBuf>, ptt: bool, partial_ms: u64, silence_ms: u64, seconds: u64, language: Option<&str>) -> Result<()> {
-        if cfg!(not(windows)) && ptt && file.is_none() {
-            anyhow::bail!("push-to-talk from the mic isn't wired on macOS yet: drop --ptt (voice activity detection) or use --file");
-        }
+    /// `ptt`: push-to-talk with these keys; `None` = voice activity detection.
+    pub fn listen(file: Option<PathBuf>, ptt: Option<Vec<u16>>, partial_ms: u64, silence_ms: u64, seconds: u64, language: Option<&str>) -> Result<()> {
+        let keys = ptt.unwrap_or_default();
+        let ptt = !keys.is_empty();
+        let label = wingsuit_agent::keys::shortcut_label(&keys);
         let mode = if ptt { Mode::PushToTalk } else { Mode::Vad };
         let mut p = pipeline(mode, partial_ms, silence_ms, language)?;
         #[cfg(target_os = "macos")]
@@ -1226,13 +1287,14 @@ mod voice {
             }
             None => {
                 let mic = wingsuit_voice::mic::start()?;
-                eprintln!("mic: {} ({} Hz). {} for {seconds}s…", mic.device, mic.native_rate, if ptt { "Hold Right Ctrl and speak" } else { "Speak" });
+                eprintln!("mic: {} ({} Hz). {} for {seconds}s…", mic.device, mic.native_rate, if ptt { format!("Hold {label} and speak") } else { "Speak".into() });
                 let mut held = false;
                 let mut meter = Meter::new();
                 while origin.elapsed() < Duration::from_secs(seconds) {
                     let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(50)) else { continue };
-                    let down = ptt && push_to_talk_down();
-                    meter.feed(&chunk, if !ptt { "listening" } else if down { "RECORDING (Right Ctrl held)" } else { "hold Right Ctrl to talk" });
+                    let down = ptt && keys_down(&keys);
+                    let status = if !ptt { "listening".into() } else if down { format!("RECORDING ({label} held)") } else { format!("hold {label} to talk") };
+                    meter.feed(&chunk, &status);
                     if ptt {
                         if down {
                             held = true;
@@ -1263,7 +1325,7 @@ mod voice {
     }
 
     #[cfg(windows)]
-    pub async fn live(file: Option<PathBuf>, target: &Target, agent: &AgentArgs) -> Result<()> {
+    pub async fn live(file: Option<PathBuf>, keys: &[u16], target: &Target, agent: &AgentArgs) -> Result<()> {
         let provider = agent.provider()?;
         // Start Claude Code / open the connection while the user is still talking.
         let client = reqwest::Client::new();
@@ -1285,13 +1347,14 @@ mod voice {
             }
             None => {
                 let mic = wingsuit_voice::mic::start()?;
-                eprintln!("mic: {}. Hold Right Ctrl and say what to do, then release…", mic.device);
+                let label = wingsuit_agent::keys::shortcut_label(keys);
+                eprintln!("mic: {}. Hold {label} and say what to do, then release…", mic.device);
                 let mut held = false;
                 let mut meter = Meter::new();
                 loop {
                     let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
-                    let down = wingsuit_windows::push_to_talk_down();
-                    meter.feed(&chunk, if down { "RECORDING" } else { "hold Right Ctrl to talk" });
+                    let down = keys_down(keys);
+                    meter.feed(&chunk, if down { "RECORDING".into() } else { format!("hold {label} to talk") }.as_str());
                     if down {
                         held = true;
                         for e in p.push(&chunk) {

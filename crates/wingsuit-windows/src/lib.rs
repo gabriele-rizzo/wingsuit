@@ -372,13 +372,8 @@ pub fn new_automation() -> Result<UIAutomation> {
     Ok(automation)
 }
 
-/// Push-to-talk key (Right Ctrl) currently held. Polling avoids a keyboard hook.
-pub fn push_to_talk_down() -> bool {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RCONTROL};
-    unsafe { GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000 != 0 }
-}
-
 /// All of these virtual-key codes are held right now (a push-to-talk combo).
+/// Polling avoids a keyboard hook.
 pub fn keys_down(vks: &[u16]) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     !vks.is_empty() && vks.iter().all(|vk| unsafe { GetAsyncKeyState(*vk as i32) as u16 & 0x8000 != 0 })

@@ -186,6 +186,14 @@ impl Recognizer {
         Ok(Self { inner, _queue: queue, format, hints })
     }
 
+    /// Run a moment of silence through the recognizer: loads the on-device
+    /// model and fails early if recognition can't work (e.g. Dictation off).
+    pub fn check(&self) -> Result<()> {
+        let s = self.start();
+        s.feed(&vec![0.0; SAMPLE_RATE as usize / 4]);
+        s.finish(Duration::from_secs(5)).map(|_| ())
+    }
+
     /// The language in use, e.g. "en-US".
     pub fn language(&self) -> String {
         unsafe { self.inner.locale() }.localeIdentifier().to_string().replace('_', "-")
@@ -244,6 +252,8 @@ unsafe impl Send for Session {}
 
 /// "No speech detected": silence or noise, not a failure.
 const NO_SPEECH: isize = 1110;
+/// "Siri and Dictation are disabled": the recognizer only runs with Dictation on.
+const DICTATION_OFF: isize = 201;
 
 impl Session {
     /// Append 16 kHz mono samples.
@@ -291,6 +301,9 @@ impl Session {
         match &st.error {
             Some(_) if !st.text.is_empty() => Ok(st.text.clone()),
             Some((NO_SPEECH, _)) => Ok(String::new()),
+            Some((DICTATION_OFF, _)) => Err(anyhow!(
+                "Dictation is turned off: turn it on in System Settings > Keyboard > Dictation (recognition still runs on this Mac)"
+            )),
             Some((code, msg)) => Err(anyhow!("speech recognition failed ({code}): {msg}")),
             None => Ok(st.text.clone()),
         }

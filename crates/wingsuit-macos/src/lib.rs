@@ -69,11 +69,6 @@ impl Window {
     }
 }
 
-/// The default push-to-talk key (Right Option) is held.
-pub fn push_to_talk_down() -> bool {
-    input::key_held(0x3D)
-}
-
 /// A snapshot plus the live elements its ids point to.
 pub struct WindowSnapshot {
     pub snapshot: Snapshot,

@@ -36,10 +36,9 @@ impl Pipeline {
         speech::authorize()?;
         let recognizer = Recognizer::new(config.language.as_deref(), HINTS)?;
         let vad = (config.mode == Mode::Vad).then(|| EnergyVad::new(config.min_silence));
-        // Warm up: the first request loads the on-device model.
-        let warm = recognizer.start();
-        warm.feed(&vec![0.0; SAMPLE_RATE as usize / 4]);
-        let _ = warm.finish(FINAL_TIMEOUT);
+        // Warm up (the first request loads the on-device model) and fail now,
+        // not on every utterance, if recognition can't work.
+        recognizer.check()?;
         Ok(Self { config, recognizer, vad, session: None, preroll: VecDeque::with_capacity(PREROLL), heard: 0, last_partial: Instant::now() })
     }
 
