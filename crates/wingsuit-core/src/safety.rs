@@ -21,9 +21,10 @@ pub fn needs_confirmation(action: &Action, target: Option<&UiNode>) -> Option<St
     match action {
         Action::Click(_) | Action::DoubleClick(_) => {
             let name = target?.name.to_lowercase();
+            let name = name.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
             RISKY
                 .iter()
-                .find(|w| name.split(|c: char| !c.is_alphanumeric() && c != '\'').collect::<Vec<_>>().join(" ").contains(*w))
+                .find(|w| has_words(&name, w))
                 .map(|_| format!("click \"{}\"", target.map(|t| t.name.trim()).unwrap_or_default()))
         }
         Action::Key(keys) => {
@@ -32,6 +33,14 @@ pub fn needs_confirmation(action: &Action, target: Option<&UiNode>) -> Option<St
         }
         _ => None,
     }
+}
+
+/// `phrase` occurs in `text` as whole words: "More information" doesn't
+/// contain "format", "Eraser" isn't "erase", "Posta in arrivo" isn't "post".
+/// An apostrophe ends a word ("esci dall'account" has "esci dall").
+fn has_words(text: &str, phrase: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    text.match_indices(phrase).any(|(i, m)| !word(text[..i].chars().next_back()) && !word(text[i + m.len()..].chars().next()))
 }
 
 /// Whether a spoken or typed answer means yes.
@@ -60,7 +69,17 @@ mod tests {
         assert!(needs_confirmation(&click, Some(&btn("Don't Save"))).is_some());
         assert!(needs_confirmation(&click, Some(&btn("Seven"))).is_none());
         assert!(needs_confirmation(&click, Some(&btn("Settings"))).is_none());
+        assert!(needs_confirmation(&click, Some(&btn("Esci dall'account"))).is_some());
+        assert!(needs_confirmation(&click, Some(&btn("Empty Recycle Bin"))).is_some());
         assert!(needs_confirmation(&Action::Key(vec!["shift".into(), "delete".into()]), None).is_some());
+    }
+
+    #[test]
+    fn whole_words_only() {
+        let click = Action::Click(Target::id(1));
+        for name in ["More information...", "Eraser", "Posta in arrivo", "Deleted Items", "Reporting", "Blocknote"] {
+            assert!(needs_confirmation(&click, Some(&btn(name))).is_none(), "{name}");
+        }
     }
 
     #[test]
