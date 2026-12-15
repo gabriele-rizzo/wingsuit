@@ -430,14 +430,10 @@ impl Painter {
                 if ripple_state == Ripple::Pending {
                     let dist = (target.0 - pos.0).abs() + (target.1 - pos.1).abs();
                     let speed = vel.0.abs() + vel.1.abs();
-                    if dist < 1.0 && speed < 30.0 {
+                    // Start as the dot lands, not after its glide has fully died out.
+                    if dist < 6.0 && speed < 400.0 {
                         ripple_state = Ripple::Capturing(now);
                     }
-                }
-                if matches!(ripple_state, Ripple::Capturing(_) | Ripple::Running(_)) {
-                    // Hold perfectly still while rippling so the captured patch lines up.
-                    pos = (target.0.floor(), target.1.floor());
-                    vel = (0.0, 0.0);
                 }
                 let capturing = matches!(ripple_state, Ripple::Capturing(_) | Ripple::Running(_));
                 if capturing != excluded {
@@ -465,10 +461,13 @@ impl Painter {
                     }
                     _ => -1.0,
                 };
-                // Whole pixels move the window; the fraction shifts the drawing,
-                // so slow movement glides instead of stepping pixel by pixel.
-                let fx = pos.0 - pos.0.floor();
-                let fy = pos.1 - pos.1.floor();
+                // The window sits on whole pixels. Normally it follows the dot and the
+                // fraction shifts the drawing (sub-pixel glide). While rippling it is
+                // pinned to the target so the captured patch lines up, and the dot
+                // keeps gliding inside it — no snapping.
+                let anchor = if capturing { (target.0.floor(), target.1.floor()) } else { (pos.0.floor(), pos.1.floor()) };
+                let dot = (pos.0 - anchor.0, pos.1 - anchor.1);
+                let wave_at = (target.0 - anchor.0, target.1 - anchor.1);
                 let rippling = ripple >= 0.0;
                 let have_bg = have_bg && rippling;
                 if stats && have_bg {
@@ -480,7 +479,7 @@ impl Painter {
                     ripple_time += dt;
                 }
                 let tp = Instant::now();
-                self.paint(t, ripple, fx, fy, have_bg);
+                self.paint(t, ripple, dot, wave_at, have_bg);
                 if have_bg && let Some(dir) = &self.dump {
                     self.dump_frame(dir, frame_no);
                 }
@@ -491,7 +490,7 @@ impl Painter {
                     first_frame.get_or_insert(tp);
                     max_gap = max_gap.max(Duration::from_secs_f32(dt));
                 }
-                self.present((pos.0.floor(), pos.1.floor()), alpha);
+                self.present(anchor, alpha);
                 if !shown {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -556,12 +555,15 @@ impl Painter {
     /// - On arrival, a refraction wave: a smooth bump travels outwards and bends
     ///   the screen beneath it like light through water (each pixel samples the
     ///   captured background displaced along the wave's slope), with a faint
-    ///   sheen on its leading edge. No outlines.
-    fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32, have_bg: bool) {
+    ///   soft light across its crest. No outlines.
+    ///
+    /// `dot` and `wave_at` are offsets (px) from the window's centre pixel.
+    fn paint(&self, t: f32, ripple: f32, dot: (f32, f32), wave_at: (f32, f32), have_bg: bool) {
         let n = self.size as usize;
         let s = self.size as f32;
         let scale = s / BASE_SIZE as f32;
-        let (cx, cy) = (s / 2.0 + fx, s / 2.0 + fy);
+        let (cx, cy) = (s / 2.0 + dot.0, s / 2.0 + dot.1);
+        let (wx, wy) = (s / 2.0 + wave_at.0, s / 2.0 + wave_at.1);
         let breathe = (t * 3.0).sin() * 0.5 + 0.5;
         let r = (8.0 + breathe * 0.6) * scale;
         let aa = 0.75 * scale;
@@ -570,12 +572,16 @@ impl Painter {
         let wave = (ripple >= 0.0 && have_bg).then(|| {
             let p = ripple;
             let e = 1.0 - (1.0 - p).powi(3); // ease-out cubic
-            let radius = r + (3.0 + e * 16.0) * scale; // travels ~16 px
-            let width = (5.5 + 3.5 * p) * scale; // full-bodied, spreads as it travels
-            let amp = (1.0 - p).powf(1.4); // fades out
+            // Born just outside the dot so it's visible from the first frame.
+            let radius = r + (5.0 + e * 15.0) * scale; // travels ~15 px
+            let width = (5.0 + 3.5 * p) * scale; // full-bodied, spreads as it travels
+            let attack = (p / 0.15).min(1.0); // fade in over ~90 ms
+            let attack = attack * attack * (3.0 - 2.0 * attack);
+            let amp = attack * (1.0 - p).powf(1.4);
             (radius, width, amp)
         });
-        let flash = if ripple >= 0.0 { (1.0 - ripple / 0.3).max(0.0) * 0.3 } else { 0.0 };
+        // Smooth swell of the dot's brightness (rises and falls, no pop).
+        let flash = if (0.0..0.4).contains(&ripple) { (ripple / 0.4 * std::f32::consts::PI).sin() * 0.25 } else { 0.0 };
         let dot_alpha = 0.6 + flash;
 
         let out = unsafe { std::slice::from_raw_parts_mut(self.out.pixels, n * n) };
@@ -601,9 +607,10 @@ impl Painter {
 
         for y in 0..n {
             for x in 0..n {
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
+                let (px_x, px_y) = (x as f32 + 0.5, y as f32 + 0.5);
+                let (dx, dy) = (px_x - wx, px_y - wy);
                 let d = (dx * dx + dy * dy).sqrt().max(1e-4);
+                let dd = ((px_x - cx).powi(2) + (px_y - cy).powi(2)).sqrt();
 
                 // Refraction layer (premultiplied colour + alpha).
                 let (mut lb, mut lg, mut lr, mut la) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -630,7 +637,7 @@ impl Painter {
                 }
 
                 // Dot on top: crisp disc, premultiplied white.
-                let da = ((r - d) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * dot_alpha.min(1.0);
+                let da = ((r - dd) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * dot_alpha.min(1.0);
                 let a = da + la * (1.0 - da);
                 let w = 255.0 * da;
                 let b = w + lb * (1.0 - da);
@@ -647,6 +654,7 @@ impl Painter {
     /// Debug: write the frame composited over the captured background as a BMP.
     fn dump_frame(&self, dir: &std::path::Path, no: u32) {
         let n = self.size as usize;
+
         let out = unsafe { std::slice::from_raw_parts(self.out.pixels, n * n) };
         let bg = &self.bg;
         let mut px = Vec::with_capacity(n * n * 4);
