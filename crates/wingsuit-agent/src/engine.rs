@@ -42,6 +42,39 @@ use crate::{audio as voice, helpers as win, log, prompt};
 /// Set while the agent waits for the user's answer: the next utterance counts
 /// as addressed to Wingsuit even without the wake phrase.
 static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Until when (ms since epoch) follow-up speech needs no wake phrase.
+static FOLLOW_UP_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A command is running (speech meanwhile is queued, not dropped).
+static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long after a command you can keep talking without "Hey Wingsuit".
+const FOLLOW_UP: Duration = Duration::from_secs(10);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn open_follow_up() {
+    FOLLOW_UP_UNTIL.store(now_ms() + FOLLOW_UP.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Speech is addressed to Wingsuit without the wake phrase right now.
+fn conversation_open() -> bool {
+    BUSY.load(std::sync::atomic::Ordering::SeqCst) || now_ms() < FOLLOW_UP_UNTIL.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// "stop", "cancel", "fermati"…: interrupt instead of queueing.
+fn is_stop(text: &str) -> bool {
+    let t: String = text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().to_lowercase();
+    let t = t.trim();
+    // Only a short utterance is a stop ("stop", "no no stop", "wait, stop");
+    // "stop the music and open Spotify" is an instruction.
+    if t.split_whitespace().count() > 3 {
+        return false;
+    }
+    ["stop", "cancel", "wait", "hold on", "never mind", "nevermind", "fermati", "ferma", "basta", "aspetta", "annulla"]
+        .iter()
+        .any(|s| t == *s || t.starts_with(&format!("{s} ")) || t.ends_with(&format!(" {s}")) || t.contains(&format!(" {s} ")))
+}
 
 /// Turns multi-line tool-call XML into one action line:
 /// `<invoke name="wait">` / `<parameter name="ms">2000</parameter>` / `</invoke>`
@@ -195,7 +228,7 @@ struct Engine<'a> {
 impl<'a> Engine<'a> {
     async fn start(agent: &'a AgentArgs, target: &'a Target) -> Result<Engine<'a>> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
-        let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 16_000).await?;
+        let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 12_000).await?;
         let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{SESSION_RULES}", prompt::SMART), Some(agent.smart_effort.clone()), 60_000).await?;
         let backend = Backend::new()?;
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
@@ -218,16 +251,26 @@ impl<'a> Engine<'a> {
     }
 
     /// Carry out one instruction. `voice` lets the user interrupt by talking.
-    async fn command(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
+    async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
+        BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+        let r = self.command_inner(text, t0, voice).await;
+        BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Keep the conversation open for a follow-up without the wake phrase.
+        open_follow_up();
+        r
+    }
+
+    async fn command_inner(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         wingsuit_windows::stop::reset();
         emit(AgentEvent::Working(text.to_string()));
         let mut window = win::pick_window(&self.backend, self.target)?;
+        // One scan of the open windows per command (it costs ~100-300 ms).
+        let open_windows = self.backend.top_level_windows().unwrap_or_default();
         // "Open a new Chrome tab" while another app is in front: go to Chrome first.
         if self.target.window.is_none() {
             let current = window.get_name().unwrap_or_default();
-            if let Ok(wins) = self.backend.top_level_windows()
-                && let Some(w) = win::mentioned_window(text, &current, &wins)
+            if let Some(w) = win::mentioned_window(text, &current, &open_windows)
                 && self.backend.activate(&w).is_ok()
             {
                 log!("[end+{:>4} ms] switched to \"{}\" (named in the instruction)", ms(Instant::now()), w.get_name().unwrap_or_default());
@@ -237,6 +280,7 @@ impl<'a> Engine<'a> {
         }
         let mut snap = self.backend.snapshot(&window)?;
         let mut watcher = Watcher::start(&window).ok();
+        log!("[end+{:>4} ms]   ready to plan (window scan + snapshot of {} elements)", ms(Instant::now()), snap.snapshot.node_count);
 
         // 1. Reflex layer.
         if !self.agent.no_reflex
@@ -340,7 +384,13 @@ impl<'a> Engine<'a> {
                 let mut m = String::new();
                 if first_for_brain {
                     m.push_str(&format!("Instruction: {text}\n"));
-                    let others: Vec<String> = self.backend.window_titles().into_iter().filter(|t| t != &snap.snapshot.window_title).take(15).collect();
+                    let me = std::process::id();
+                    let others: Vec<String> = open_windows
+                        .iter()
+                        .filter(|(t, el)| t != &snap.snapshot.window_title && el.get_process_id().unwrap_or(me) != me && !t.is_empty())
+                        .map(|(t, _)| t.clone())
+                        .take(15)
+                        .collect();
                     m.push_str(&format!(
                         "You are in the window \"{}\". Other open windows: {}. To use another app: switch_to \"<window title>\" or open_app <app name>.\n",
                         snap.snapshot.window_title,
@@ -403,11 +453,19 @@ impl<'a> Engine<'a> {
                     Some((vrx, stash)) => tokio::select! {
                         c = rx.recv() => c,
                         Some(v) = vrx.recv() => {
-                            if matches!(v, Voice::SpeechStart) {
-                                log!("[end+{:>4} ms]   you started talking: interrupting", ms(Instant::now()));
+                            // Talking while it works queues the next instruction;
+                            // only "stop"/"cancel"/"fermati" (or Esc) interrupts.
+                            if let Voice::Final { text, .. } = &v
+                                && is_stop(text)
+                            {
+                                log!("[end+{:>4} ms]   \"{text}\": stopping", ms(Instant::now()));
                                 interrupted = true;
                                 let brain = if smart { &self.smart } else { &self.fast };
                                 brain.interrupter.interrupt().await;
+                                continue;
+                            }
+                            if let Voice::Final { text, .. } = &v {
+                                log!("[end+{:>4} ms]   queued: \"{text}\"", ms(Instant::now()));
                             }
                             stash.push_back(v);
                             continue;
@@ -781,6 +839,14 @@ async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, 
 /// The window's biggest content area has nothing the tree can describe: a
 /// childless Document/Pane/Custom covering at least a third of the window.
 fn blank_main_area(s: &Snapshot) -> bool {
+    // An app with plenty of named controls (Calculator: ~40 buttons) is not
+    // custom-drawn even if some pane is empty.
+    fn named_controls(n: &wingsuit_core::UiNode) -> usize {
+        usize::from((n.actionable || n.editable) && !n.name.trim().is_empty()) + n.children.iter().map(named_controls).sum::<usize>()
+    }
+    if named_controls(&s.root) >= 12 {
+        return false;
+    }
     let area = |r: &Rect| ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
     let total = area(&s.root.rect).max(1);
     fn walk(n: &wingsuit_core::UiNode, total: i64, area: &dyn Fn(&Rect) -> i64) -> bool {
@@ -836,7 +902,9 @@ pub async fn live_until(
     let wake_word = activation.wake_word && files.is_empty();
     // With the wake word the mic is always analysed (voice activity
     // detection); otherwise only while push-to-talk is held.
-    let mut pipeline = if wake_word { voice::pipeline(Mode::Vad, 400, 600)? } else { voice::pipeline(Mode::PushToTalk, 400, 300)? };
+    // Wake mode: partials every 250 ms so "Hey Wingsuit" is caught quickly, and
+    // 500 ms of silence ends a sentence.
+    let mut pipeline = if wake_word { voice::pipeline(Mode::Vad, 250, 500)? } else { voice::pipeline(Mode::PushToTalk, 400, 300)? };
     std::thread::Builder::new().name("wingsuit-voice".into()).spawn(move || {
         let send = |v: Voice| {
             let _ = voice_tx.send(v);
@@ -920,13 +988,17 @@ pub async fn live_until(
             if !wake_word {
                 continue;
             }
+            // Follow-up window / command running: no wake phrase needed.
+            if conversation_open() && awaiting_until.is_none() {
+                awaiting_until = Some(Instant::now() + Duration::from_secs(2));
+            }
             if EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst) && awaiting_until.is_none() {
                 // The agent asked something: the next utterance is the answer.
                 awaiting_until = Some(Instant::now() + Duration::from_secs(60));
             }
-            if awaiting_until.is_some_and(|t| Instant::now() > t) {
+            if awaiting_until.is_some_and(|t| Instant::now() > t) && !conversation_open() {
                 awaiting_until = None;
-                emit(AgentEvent::Finished { finished: false, stopped: false });
+                emit(AgentEvent::FollowUpEnded);
             }
             for e in pipeline.push(&chunk) {
                 match e {
@@ -960,6 +1032,7 @@ pub async fn live_until(
                             if command.trim().is_empty() {
                                 // "Hey Wingsuit" alone: listen for the command next.
                                 awaiting_until = Some(Instant::now() + Duration::from_secs(8));
+                                open_follow_up();
                             } else {
                                 awaiting_until = None;
                                 send(Voice::Final { text: command, speech_end });
@@ -1049,7 +1122,17 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::XmlLines;
+    use super::{XmlLines, is_stop};
+
+    #[test]
+    fn stop_words_interrupt_everything_else_queues() {
+        assert!(is_stop("Stop."));
+        assert!(is_stop("wait"));
+        assert!(is_stop("Fermati!"));
+        assert!(is_stop("no no stop"));
+        assert!(!is_stop("open a new tab"));
+        assert!(!is_stop("stop the music player app and open spotify"));
+    }
 
     #[test]
     fn multi_line_tool_xml_becomes_one_action() {

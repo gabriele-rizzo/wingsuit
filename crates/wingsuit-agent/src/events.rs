@@ -30,6 +30,8 @@ pub enum AgentEvent {
     Log(String),
     /// Wake word detected.
     Woke,
+    /// The follow-up window closed: the wake phrase is needed again.
+    FollowUpEnded,
 }
 
 static SINK: OnceLock<Mutex<Option<UnboundedSender<AgentEvent>>>> = OnceLock::new();

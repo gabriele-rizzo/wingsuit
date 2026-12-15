@@ -182,7 +182,12 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                     AgentEvent::Finished { .. } => {
                         s.state = State::Idle;
                         s.question = None;
-                        off_at = Some(Instant::now() + Duration::from_millis(350));
+                        // Faint glow while follow-ups need no wake phrase (~10 s).
+                        off_at = Some(Instant::now() + Duration::from_secs(10));
+                        Some(GlowMode::Ready)
+                    }
+                    AgentEvent::FollowUpEnded => {
+                        off_at = Some(Instant::now());
                         None
                     }
                     AgentEvent::Log(line) => {
@@ -196,7 +201,9 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                 }
                 drop(s);
                 if let (Some(g), Some(m)) = (&glow, glow_mode) {
-                    off_at = None;
+                    if m != GlowMode::Ready {
+                        off_at = None;
+                    }
                     g.set(m);
                 }
             }

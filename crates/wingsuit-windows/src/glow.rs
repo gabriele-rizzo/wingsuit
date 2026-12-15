@@ -32,6 +32,8 @@ pub enum GlowMode {
     Listening,
     /// Wingsuit is acting: a faster shimmer running around the edges.
     Working,
+    /// Still listening for a follow-up: a faint, slow glow.
+    Ready,
 }
 
 /// Handle to the glow thread.
@@ -278,9 +280,17 @@ impl Painter {
             let now = Instant::now();
             let dt = now.duration_since(prev).as_secs_f32().min(0.05);
             prev = now;
-            let target_alpha = if mode == GlowMode::Off { 0.0 } else { 1.0 };
+            let target_alpha = match mode {
+                GlowMode::Off => 0.0,
+                GlowMode::Ready => 0.4,
+                _ => 1.0,
+            };
             let speed = if mode == GlowMode::Off { 2.2 } else { 5.0 };
-            alpha += (target_alpha - alpha).signum() * (dt * speed).min((target_alpha - alpha).abs());
+            // Ease (not linear) so Listening <-> Working <-> Ready blend smoothly.
+            alpha += (target_alpha - alpha) * (1.0 - (-dt * speed * 1.6).exp());
+            if (target_alpha - alpha).abs() < 0.004 {
+                alpha = target_alpha;
+            }
             let target_energy = if mode == GlowMode::Working { 1.0 } else { 0.0 };
             energy += (target_energy - energy) * (1.0 - (-dt * 3.0).exp());
 
