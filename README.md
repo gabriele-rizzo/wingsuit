@@ -91,6 +91,30 @@ Measured on Windows 11 with `haiku`: first action 1.1-1.4 s after the command,
 Speech never leaves the machine. Parakeet v3 covers 25 European languages
 including Italian.
 
+## Eval
+
+`wingsuit eval` runs a fixed suite of everyday tasks
+([`evals/tasks.toml`](evals/tasks.toml): Calculator, Notepad, File Explorer,
+Settings, Edge, one cross-app task) through the same engine as `live`, checks
+the screen afterwards and prints pass/fail, time to first action, total time,
+steps, tokens and cost per task. Results are written to
+`evals/results/<time>.json` after every task.
+
+```powershell
+wingsuit eval --list                       # the tasks
+wingsuit eval                              # typed: times start when the instruction is given
+wingsuit eval --voice                      # spoken (Windows' voice if no recording): the spike number
+wingsuit eval --runs 3 --label baseline    # medians over 3 runs
+wingsuit eval --compare evals\results\<baseline>.json
+wingsuit eval --only calc,notepad --tag fast
+wingsuit eval --memory fresh --runs 2      # what app memory buys on the second run
+```
+
+It drives real apps: it opens new Notepad and Edge tabs and resets Calculator,
+but saves, deletes and changes nothing else. Don't touch the mouse while it
+runs; Esc stops the current task. Memory is off by default so runs are
+comparable, and confirmations or questions count as failures (nobody answers).
+
 ## Desktop app
 
 `wingsuit-app` (GPUI + gpui-component, dark UI):

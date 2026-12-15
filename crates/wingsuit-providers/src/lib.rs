@@ -58,6 +58,22 @@ impl Usage {
         self.input + self.cache_read + self.cache_write
     }
 
+    /// What was used after `earlier` (a previous reading of a running total).
+    pub fn since(&self, earlier: &Usage) -> Usage {
+        Usage {
+            input: self.input.saturating_sub(earlier.input),
+            output: self.output.saturating_sub(earlier.output),
+            thinking: self.thinking.saturating_sub(earlier.thinking),
+            cache_read: self.cache_read.saturating_sub(earlier.cache_read),
+            cache_write: self.cache_write.saturating_sub(earlier.cache_write),
+            cost_usd: match (self.cost_usd, earlier.cost_usd) {
+                (Some(now), before) => Some((now - before.unwrap_or(0.0)).max(0.0)),
+                (None, _) => None,
+            },
+            plan: self.plan.clone(),
+        }
+    }
+
     pub fn add(&mut self, other: &Usage) {
         self.input += other.input;
         self.output += other.output;

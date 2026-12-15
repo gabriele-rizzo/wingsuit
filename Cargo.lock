@@ -9245,8 +9245,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "serde",
+ "serde_json",
  "sherpa-onnx",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
  "uiautomation",
  "wingsuit-core",
  "wingsuit-providers",

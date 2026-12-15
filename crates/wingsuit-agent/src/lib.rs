@@ -6,6 +6,7 @@
 //! - [`config`]: settings (target window, models, activation).
 
 pub mod config;
+pub mod eval;
 pub mod events;
 pub mod memory;
 pub mod prompt;

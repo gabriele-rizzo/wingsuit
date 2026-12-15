@@ -39,6 +39,29 @@ use crate::config::{Activation, AgentConfig as AgentArgs, Target};
 use crate::events::{AgentEvent, emit};
 use crate::{audio as voice, helpers as win, log, prompt};
 
+/// How one command went, for the eval harness (and anyone else who wants numbers).
+#[derive(Debug, Clone, Default)]
+pub struct CommandReport {
+    /// What carried it out: "reflex", "launch" (open an app, no model),
+    /// "replay" (app memory, no model), "fast" or "smart".
+    pub path: &'static str,
+    /// From `t0` (end of speech, or when the typed instruction was given).
+    pub first_action_ms: Option<u64>,
+    pub total_ms: u64,
+    pub fast_steps: usize,
+    pub smart_steps: usize,
+    pub finished: bool,
+    pub stopped: bool,
+    /// The command halted waiting for the user (confirmation or question)
+    /// and nobody could answer (non-interactive run).
+    pub blocked: Option<String>,
+    pub outcome: String,
+    /// Tokens and cost of this command only.
+    pub usage: Usage,
+    /// What was done, one line per step.
+    pub steps: Vec<String>,
+}
+
 /// Set while the agent waits for the user's answer: the next utterance counts
 /// as addressed to Wingsuit even without the wake phrase.
 static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -120,7 +143,7 @@ impl XmlLines {
 /// Marker for "no chunk, just woke up to check the stop button".
 const TICK: &str = "\u{0}";
 
-enum Voice {
+pub(crate) enum Voice {
     SpeechStart,
     Partial(String),
     Final { text: String, speech_end: Instant },
@@ -244,11 +267,12 @@ impl Brain {
     }
 }
 
-struct Engine<'a> {
+pub(crate) struct Engine<'a> {
     agent: &'a AgentArgs,
-    target: &'a Target,
-    backend: Backend,
-    overlay: Option<wingsuit_windows::overlay::Overlay>,
+    /// Which window commands start in (the eval changes it per task).
+    pub(crate) target: Target,
+    pub(crate) backend: Backend,
+    pub(crate) overlay: Option<wingsuit_windows::overlay::Overlay>,
     fast: Brain,
     smart: Brain,
     total: Usage,
@@ -256,10 +280,17 @@ struct Engine<'a> {
     /// Recent commands and how they ended, recapped for the smart brain (its
     /// session starts fresh for every command).
     recent: VecDeque<String>,
+    /// Someone can answer confirmations and questions (false in the eval:
+    /// the command stops instead of waiting).
+    interactive: bool,
 }
 
 impl<'a> Engine<'a> {
     async fn start(agent: &'a AgentArgs, target: &'a Target) -> Result<Engine<'a>> {
+        Self::start_with(agent, target, crate::memory::Memory::default(), true).await
+    }
+
+    pub(crate) async fn start_with(agent: &'a AgentArgs, target: &'a Target, memory: crate::memory::Memory, interactive: bool) -> Result<Engine<'a>> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
         let fast = Brain::start("fast", fast_model, format!("{}{SESSION_RULES}", prompt::SYSTEM), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await?;
         // The smart brain starts fresh for every command (old screenshots would
@@ -270,12 +301,24 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { wingsuit_windows::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         wingsuit_windows::stop::watch_keys();
-        Ok(Self { agent, target, backend, overlay, fast, smart, total: Usage::default(), memory: crate::memory::Memory::default(), recent: VecDeque::new() })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, total: Usage::default(), memory, recent: VecDeque::new(), interactive })
+    }
+
+    pub(crate) fn total_usage(&self) -> &Usage {
+        &self.total
+    }
+
+    /// Forget the conversation: fresh sessions for both brains and no recap
+    /// of earlier commands (so eval tasks don't influence each other).
+    pub(crate) async fn reset_conversation(&mut self) {
+        self.recent.clear();
+        self.fast.maybe_rotate(true).await;
+        self.smart.maybe_rotate(true).await;
     }
 
     /// Run remembered steps by element name, waiting (up to ~2.5 s each) for
     /// each element to appear. Pixel steps and risky clicks aren't replayed.
-    fn replay(&self, steps: &[String], window: &mut uiautomation::UIElement, t0: Instant) -> std::result::Result<(), String> {
+    fn replay(&self, steps: &[String], window: &mut uiautomation::UIElement, t0: Instant, first_action: &mut Option<Instant>) -> std::result::Result<(), String> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         let actions: Vec<Action> = steps
             .iter()
@@ -318,6 +361,7 @@ impl<'a> Engine<'a> {
                         if let Some(n) = target.and_then(|i| snap.snapshot.find(i)) {
                             self.look(n.rect);
                         }
+                        first_action.get_or_insert(Instant::now());
                         self.backend.execute(&snap, &action, target).map_err(|e| e.to_string())?;
                         log!("[end+{:>4} ms]   > {} (from memory)", ms(Instant::now()), short_action(&action));
                         emit(AgentEvent::Acting(short_action(&action)));
@@ -359,7 +403,7 @@ impl<'a> Engine<'a> {
     }
 
     /// Carry out one instruction. `voice` lets the user interrupt by talking.
-    async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
+    pub(crate) async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<CommandReport> {
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = self.command_inner(text, t0, voice).await;
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -368,11 +412,22 @@ impl<'a> Engine<'a> {
         r
     }
 
-    async fn command_inner(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<()> {
+    async fn command_inner(&mut self, text: &str, t0: Instant, mut voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<CommandReport> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
+        let usage_before = self.total.clone();
+        let report = |path: &'static str, first: Option<Instant>, finished: bool, outcome: &str, usage: Usage, steps: Vec<String>| CommandReport {
+            path,
+            first_action_ms: first.map(|t| t.saturating_duration_since(t0).as_millis() as u64),
+            total_ms: t0.elapsed().as_millis() as u64,
+            finished,
+            outcome: outcome.to_string(),
+            usage,
+            steps,
+            ..Default::default()
+        };
         wingsuit_windows::stop::reset();
         emit(AgentEvent::Working(text.to_string()));
-        let mut window = win::pick_window(&self.backend, self.target)?;
+        let mut window = win::pick_window(&self.backend, &self.target)?;
         // One scan of the open windows per command (it costs ~100-300 ms).
         let open_windows = self.backend.top_level_windows().unwrap_or_default();
         // "Open a new Chrome tab" while another app is in front: go to Chrome first.
@@ -397,20 +452,24 @@ impl<'a> Engine<'a> {
             && let Some(plan) = wingsuit_core::reflex::plan(text, &snap.snapshot)
         {
             log!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
+            let mut first = None;
+            let mut ok = true;
             for a in &plan.actions {
                 let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
                 if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
                     self.look(n.rect);
                 }
+                first.get_or_insert(Instant::now());
                 if !self.agent.dry_run
                     && let Err(e) = self.backend.execute(&snap, a, id)
                 {
+                    ok = false;
                     log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
                 }
             }
             log!("[end+{:>4} ms] done (0 tokens)", ms(Instant::now()));
             emit(AgentEvent::Finished { finished: true, stopped: false });
-            return Ok(());
+            return Ok(report("reflex", first, ok, if ok { "done" } else { "an action failed" }, Usage::default(), vec![plan.summary.clone()]));
         }
 
         // 1b. "Open Chrome": launch the app directly, no model.
@@ -420,6 +479,7 @@ impl<'a> Engine<'a> {
         {
             match self.backend.open_app(&name) {
                 Ok((app, w)) => {
+                    let opened = Instant::now();
                     log!("[end+{:>4} ms] reflex: opened {app} (no model)", ms(Instant::now()));
                     emit(AgentEvent::Acting(format!("opened {app}")));
                     if let Ok(s) = self.backend.snapshot(&w)
@@ -428,7 +488,7 @@ impl<'a> Engine<'a> {
                         self.look(r);
                     }
                     emit(AgentEvent::Finished { finished: true, stopped: false });
-                    return Ok(());
+                    return Ok(report("launch", Some(opened), true, "done", Usage::default(), vec![format!("open_app {app}")]));
                 }
                 Err(e) => log!("[end+{:>4} ms] couldn't open {name}: {e:#}", ms(Instant::now())),
             }
@@ -439,11 +499,12 @@ impl<'a> Engine<'a> {
             && !self.agent.dry_run
             && let Some(steps) = self.memory.replayable(&app, text)
         {
-            match self.replay(&steps, &mut window, t0) {
+            let mut first = None;
+            match self.replay(&steps, &mut window, t0, &mut first) {
                 Ok(()) => {
                     log!("[end+{:>4} ms] replayed from memory ({} steps, no model)", ms(Instant::now()), steps.len());
                     emit(AgentEvent::Finished { finished: true, stopped: false });
-                    return Ok(());
+                    return Ok(report("replay", first, true, "done", Usage::default(), steps));
                 }
                 Err(e) => {
                     log!("[end+{:>4} ms] replay didn't fit ({e}); asking the model", ms(Instant::now()));
@@ -489,6 +550,7 @@ impl<'a> Engine<'a> {
         let mut step_log: Vec<String> = Vec::new();
 
         let mut stopped = false;
+        let mut blocked: Option<String> = None;
         // Did the last fast step get anything done?
         let mut fast_progress = true;
         loop {
@@ -768,7 +830,12 @@ impl<'a> Engine<'a> {
             if let Some((action, id, reason)) = pending_confirm.take() {
                 log!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
                 emit(AgentEvent::Confirm(reason.clone()));
-                let answer = listen_answer(&mut voice, Duration::from_secs(30)).await;
+                let answer = if self.interactive {
+                    listen_answer(&mut voice, Duration::from_secs(30)).await
+                } else {
+                    blocked = Some(format!("confirmation: {reason}"));
+                    None
+                };
                 if answer.as_deref().is_some_and(wingsuit_core::safety::is_yes) {
                     log!("  confirmed");
                     match self.backend.execute_with(&snap, &action, id, frame.as_ref()) {
@@ -810,7 +877,13 @@ impl<'a> Engine<'a> {
                 log!("\nwingsuit asks: {q}");
                 emit(AgentEvent::Asking(q.clone()));
                 log!("  (answer by voice: hold Right Ctrl; or type it)");
-                match listen_answer(&mut voice, Duration::from_secs(60)).await {
+                let answer = if self.interactive {
+                    listen_answer(&mut voice, Duration::from_secs(60)).await
+                } else {
+                    blocked = Some(format!("question: {q}"));
+                    None
+                };
+                match answer {
                     Some(a) => {
                         log!("  you answered: {a}");
                         step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\""));
@@ -896,7 +969,12 @@ impl<'a> Engine<'a> {
             log!("    {p}");
         }
         emit(AgentEvent::Finished { finished, stopped });
-        Ok(())
+        let mut r = report(if smart_steps > 0 { "smart" } else { "fast" }, first_action, finished, &outcome, self.total.since(&usage_before), history);
+        r.fast_steps = fast_steps;
+        r.smart_steps = smart_steps;
+        r.stopped = stopped;
+        r.blocked = blocked;
+        Ok(r)
     }
 
     fn handle_line(&self, line: &str, snap: &wingsuit_windows::WindowSnapshot, frame: Option<&Frame>, t0: Instant, st: &mut StepState<'_>) {

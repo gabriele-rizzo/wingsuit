@@ -65,6 +65,9 @@ impl ClaudeAgent {
         if !self.prompt_caching {
             cmd.env("DISABLE_PROMPT_CACHING", "1");
         }
+        // No console window when started from the desktop app.
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
         cmd.current_dir(&cwd)
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
             .arg("--include-partial-messages")
@@ -78,8 +81,6 @@ impl ClaudeAgent {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-        // No console window when started from the desktop app.
-        .creation_flags(0x0800_0000)
             .spawn()
             .with_context(|| format!("starting {} (is Claude Code installed and on PATH?)", self.binary.display()))
     }

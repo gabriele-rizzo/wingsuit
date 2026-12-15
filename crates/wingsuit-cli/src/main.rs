@@ -4,6 +4,9 @@
 //! `wingsuit do "<instruction>"` runs the agent loop and prints a timeline:
 //! snapshot time, time to first token, time to first action, total.
 
+// Only the Windows backend exists so far: elsewhere the CLI is a stub.
+#![cfg_attr(not(windows), allow(unused))]
+
 use wingsuit_agent::prompt;
 
 use std::time::Instant;
@@ -109,6 +112,48 @@ enum Command {
         instruction: String,
         #[command(flatten)]
         target: Target,
+        #[command(flatten)]
+        agent: AgentArgs,
+    },
+    /// Run the task suite (evals/tasks.toml) through the engine: pass/fail
+    /// checked on screen, time to first action, steps, tokens and cost.
+    /// Results go to evals/results/<time>.json.
+    Eval {
+        /// Task file (default: the built-in suite).
+        #[arg(long)]
+        tasks: Option<std::path::PathBuf>,
+        /// Only tasks whose id contains one of these (comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Only tasks with one of these tags (comma-separated: reflex, fast, smart, web…).
+        #[arg(long, value_delimiter = ',')]
+        tag: Vec<String>,
+        /// Runs per task (medians are taken over them).
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        /// Speak each instruction through speech-to-text (recordings, or
+        /// Windows' voice when missing): times start at the end of speech.
+        #[arg(long)]
+        voice: bool,
+        /// App memory: off (comparable runs), fresh (empty, discarded after),
+        /// user (your real memory; the eval adds to it).
+        #[arg(long, value_enum, default_value_t = EvalMemory::Off)]
+        memory: EvalMemory,
+        /// One conversation across all tasks (default: fresh per task).
+        #[arg(long)]
+        keep_session: bool,
+        /// Compare with an earlier results file.
+        #[arg(long)]
+        compare: Option<std::path::PathBuf>,
+        /// Name for this run (added to the file name), e.g. "before-thinking-cap".
+        #[arg(long)]
+        label: Option<String>,
+        /// Where results go.
+        #[arg(long, default_value = "evals/results")]
+        out: std::path::PathBuf,
+        /// List the tasks and exit.
+        #[arg(long)]
+        list: bool,
         #[command(flatten)]
         agent: AgentArgs,
     },
@@ -229,6 +274,13 @@ impl AgentArgs {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum EvalMemory {
+    Off,
+    Fresh,
+    User,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum ProviderKind {
     /// Your installed Claude Code, signed in with your Claude subscription.
     ClaudeAgent,
@@ -324,6 +376,30 @@ async fn main() -> Result<()> {
                 let activation = wingsuit_agent::Activation { prime: !no_prime, ..Default::default() };
                 wingsuit_agent::engine::live(files, &activation, &target.agent(), &agent.config()).await
             }
+        }
+        Command::Eval { tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent } => {
+            if !matches!(agent.provider, ProviderKind::ClaudeAgent) {
+                anyhow::bail!("eval runs the live engine, which uses the claude-agent backend (your Claude subscription)");
+            }
+            use wingsuit_agent::eval::{EvalOptions, MemoryMode};
+            let opts = EvalOptions {
+                tasks_file: tasks,
+                only,
+                tags: tag,
+                runs,
+                voice,
+                memory: match memory {
+                    EvalMemory::Off => MemoryMode::Off,
+                    EvalMemory::Fresh => MemoryMode::Fresh,
+                    EvalMemory::User => MemoryMode::User,
+                },
+                keep_session,
+                out_dir: out,
+                compare,
+                label,
+                list,
+            };
+            wingsuit_agent::eval::run(&opts, &agent.config()).await.map(|_| ())
         }
         Command::Listen { file, ptt, partial_ms, silence_ms, seconds } => {
             voice::listen(file, ptt, partial_ms, silence_ms, seconds)

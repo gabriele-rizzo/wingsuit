@@ -1,0 +1,384 @@
+//! The eval runner: prepares each task's window, runs the instruction
+//! through the engine, then checks the screen.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use wingsuit_core::ui::RenderOptions;
+use wingsuit_voice::{Mode, Pipeline, VoiceEvent};
+use wingsuit_windows::Backend;
+
+use super::{EvalFile, Meta, RunResult, Suite, Task, render_compare, render_summary, summarize, utc_string};
+use crate::config::{AgentConfig, Target};
+use crate::engine::{CommandReport, Engine};
+use crate::helpers::norm;
+use crate::{audio, log};
+
+/// Which app memory the engine uses during the eval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// No memory: every run starts from zero (default; comparable runs).
+    Off,
+    /// A fresh, empty memory for this eval, discarded afterwards: shows
+    /// what memory buys on repeated runs (`--runs 2+`).
+    Fresh,
+    /// Your real memory (%APPDATA%\wingsuit\memory). The eval will add to it.
+    User,
+}
+
+pub struct EvalOptions {
+    pub tasks_file: Option<PathBuf>,
+    pub only: Vec<String>,
+    pub tags: Vec<String>,
+    pub runs: usize,
+    pub voice: bool,
+    pub memory: MemoryMode,
+    /// Keep one conversation across tasks (default: fresh per task).
+    pub keep_session: bool,
+    pub out_dir: PathBuf,
+    pub compare: Option<PathBuf>,
+    pub label: Option<String>,
+    pub list: bool,
+}
+
+/// Run the suite; returns the results file.
+pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathBuf>> {
+    let text = match &opts.tasks_file {
+        Some(p) => std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?,
+        None => super::DEFAULT_SUITE.to_string(),
+    };
+    let mut suite = Suite::parse(&text)?;
+    suite.filter(&opts.only, &opts.tags);
+    if suite.tasks.is_empty() {
+        anyhow::bail!("no tasks match --only/--tag");
+    }
+    if opts.list {
+        for t in &suite.tasks {
+            println!("{:<22} [{}] {}  (in {})", t.id, t.tags.join(","), t.instruction, t.app.as_deref().unwrap_or("foreground"));
+        }
+        return Ok(None);
+    }
+    let baseline = match &opts.compare {
+        Some(p) => Some(serde_json::from_str::<EvalFile>(&std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?).context("reading the baseline results")?),
+        None => None,
+    };
+
+    let mut agent = agent.clone();
+    agent.memory = opts.memory != MemoryMode::Off;
+    let scratch_memory = std::env::temp_dir().join(format!("wingsuit-eval-memory-{}", std::process::id()));
+    let memory = match opts.memory {
+        MemoryMode::Fresh => {
+            let _ = std::fs::remove_dir_all(&scratch_memory);
+            crate::memory::Memory::at(scratch_memory.clone())
+        }
+        _ => crate::memory::Memory::default(),
+    };
+    let mode = if opts.voice { "voice" } else { "typed" };
+    let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut file = EvalFile {
+        meta: Meta {
+            started: format!("{} UTC", utc_string(unix)),
+            label: opts.label.clone(),
+            commit: git_commit(),
+            fast_model: agent.model.clone().unwrap_or_else(|| "haiku".into()),
+            smart_model: agent.smart_model.clone(),
+            effort: agent.effort.clone(),
+            smart_effort: agent.smart_effort.clone(),
+            mode: mode.into(),
+            runs_per_task: opts.runs.max(1),
+            memory: format!("{:?}", opts.memory).to_lowercase(),
+            plan: None,
+        },
+        ..Default::default()
+    };
+    std::fs::create_dir_all(&opts.out_dir).with_context(|| format!("creating {}", opts.out_dir.display()))?;
+    let stamp = utc_string(unix).replace([' ', ':'], "-");
+    let out = opts.out_dir.join(match &opts.label {
+        Some(l) => format!("{stamp}-{}.json", l.replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")),
+        None => format!("{stamp}.json"),
+    });
+
+    // Voice: speech-to-text on recordings (synthesized with Windows' own voice when missing).
+    let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300)?) } else { None };
+    let audio_dir = opts.out_dir.parent().unwrap_or(Path::new(".")).join("audio");
+
+    let total_runs = suite.tasks.len() * opts.runs.max(1);
+    eprintln!(
+        "wingsuit eval: {} tasks x {} = {total_runs} runs, {mode} mode, fast {} / smart {}, memory {}",
+        suite.tasks.len(),
+        opts.runs.max(1),
+        file.meta.fast_model,
+        file.meta.smart_model,
+        file.meta.memory
+    );
+    eprintln!("This drives real apps on this PC (Calculator, Notepad, File Explorer, Settings, Edge). Don't touch the mouse; Esc stops the current task.\n");
+
+    let start_target = Target::default();
+    let mut engine = Engine::start_with(&agent, &start_target, memory, false).await?;
+    let mut n = 0usize;
+    for round in 1..=opts.runs.max(1) {
+        for task in &suite.tasks {
+            n += 1;
+            eprintln!("── [{n}/{total_runs}] {} (run {round}): \"{}\"", task.id, task.instruction);
+            let r = run_task(&mut engine, task, round, opts, pipeline.as_mut(), &audio_dir).await;
+            let line = if let Some(s) = &r.skipped {
+                format!("   SKIPPED: {s}")
+            } else if r.passed {
+                format!("   PASS  {} | first {} ms | total {} ms", r.path, r.first_action_ms.map(|v| v.to_string()).unwrap_or("-".into()), r.total_ms)
+            } else {
+                format!("   FAIL  {} | {}", r.path, super::failure_reason(&r))
+            };
+            eprintln!("{line}\n");
+            file.results.push(r);
+            // Write after every task so an interrupted eval keeps its data.
+            file.summary = summarize(&file.results, mode);
+            std::fs::write(&out, serde_json::to_string_pretty(&file)?).with_context(|| format!("writing {}", out.display()))?;
+        }
+    }
+    file.meta.plan = engine_plan(&engine);
+    file.summary = summarize(&file.results, mode);
+    std::fs::write(&out, serde_json::to_string_pretty(&file)?)?;
+    if let Some(o) = engine.overlay.take() {
+        o.idle();
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(engine);
+    if opts.memory == MemoryMode::Fresh {
+        let _ = std::fs::remove_dir_all(&scratch_memory);
+    }
+
+    println!("\n{}", render_summary(&file));
+    if let Some(b) = &baseline {
+        println!("{}", render_compare(b, &file));
+    }
+    println!("results: {}", out.display());
+    Ok(Some(out))
+}
+
+fn engine_plan(engine: &Engine<'_>) -> Option<String> {
+    engine.total_usage().plan.clone()
+}
+
+async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &EvalOptions, pipeline: Option<&mut Pipeline>, audio_dir: &Path) -> RunResult {
+    let mut r = RunResult { task: task.id.clone(), run: round, mode: if opts.voice { "voice" } else { "typed" }.into(), ..Default::default() };
+
+    // 1. The app, reset to a known state (not timed).
+    if let Err(e) = prepare(&engine.backend, task) {
+        r.skipped = Some(format!("{e:#}"));
+        return r;
+    }
+    engine.target = Target { window: task.app.clone(), delay: 0 };
+    if !opts.keep_session {
+        engine.reset_conversation().await;
+    }
+
+    // 2. The instruction, spoken or typed. The clock starts at the end of
+    // speech (voice) or now (typed).
+    let (text, t0) = match pipeline {
+        Some(p) => match transcribe(p, task, audio_dir) {
+            Ok((text, end)) => {
+                log!("   heard: \"{text}\"");
+                r.transcript = Some(text.clone());
+                (text, end)
+            }
+            Err(e) => {
+                r.skipped = Some(format!("audio: {e:#}"));
+                return r;
+            }
+        },
+        None => (task.instruction.clone(), Instant::now()),
+    };
+    if text.trim().is_empty() {
+        r.error = Some("speech-to-text heard nothing".into());
+        return r;
+    }
+
+    // 3. Run it, with a timeout that stops the command like Esc would.
+    let timeout = Duration::from_secs(task.timeout_s.max(5));
+    let report: Result<CommandReport> = {
+        let fut = engine.command(&text, t0, None);
+        tokio::pin!(fut);
+        tokio::select! {
+            res = &mut fut => res,
+            _ = tokio::time::sleep(timeout) => {
+                r.timed_out = true;
+                log!("   timed out after {} s: stopping", timeout.as_secs());
+                wingsuit_windows::stop::request();
+                match tokio::time::timeout(Duration::from_secs(20), &mut fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("didn't stop within 20 s of the timeout")),
+                }
+            }
+        }
+    };
+    let report = match report {
+        Ok(rep) => rep,
+        Err(e) => {
+            r.error = Some(format!("{e:#}"));
+            r.total_ms = t0.elapsed().as_millis() as u64;
+            CommandReport::default()
+        }
+    };
+    if r.error.is_none() {
+        r.path = report.path.to_string();
+        r.first_action_ms = report.first_action_ms;
+        r.total_ms = report.total_ms;
+        r.fast_steps = report.fast_steps;
+        r.smart_steps = report.smart_steps;
+        r.blocked = report.blocked.clone();
+        r.outcome = report.outcome.clone();
+        r.steps = report.steps.clone();
+        r.input_tokens = report.usage.total_input();
+        r.output_tokens = report.usage.output;
+        r.thinking_tokens = report.usage.thinking;
+        r.cost_usd = report.usage.cost_usd;
+    }
+
+    // 4. Check the screen (after a moment for the UI to settle).
+    std::thread::sleep(Duration::from_millis(500));
+    let (texts, screen) = visible(&engine.backend, task);
+    r.missing = task.check.iter().filter(|c| !texts.contains(&norm(c))).cloned().collect();
+    r.unexpected = task.check_absent.iter().filter(|c| texts.contains(&norm(c))).cloned().collect();
+    r.passed = r.error.is_none() && !r.timed_out && r.blocked.is_none() && r.missing.is_empty() && r.unexpected.is_empty();
+    if !r.passed {
+        r.screen = Some(screen.chars().take(6000).collect());
+    }
+    r
+}
+
+/// Find or launch the task's window, bring it forward, run the setup lines.
+fn prepare(backend: &Backend, task: &Task) -> Result<()> {
+    let Some(app) = &task.app else { return Ok(()) };
+    let window = match backend.find_window(app) {
+        Ok(w) => w,
+        Err(_) => {
+            let name = task.launch.as_deref().unwrap_or(app);
+            let (_, w) = backend.open_app(name).with_context(|| format!("no window \"{app}\" and couldn't launch \"{name}\""))?;
+            std::thread::sleep(Duration::from_millis(700));
+            w
+        }
+    };
+    backend.activate(&window).context("bringing the app to the front")?;
+    std::thread::sleep(Duration::from_millis(250));
+    let mut window = window;
+    for line in &task.setup {
+        let action = match wingsuit_core::parse_line(line) {
+            Some(Ok(a)) => a,
+            _ => anyhow::bail!("setup line \"{line}\" is not an action"),
+        };
+        if let Ok(fg) = backend.foreground_window()
+            && backend.same_process(&fg, &window)
+        {
+            window = fg;
+        }
+        let snap = backend.snapshot(&window).context("setup snapshot")?;
+        let id = match action.target() {
+            Some(t) => Some(snap.snapshot.resolve(t).map_err(|e| anyhow::anyhow!("setup \"{line}\": {e}"))?.id),
+            None => None,
+        };
+        backend.execute(&snap, &action, id).with_context(|| format!("setup \"{line}\""))?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Setup may have opened something (a new tab): let it build its UI.
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// Everything readable in the checked windows, normalized and joined: element
+/// names, field values and window titles. Plus a rendering for failure reports.
+fn visible(backend: &Backend, task: &Task) -> (String, String) {
+    let mut windows = Vec::new();
+    if let Some(title) = task.check_window.as_ref().or(task.app.as_ref())
+        && let Ok(w) = backend.find_window(title)
+    {
+        windows.push(w);
+    }
+    if let Ok(fg) = backend.foreground_window() {
+        windows.push(fg);
+    }
+    let mut texts = String::new();
+    let mut screen = String::new();
+    for w in &windows {
+        texts.push_str(&norm(&w.get_name().unwrap_or_default()));
+        texts.push('\n');
+        let Ok(snap) = backend.snapshot(w) else { continue };
+        let mut nodes = Vec::new();
+        collect(&snap.snapshot.root, &mut nodes);
+        for n in nodes {
+            texts.push_str(&norm(&n.name));
+            texts.push('\n');
+            if n.editable
+                && !n.secret
+                && let Some(v) = backend.element_value(&snap, n.id)
+            {
+                texts.push_str(&norm(&v));
+                texts.push('\n');
+            }
+        }
+        if screen.is_empty() {
+            screen = snap.snapshot.render(RenderOptions::default());
+        }
+    }
+    (texts, screen)
+}
+
+fn collect<'a>(n: &'a wingsuit_core::UiNode, out: &mut Vec<&'a wingsuit_core::UiNode>) {
+    out.push(n);
+    n.children.iter().for_each(|c| collect(c, out));
+}
+
+/// The task's recording through the speech pipeline in real time. Returns the
+/// transcript and the moment speech ended.
+fn transcribe(p: &mut Pipeline, task: &Task, audio_dir: &Path) -> Result<(String, Instant)> {
+    let path = match &task.wav {
+        Some(w) => PathBuf::from(w),
+        None => {
+            let path = audio_dir.join(format!("{}.wav", task.id));
+            if !path.exists() {
+                synthesize(&task.instruction, &path)?;
+            }
+            path
+        }
+    };
+    let (samples, end) = audio::load_wav(&path)?;
+    let mut text = String::new();
+    let speech_end = audio::play_file(p, &samples, end, true, &mut |e| {
+        if let VoiceEvent::Final { text: t, .. } = e {
+            text = t;
+        }
+    });
+    Ok((text, speech_end))
+}
+
+/// Speak `text` into a WAV with Windows' built-in voice (System.Speech).
+fn synthesize(text: &str, path: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let ps = format!(
+        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToWaveFile('{}'); $s.Speak('{}'); $s.Dispose()",
+        path.display().to_string().replace('\'', "''"),
+        text.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .creation_flags(wingsuit_windows::apps::CREATE_NO_WINDOW)
+        .output()
+        .context("running PowerShell to synthesize speech")?;
+    if !out.status.success() || !path.exists() {
+        anyhow::bail!("speech synthesis failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    log!("   synthesized {}", path.display());
+    Ok(())
+}
+
+fn git_commit() -> Option<String> {
+    let rev = std::process::Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().ok().filter(|o| o.status.success())?;
+    let mut s = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    if std::process::Command::new("git").args(["status", "--porcelain", "--untracked-files=no"]).output().is_ok_and(|o| !o.stdout.is_empty()) {
+        s.push_str("+dirty");
+    }
+    Some(s)
+}

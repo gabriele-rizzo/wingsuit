@@ -11,6 +11,8 @@ wingsuit-providers = { path = "../wingsuit-providers" }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 wingsuit-windows = { path = "../wingsuit-windows" }

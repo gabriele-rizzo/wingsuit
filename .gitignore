@@ -1,3 +1,5 @@
 /target
+/evals/results/
+/evals/audio/
 *.log
 .env

@@ -216,6 +216,9 @@ fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> R
     if let Some(e) = effort {
         cmd.args(["--effort", e]);
     }
+    // No console window when started from the desktop app.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
     let mut child = cmd
         .current_dir(&cwd)
         .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
@@ -228,8 +231,6 @@ fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> R
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        // No console window when started from the desktop app.
-        .creation_flags(0x0800_0000)
         .spawn()
         .with_context(|| format!("starting {} (is Claude Code installed and on PATH?)", binary.display()))?;
     let stdin = Arc::new(Mutex::new(child.stdin.take().context("claude stdin")?));

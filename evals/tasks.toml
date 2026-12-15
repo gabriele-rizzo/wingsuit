@@ -1,0 +1,194 @@
+# Wingsuit eval suite: `wingsuit eval` runs every task through the real engine
+# and checks the screen afterwards. See `wingsuit eval --help`.
+#
+# Fields:
+#   id            unique name (filter with --only)
+#   instruction   what the user says
+#   app           window to start in (title substring); launched if missing
+#   launch        Start menu name to launch, when it differs from `app`
+#   setup         action lines run without a model before the clock starts
+#   check         all must be visible afterwards (element names, field
+#                 values, window titles; case-insensitive substring)
+#   check_absent  none may be visible afterwards
+#   check_window  window to check, when not `app` (the foreground window is
+#                 always checked too)
+#   tags          reflex / fast / smart (the path it should take), app name
+#   wav           recording for --voice (default: synthesized, evals/audio/<id>.wav)
+#   timeout_s     default 90
+#
+# Tasks only reset state inside the apps (new Notepad/Edge tabs, Calculator
+# Escape). Nothing is saved, deleted or changed in system settings.
+
+# ── Calculator ──────────────────────────────────────────────────────────────
+
+[[task]]
+id = "calc-add"
+instruction = "add 15 and 27"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 42"]
+tags = ["reflex", "calculator"]
+
+[[task]]
+id = "calc-multiply"
+instruction = "compute 12 times 7"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 84"]
+tags = ["reflex", "calculator"]
+
+[[task]]
+id = "calc-divide"
+instruction = "what is 250 divided by 5"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 50"]
+tags = ["fast", "calculator"]
+
+[[task]]
+id = "calc-sqrt"
+instruction = "take the square root of 144"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 12"]
+tags = ["fast", "calculator"]
+
+[[task]]
+id = "calc-clear"
+instruction = "clear the calculator"
+app = "Calculator"
+setup = ["key Escape", "key 5", "key 5", "key 5"]
+check = ["Display is 0"]
+tags = ["reflex", "calculator"]
+
+[[task]]
+id = "calc-scientific"
+instruction = "switch to scientific mode"
+app = "Calculator"
+setup = ["key alt+1"]
+check = ["Sine"]
+tags = ["fast", "calculator"]
+
+[[task]]
+id = "calc-standard"
+instruction = "go back to the standard calculator"
+app = "Calculator"
+setup = ["key alt+2"]
+check_absent = ["Sine"]
+tags = ["fast", "calculator"]
+
+# ── Notepad (each task starts in a new, empty tab) ──────────────────────────
+
+[[task]]
+id = "notepad-type"
+instruction = "type hello world"
+app = "Notepad"
+setup = ["key ctrl+n"]
+check = ["hello world"]
+tags = ["reflex", "notepad"]
+
+[[task]]
+id = "notepad-list"
+instruction = "write a shopping list with milk, eggs and bread, one per line"
+app = "Notepad"
+setup = ["key ctrl+n"]
+check = ["milk", "eggs", "bread"]
+tags = ["fast", "notepad"]
+
+[[task]]
+id = "notepad-replace"
+instruction = "replace the word cat with dog"
+app = "Notepad"
+setup = ["key ctrl+n", "type_text the cat sat on the mat"]
+check = ["the dog sat on the mat"]
+check_absent = ["the cat sat"]
+tags = ["fast", "notepad"]
+
+[[task]]
+id = "notepad-delete-all"
+instruction = "delete all the text"
+app = "Notepad"
+setup = ["key ctrl+n", "type_text eval scratch text to be deleted"]
+check_absent = ["eval scratch text"]
+tags = ["fast", "notepad"]
+
+[[task]]
+id = "notepad-zoom"
+instruction = "zoom in"
+app = "Notepad"
+setup = ["key ctrl+n", "key ctrl+0"]
+check = ["110%"]
+tags = ["fast", "notepad"]
+
+# ── File Explorer ───────────────────────────────────────────────────────────
+
+[[task]]
+id = "explorer-downloads"
+instruction = "open the Downloads folder"
+app = "File Explorer"
+check = ["Downloads - File Explorer"]
+tags = ["fast", "explorer"]
+
+[[task]]
+id = "explorer-documents"
+instruction = "go to my Documents"
+app = "File Explorer"
+check = ["Documents - File Explorer"]
+tags = ["fast", "explorer"]
+
+# ── Settings (navigation only) ──────────────────────────────────────────────
+
+[[task]]
+id = "settings-display"
+instruction = "show the display settings"
+app = "Settings"
+check = ["Night light"]
+tags = ["fast", "settings"]
+
+[[task]]
+id = "settings-about"
+instruction = "open the about page for this PC"
+app = "Settings"
+check = ["Device specifications"]
+tags = ["fast", "settings"]
+
+# ── Edge (each task starts in a new tab) ────────────────────────────────────
+
+[[task]]
+id = "web-goto"
+instruction = "go to example.com"
+app = "Edge"
+launch = "Microsoft Edge"
+setup = ["key ctrl+t"]
+check = ["Example Domain"]
+tags = ["fast", "web"]
+
+[[task]]
+id = "web-repo"
+instruction = "open github.com/rust-lang/rust"
+app = "Edge"
+launch = "Microsoft Edge"
+setup = ["key ctrl+t"]
+check = ["rust-lang/rust"]
+tags = ["fast", "web"]
+
+[[task]]
+id = "web-wikipedia"
+instruction = "look up the Rust programming language on Wikipedia"
+app = "Edge"
+launch = "Microsoft Edge"
+setup = ["key ctrl+t"]
+check = ["Rust (programming language)"]
+timeout_s = 120
+tags = ["smart", "web"]
+
+# ── Across apps ─────────────────────────────────────────────────────────────
+
+[[task]]
+id = "cross-calc"
+instruction = "open the calculator and work out 9 times 9"
+app = "Edge"
+launch = "Microsoft Edge"
+check = ["Display is 81"]
+check_window = "Calculator"
+tags = ["fast", "cross-app"]
