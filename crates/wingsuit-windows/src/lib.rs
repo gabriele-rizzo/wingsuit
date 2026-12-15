@@ -318,6 +318,7 @@ impl Backend {
             Action::Say(text) => return Ok(Outcome::Say(text.clone())),
             Action::Expect(text) => return Ok(Outcome::Expect(text.clone())),
             Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
+            Action::Read(t) => return Ok(Outcome::Read(t.as_ref().and(target))),
             Action::Look => return Ok(Outcome::Look),
             Action::Escalate => return Ok(Outcome::Escalate),
             Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),

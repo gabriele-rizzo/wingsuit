@@ -19,6 +19,7 @@
 //! key ctrl+s               press a key combination
 //! wait 300                 pause, in milliseconds
 //! expand "Files"#12        show a collapsed list in full in the next snapshot
+//! read "Notes"#3           show a text field's whole text (read alone: every field's)
 //! look                     ask for a screenshot of the window next step
 //! click_at 412 230         pixel actions, in screenshot coordinates (vision):
 //! double_click_at 412 230  click, double click, right click, hover, drag from
@@ -74,6 +75,8 @@ pub enum Action {
     Wait(u64),
     /// Show a collapsed container in full next time.
     Expand(Target),
+    /// Show a text field's whole text from now on; `None`: every field's.
+    Read(Option<Target>),
     /// Ask for a screenshot next step.
     Look,
     ClickAt(f32, f32),
@@ -107,6 +110,7 @@ impl Action {
             Action::Click(t) | Action::DoubleClick(t) | Action::RightClick(t) | Action::Focus(t) => Some(t),
             Action::Type { target, .. } | Action::Set { target, .. } => Some(target),
             Action::Expand(t) => Some(t),
+            Action::Read(t) => t.as_ref(),
             _ => None,
         }
     }
@@ -120,6 +124,8 @@ pub enum Outcome {
     Expect(String),
     /// Show this container in full in the next snapshot.
     Expand(usize),
+    /// Show this field's whole text from now on (`None`: every field's).
+    Read(Option<usize>),
     /// Send a screenshot next step.
     Look,
     /// Hand the task to the smart model.
@@ -149,7 +155,7 @@ pub enum ParseError {
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
     "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to", "learn",
-    "wait", "say", "expect", "done",
+    "wait", "say", "expect", "done", "read",
 ];
 
 /// Parse one line. Blank lines, comments (`#`, `//`) and code fences return `None`.
@@ -209,6 +215,8 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "right_click" | "rightclick" => Ok(Action::RightClick(target_only(rest)?)),
         "focus" => Ok(Action::Focus(target_only(rest)?)),
         "expand" => Ok(Action::Expand(target_only(rest)?)),
+        "read" if rest.is_empty() || rest.eq_ignore_ascii_case("all") => Ok(Action::Read(None)),
+        "read" => Ok(Action::Read(Some(target_only(rest)?))),
         "look" | "screenshot" => Ok(Action::Look),
         "escalate" => Ok(Action::Escalate),
         "ask" if !rest.is_empty() => Ok(Action::Ask(unquote(rest))),
@@ -392,5 +400,15 @@ mod tests {
         );
         assert_eq!(parse_line("type_text a ↵ b").unwrap().unwrap(), Action::TypeText("a\nb".into()));
         assert!(matches!(parse_line(": key enter").unwrap().unwrap(), Action::Key(_)));
+    }
+
+    #[test]
+    fn read_one_field_or_all() {
+        assert_eq!(parse_line("read").unwrap().unwrap(), Action::Read(None));
+        assert_eq!(parse_line("read all").unwrap().unwrap(), Action::Read(None));
+        assert_eq!(
+            parse_line(r##"read "Notes"#3"##).unwrap().unwrap(),
+            Action::Read(Some(Target { id: Some(3), name: Some("Notes".into()), role: None }))
+        );
     }
 }

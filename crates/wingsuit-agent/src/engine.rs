@@ -184,6 +184,8 @@ struct Brain {
     interrupter: Interrupter,
     /// Last screen this brain has seen (for change lists).
     screen: Option<Snapshot>,
+    /// Which text fields that screen showed in full (`read` ids, all fields).
+    fields: (Vec<usize>, bool),
     context: u64,
     last_turn: Option<Instant>,
     /// Rotate past this many tokens of history.
@@ -216,7 +218,7 @@ impl Brain {
                 }
             }
         });
-        Ok(Self { name, tx, interrupter, screen: None, context: 0, last_turn: None, budget, cap, cap_lifted: false })
+        Ok(Self { name, tx, interrupter, screen: None, fields: (Vec::new(), false), context: 0, last_turn: None, budget, cap, cap_lifted: false })
     }
 
     /// The task really needs reasoning (cut off twice): allow 4x for this command.
@@ -586,6 +588,17 @@ impl<'a> Engine<'a> {
         let mut summary: Option<String> = None;
         let mut overthinks = 0usize;
         let mut expanded: HashSet<usize> = HashSet::new();
+        // Text fields shown in full (`read`), and whether every field's text is
+        // shown: from the start for instructions about text, or when asked.
+        let mut read: HashSet<usize> = HashSet::new();
+        let mut read_all = match self.agent.field_text {
+            crate::config::FieldTextMode::All => true,
+            crate::config::FieldTextMode::Focused => false,
+            crate::config::FieldTextMode::Auto => wingsuit_core::ui::task_reads_text(text),
+        };
+        if read_all && self.agent.field_text == crate::config::FieldTextMode::Auto {
+            log!("[end+{:>4} ms]   the instruction is about text: showing every field's text", ms(Instant::now()));
+        }
         let mut want_look = false;
         let mut history: Vec<String> = Vec::new();
         let mut first_action: Option<Instant> = None;
@@ -617,7 +630,19 @@ impl<'a> Engine<'a> {
                 break;
             }
             let brain_name = if smart { "smart" } else { "fast" };
-            let opts = RenderOptions { expanded: expanded.clone(), ..Default::default() };
+            let opts = RenderOptions {
+                expanded: expanded.clone(),
+                read: read.clone(),
+                field_text: if read_all { wingsuit_core::FieldText::All } else { wingsuit_core::FieldText::Focused },
+                ..Default::default()
+            };
+            // Which fields show their text: when that changes, the brain needs the
+            // whole screen again (a change list compares like with like).
+            let fields_key = {
+                let mut ids: Vec<usize> = read.iter().copied().collect();
+                ids.sort_unstable();
+                (ids, read_all)
+            };
 
             // Compose the message.
             // Past its budget mid-command, the smart brain continues in a fresh
@@ -634,7 +659,9 @@ impl<'a> Engine<'a> {
                 if first_for_brain {
                     brain.maybe_rotate(smart).await;
                 }
-                let screen = if expanded.is_empty() {
+                let fields_changed = brain.fields != fields_key;
+                brain.fields = fields_key.clone();
+                let screen = if expanded.is_empty() && !fields_changed {
                     brain.screen_message(&snap.snapshot, &opts).unwrap_or_else(|| "(The screen is unchanged since the last snapshot.)".into())
                 } else {
                     brain.screen = Some(snap.snapshot.clone());
@@ -815,6 +842,8 @@ impl<'a> Engine<'a> {
                         escalate: &mut escalate,
                         want_look: &mut want_look,
                         expanded: &mut expanded,
+                    read: &mut read,
+                    read_all: &mut read_all,
                         pending_confirm: &mut pending_confirm,
                         question: &mut question,
                         halted: &mut halted,
@@ -835,6 +864,8 @@ impl<'a> Engine<'a> {
                     escalate: &mut escalate,
                     want_look: &mut want_look,
                     expanded: &mut expanded,
+                    read: &mut read,
+                    read_all: &mut read_all,
                     pending_confirm: &mut pending_confirm,
                     question: &mut question,
                     halted: &mut halted,
@@ -1137,6 +1168,7 @@ impl<'a> Engine<'a> {
                 Action::OpenApp(n) => Outcome::OpenApp(n.clone()),
                 Action::SwitchTo(q) => Outcome::SwitchTo(q.clone()),
                 Action::Learn(t) => Outcome::Learn(t.clone()),
+                Action::Read(_) => Outcome::Read(id),
                 _ => Outcome::Ok,
             })
         } else {
@@ -1151,6 +1183,14 @@ impl<'a> Engine<'a> {
                 st.step_log.push(format!("{shown} -> ok"));
             }
             Ok(Outcome::Expect(t)) => *st.expectation = Some(t),
+            Ok(Outcome::Read(Some(i))) => {
+                log!("[end+{:>4} ms]   > read #{i} (its whole text next step)", ms(at));
+                st.read.insert(i);
+            }
+            Ok(Outcome::Read(None)) => {
+                log!("[end+{:>4} ms]   > read (every field's text next step)", ms(at));
+                *st.read_all = true;
+            }
             Ok(Outcome::Expand(i)) => {
                 st.expanded.insert(i);
             }
@@ -1198,6 +1238,8 @@ struct StepState<'s> {
     escalate: &'s mut bool,
     want_look: &'s mut bool,
     expanded: &'s mut HashSet<usize>,
+    read: &'s mut HashSet<usize>,
+    read_all: &'s mut bool,
     pending_confirm: &'s mut Option<(Action, Option<usize>, String)>,
     question: &'s mut Option<String>,
     halted: &'s mut bool,

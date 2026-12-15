@@ -11,4 +11,4 @@ pub mod safety;
 pub mod ui;
 
 pub use action::{Action, Outcome, ParseError, Target, parse_line};
-pub use ui::{Rect, Resolved, Snapshot, UiNode};
+pub use ui::{FieldText, Rect, Resolved, Snapshot, UiNode};

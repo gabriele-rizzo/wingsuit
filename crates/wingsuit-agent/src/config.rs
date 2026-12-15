@@ -13,6 +13,20 @@ pub struct Target {
     pub delay: u64,
 }
 
+/// Which text fields' contents the model is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FieldTextMode {
+    /// The focused field; every field when the instruction is about text
+    /// ("replace…", "proofread…"); the model can `read` more.
+    #[default]
+    Auto,
+    /// The focused field; the model can `read` more.
+    Focused,
+    /// Every field, always.
+    All,
+}
+
 /// How the agent works.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +54,8 @@ pub struct AgentConfig {
     /// Speech language (BCP 47 or bare language, e.g. "it-IT", "it"). `None`:
     /// Parakeet detects it (Windows); macOS uses the system language.
     pub language: Option<String>,
+    /// Which text fields' contents the model sees.
+    pub field_text: FieldTextMode,
 }
 
 impl Default for AgentConfig {
@@ -61,6 +77,7 @@ impl Default for AgentConfig {
             route: None,
             route_log: false,
             language: None,
+            field_text: FieldTextMode::Auto,
         }
     }
 }

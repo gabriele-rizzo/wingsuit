@@ -280,6 +280,11 @@ struct AgentArgs {
     /// macOS defaults to the system language.
     #[arg(long)]
     language: Option<String>,
+    /// Which text fields' contents the model sees: auto (the focused field,
+    /// every field for text tasks like "replace…"), focused, or all. The model
+    /// can ask to read more either way. Password fields are never sent.
+    #[arg(long, value_enum, default_value_t = FieldTextArg::Auto)]
+    field_text: FieldTextArg,
     /// Act without the LLM only above this Laya confidence.
     #[arg(long, default_value_t = 0.9)]
     laya_act_at: f64,
@@ -318,6 +323,11 @@ impl AgentArgs {
             }),
             route_log: self.route_log,
             language: self.language.clone(),
+            field_text: match self.field_text {
+                FieldTextArg::Auto => wingsuit_agent::config::FieldTextMode::Auto,
+                FieldTextArg::Focused => wingsuit_agent::config::FieldTextMode::Focused,
+                FieldTextArg::All => wingsuit_agent::config::FieldTextMode::All,
+            },
         }
     }
 
@@ -329,6 +339,13 @@ impl AgentArgs {
         }
         Ok(provider)
     }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum FieldTextArg {
+    Auto,
+    Focused,
+    All,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1048,7 +1065,7 @@ mod win {
                             println!("wingsuit: {t}");
                             log.push(format!("step {step}: said {t}"));
                         }
-                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_) | Outcome::OpenApp(_) | Outcome::SwitchTo(_) | Outcome::Learn(_)) => {
+                        Ok(Outcome::Look | Outcome::Escalate | Outcome::Ask(_) | Outcome::OpenApp(_) | Outcome::SwitchTo(_) | Outcome::Learn(_) | Outcome::Read(_)) => {
                             log.push(format!("step {step}: {line} (not supported in one-off mode)"));
                         }
                         Ok(Outcome::Expand(id)) => {

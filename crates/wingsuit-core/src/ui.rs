@@ -53,6 +53,20 @@ pub struct Snapshot {
     pub node_count: usize,
 }
 
+/// Instructions that are about what's written ("replace cat with dog", "fix
+/// the typo", "what does it say") start with every field's text shown, so
+/// the model doesn't need a `read` round trip first.
+pub fn task_reads_text(instruction: &str) -> bool {
+    const CUES: &[&str] = &[
+        "replace", "rewrite", "reword", "rephrase", "proofread", "typo", "spelling", "grammar", "correct the", "fix the text", "edit the text",
+        "what does it say", "what's written", "what is written", "read me", "read it", "read the", "summar", "translate", "copy the text",
+        "the text", "the field", "the fields", "the form", "fill in", "fill out", "check the", "sostituisci", "correggi", "riscrivi", "traduci",
+        "riassumi", "leggi", "il testo", "compila",
+    ];
+    let t = instruction.to_lowercase();
+    CUES.iter().any(|c| t.contains(c))
+}
+
 /// Longest field text a backend keeps (for local checks); the prompt shows
 /// [`RenderOptions::max_value_chars`] of it.
 pub const MAX_VALUE_CHARS: usize = 4000;
@@ -62,13 +76,29 @@ pub fn cap_value(v: &str) -> String {
     if v.chars().count() > MAX_VALUE_CHARS { v.chars().take(MAX_VALUE_CHARS).collect() } else { v.to_string() }
 }
 
+/// Which text fields' contents a snapshot shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldText {
+    /// Only the focused field's text; other fields say `(has text)`.
+    #[default]
+    Focused,
+    /// Every field's text.
+    All,
+}
+
 /// Limits for rendering a snapshot into prompt text.
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub max_nodes: usize,
     pub max_name_chars: usize,
-    /// A text field's contents are shown up to this many characters.
+    /// A text field's contents are shown up to this many characters...
     pub max_value_chars: usize,
+    /// ...or this many for fields the model asked to `read`.
+    pub max_read_chars: usize,
+    /// Which fields show their text.
+    pub field_text: FieldText,
+    /// Fields the model asked to `read` in full (shown whatever `field_text` says).
+    pub read: std::collections::HashSet<usize>,
     /// Runs of more than this many same-role siblings are collapsed...
     pub collapse_over: usize,
     /// ...to this many, plus a "… N more (expand #id)" line.
@@ -79,7 +109,17 @@ pub struct RenderOptions {
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { max_nodes: 600, max_name_chars: 60, max_value_chars: 120, collapse_over: 12, collapse_to: 8, expanded: Default::default() }
+        Self {
+            max_nodes: 600,
+            max_name_chars: 60,
+            max_value_chars: 120,
+            max_read_chars: 2000,
+            field_text: FieldText::Focused,
+            read: Default::default(),
+            collapse_over: 12,
+            collapse_to: 8,
+            expanded: Default::default(),
+        }
     }
 }
 
@@ -353,10 +393,17 @@ fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
     if node.focused {
         s.push_str(" (focused)");
     }
-    // A field's text, so the model can read what's written (and check its edits).
+    // A field's text, so the model can read what's written (and check its
+    // edits): the focused field's, every field's when asked, else just a hint.
     let value = node.value.trim();
     if !node.secret && !value.is_empty() && value != name {
-        let _ = write!(s, " = \"{}\"", truncate(&value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', " ↵ "), opts.max_value_chars));
+        let read = opts.read.contains(&node.id);
+        if read || node.focused || opts.field_text == FieldText::All {
+            let max = if read { opts.max_read_chars } else { opts.max_value_chars };
+            let _ = write!(s, " = \"{}\"", truncate(&value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', " ↵ "), max));
+        } else {
+            s.push_str(" (has text)");
+        }
     }
     s
 }
@@ -486,6 +533,32 @@ mod tests {
     }
 
     #[test]
+    fn only_the_focused_field_unless_asked() {
+        let mut to = node(5, "Edit", "To", vec![]);
+        to.editable = true;
+        to.value = "marco@example.com".into();
+        let mut body = node(6, "Edit", "Message", vec![]);
+        body.editable = true;
+        body.focused = true;
+        body.value = "Ciao Marco".into();
+        let s = Snapshot { window_title: "Mail".into(), root: node(1, "Window", "Mail", vec![to, body]), node_count: 3 };
+        let focused = s.render(RenderOptions::default());
+        assert!(focused.contains("Edit \"To\" #5 (has text)"), "{focused}");
+        assert!(focused.contains("= \"Ciao Marco\""), "{focused}");
+        assert!(!focused.contains("marco@example.com"), "{focused}");
+        let all = s.render(RenderOptions { field_text: FieldText::All, ..Default::default() });
+        assert!(all.contains("Edit \"To\" #5 = \"marco@example.com\""), "{all}");
+        let mut read = std::collections::HashSet::new();
+        read.insert(5);
+        let one = s.render(RenderOptions { read, ..Default::default() });
+        assert!(one.contains("= \"marco@example.com\""), "{one}");
+        assert!(task_reads_text("replace the word cat with dog"));
+        assert!(task_reads_text("Correggi il testo"));
+        assert!(!task_reads_text("open the Downloads folder"));
+        assert!(!task_reads_text("compute 12 times 7"));
+    }
+
+    #[test]
     fn field_text_is_shown_shortened_and_never_for_secrets() {
         let mut area = node(3, "Edit", "Text area", vec![]);
         area.editable = true;
@@ -497,7 +570,7 @@ mod tests {
         pass.secret = true;
         pass.value = "hunter2".into();
         let s = Snapshot { window_title: "W".into(), root: node(1, "Window", "W", vec![area, long, pass]), node_count: 4 };
-        let text = s.render(RenderOptions::default());
+        let text = s.render(RenderOptions { field_text: FieldText::All, ..Default::default() });
         assert!(text.contains("Edit \"Text area\" #3 = \"milk ↵ eggs ↵ bread\""), "{text}");
         assert!(!text.contains(&"x".repeat(200)), "{text}");
         assert!(!text.contains("hunter2"), "{text}");
