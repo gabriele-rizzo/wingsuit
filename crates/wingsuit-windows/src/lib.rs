@@ -237,6 +237,7 @@ impl Backend {
             UIProperty::IsPassword,
             UIProperty::HasKeyboardFocus,
             UIProperty::RuntimeId,
+            UIProperty::ValueValue,
         ] {
             req.add_property(p)?;
         }
@@ -302,7 +303,7 @@ impl Backend {
             Action::Type { text, .. } => {
                 let e = el()?;
                 e.set_focus()?;
-                Keyboard::default().send_text(text)?;
+                type_lines(text)?;
             }
             Action::Set { text, .. } => {
                 let e = el()?;
@@ -341,7 +342,7 @@ impl Backend {
                 let p = at(*x, *y)?;
                 vision::wheel(p.get_x(), p.get_y(), *n)?;
             }
-            Action::TypeText(text) => Keyboard::default().send_text(text)?,
+            Action::TypeText(text) => type_lines(text)?,
             Action::Done(text) => return Ok(Outcome::Done(text.clone())),
         }
         Ok(Outcome::Ok)
@@ -382,6 +383,22 @@ pub fn keys_down(vks: &[u16]) -> bool {
 /// A Chromium page with content: a Document that has children.
 fn has_web_content(node: &UiNode) -> bool {
     (node.role == "Document" && !node.children.is_empty()) || node.children.iter().any(has_web_content)
+}
+
+/// Type text, pressing Enter for each new line (typing a bare "\n" isn't
+/// reliably a line break in every app).
+fn type_lines(text: &str) -> Result<()> {
+    let kb = Keyboard::default();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            kb.send_keys("{enter}")?;
+        }
+        let line = line.trim_end_matches('\r');
+        if !line.is_empty() {
+            kb.send_text(line)?;
+        }
+    }
+    Ok(())
 }
 
 /// Instant mouse: the library default animates the cursor for 500 ms and waits
@@ -493,6 +510,18 @@ fn build_node(
         || el.get_cached_pattern::<UISelectionItemPattern>().is_ok()
         || el.get_cached_pattern::<UIExpandCollapsePattern>().is_ok();
     let editable = el.get_cached_pattern::<UIValuePattern>().is_ok();
+    let role = el.get_cached_control_type().map(|t| format!("{t:?}")).unwrap_or_else(|_| "Unknown".into());
+    // What's written in text fields and documents (never for password fields;
+    // not for links and other controls whose "value" is a URL or state).
+    let value = if editable && !secret && matches!(role.as_str(), "Edit" | "Document" | "ComboBox") {
+        el.get_cached_property_value(UIProperty::ValueValue)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .map(|v: String| wingsuit_core::ui::cap_value(&v))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let children = el
         .get_cached_children()
@@ -503,7 +532,7 @@ fn build_node(
 
     Some(UiNode {
         id,
-        role: el.get_cached_control_type().map(|t| format!("{t:?}")).unwrap_or_else(|_| "Unknown".into()),
+        role,
         name: el.get_cached_name().unwrap_or_default(),
         rect,
         enabled: el.get_cached_property_value(UIProperty::IsEnabled).ok().and_then(|v| v.try_into().ok()).unwrap_or(true),
@@ -511,6 +540,7 @@ fn build_node(
         secret,
         actionable,
         editable,
+        value,
         children,
     })
 }

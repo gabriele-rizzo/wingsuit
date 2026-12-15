@@ -38,6 +38,10 @@ pub struct UiNode {
     pub actionable: bool,
     /// The element accepts text.
     pub editable: bool,
+    /// What's written in a text field or document (empty for everything
+    /// else, and always empty for secret fields). Backends cap it at
+    /// [`MAX_VALUE_CHARS`]; rendering shortens it further.
+    pub value: String,
     pub children: Vec<UiNode>,
 }
 
@@ -49,11 +53,22 @@ pub struct Snapshot {
     pub node_count: usize,
 }
 
+/// Longest field text a backend keeps (for local checks); the prompt shows
+/// [`RenderOptions::max_value_chars`] of it.
+pub const MAX_VALUE_CHARS: usize = 4000;
+
+/// A field's text, capped for storage (backends call this).
+pub fn cap_value(v: &str) -> String {
+    if v.chars().count() > MAX_VALUE_CHARS { v.chars().take(MAX_VALUE_CHARS).collect() } else { v.to_string() }
+}
+
 /// Limits for rendering a snapshot into prompt text.
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
     pub max_nodes: usize,
     pub max_name_chars: usize,
+    /// A text field's contents are shown up to this many characters.
+    pub max_value_chars: usize,
     /// Runs of more than this many same-role siblings are collapsed...
     pub collapse_over: usize,
     /// ...to this many, plus a "… N more (expand #id)" line.
@@ -64,7 +79,7 @@ pub struct RenderOptions {
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { max_nodes: 600, max_name_chars: 60, collapse_over: 12, collapse_to: 8, expanded: Default::default() }
+        Self { max_nodes: 600, max_name_chars: 60, max_value_chars: 120, collapse_over: 12, collapse_to: 8, expanded: Default::default() }
     }
 }
 
@@ -338,6 +353,11 @@ fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
     if node.focused {
         s.push_str(" (focused)");
     }
+    // A field's text, so the model can read what's written (and check its edits).
+    let value = node.value.trim();
+    if !node.secret && !value.is_empty() && value != name {
+        let _ = write!(s, " = \"{}\"", truncate(&value.replace("\r\n", "\n").replace('\r', "\n").replace('\n', " ↵ "), opts.max_value_chars));
+    }
     s
 }
 
@@ -463,6 +483,24 @@ mod tests {
         // Without the id, or pointing at the menu, the name still means the menu.
         assert_eq!(s.resolve(&t("Edit", None)).unwrap().id, 248);
         assert_eq!(s.resolve(&t("Edit", Some(248))).unwrap().id, 248);
+    }
+
+    #[test]
+    fn field_text_is_shown_shortened_and_never_for_secrets() {
+        let mut area = node(3, "Edit", "Text area", vec![]);
+        area.editable = true;
+        area.value = "milk\neggs\nbread".into();
+        let mut long = node(4, "Edit", "Notes", vec![]);
+        long.editable = true;
+        long.value = "x".repeat(500);
+        let mut pass = node(5, "Edit", "Password", vec![]);
+        pass.secret = true;
+        pass.value = "hunter2".into();
+        let s = Snapshot { window_title: "W".into(), root: node(1, "Window", "W", vec![area, long, pass]), node_count: 4 };
+        let text = s.render(RenderOptions::default());
+        assert!(text.contains("Edit \"Text area\" #3 = \"milk ↵ eggs ↵ bread\""), "{text}");
+        assert!(!text.contains(&"x".repeat(200)), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub fn norm(s: &str) -> String {
 }
 
 pub fn tree_contains(n: &wingsuit_core::UiNode, needle: &str) -> bool {
-    norm(&n.name).contains(needle) || n.children.iter().any(|c| tree_contains(c, needle))
+    norm(&n.name).contains(needle) || (!n.secret && norm(&n.value).contains(needle)) || n.children.iter().any(|c| tree_contains(c, needle))
 }
 
 /// Check that `expect` became visible after the last action. Live UI events

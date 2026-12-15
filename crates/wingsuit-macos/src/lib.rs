@@ -527,6 +527,8 @@ impl Walk<'_> {
             secret,
             actionable: matches!(role, "Button" | "CheckBox" | "RadioButton" | "TabItem" | "ComboBox" | "MenuItem" | "Hyperlink" | "ListItem" | "TreeItem"),
             editable: role == "Edit" || ax_role == "AXComboBox",
+            // What's written in text fields (never for secret ones).
+            value: if (role == "Edit" || ax_role == "AXComboBox") && !secret { wingsuit_core::ui::cap_value(&value_text) } else { String::new() },
             children: Vec::new(),
         };
         // In the menu bar: the bar's items, and the contents of an open menu.

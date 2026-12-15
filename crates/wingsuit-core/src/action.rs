@@ -14,6 +14,7 @@
 //! right_click "File"#3
 //! focus "Search"#7
 //! type "Search"#7 hello    focus the element and type the rest of the line
+//!                          ("↵" types a new line: milk↵eggs)
 //! set "Search"#7 hello     replace the element's value directly
 //! key ctrl+s               press a key combination
 //! wait 300                 pause, in milliseconds
@@ -168,7 +169,8 @@ pub fn parse_line(line: &str) -> Option<Result<Action, ParseError>> {
     } else {
         line
     };
-    let line = line.trim().trim_start_matches(['-', '*', '>']).trim();
+    // (also ": set …": a stray separator some replies start their lines with)
+    let line = line.trim().trim_start_matches(['-', '*', '>', ':']).trim();
     if line.is_empty() || line.starts_with("# ") || line.starts_with("//") || line.starts_with("```") {
         return None;
     }
@@ -181,6 +183,12 @@ pub fn parse_line(line: &str) -> Option<Result<Action, ParseError>> {
         return Some(Err(ParseError::Prose));
     }
     Some(parse_verb(&verb, rest))
+}
+
+/// Typed text is one line in the action language: "↵" (how snapshots show
+/// a field's line breaks) stands for a new line.
+fn lines(text: &str) -> String {
+    text.replace(" ↵ ", "\n").replace('↵', "\n")
 }
 
 fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
@@ -237,10 +245,10 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
             let amount = if down { -amount.abs() } else if rest.to_ascii_lowercase().contains("up") { amount.abs() } else { amount };
             Ok(Action::Scroll(x, y, amount))
         }
-        "type_text" if !rest.is_empty() => Ok(Action::TypeText(unquote(rest))),
+        "type_text" if !rest.is_empty() => Ok(Action::TypeText(lines(&unquote(rest)))),
         "type_text" => Err(ParseError::MissingArg(verb.into())),
-        "type" => target_and_text(rest).map(|(target, text)| Action::Type { target, text }),
-        "set" => target_and_text(rest).map(|(target, text)| Action::Set { target, text }),
+        "type" => target_and_text(rest).map(|(target, text)| Action::Type { target, text: lines(&text) }),
+        "set" => target_and_text(rest).map(|(target, text)| Action::Set { target, text: lines(&text) }),
         "key" | "keys" | "press" => {
             if rest.is_empty() {
                 return Err(ParseError::MissingArg(verb.into()));
@@ -374,5 +382,15 @@ mod tests {
         assert_eq!(parse_line("The display already shows 84.").unwrap(), Err(ParseError::Prose));
         assert_eq!(parse_line("wait: previous steps already entered it").unwrap(), Err(ParseError::Prose));
         assert_eq!(parse_line("click").unwrap(), Err(ParseError::MissingTarget("click".into())));
+    }
+
+    #[test]
+    fn new_lines_and_stray_colons() {
+        assert_eq!(
+            parse_line(r##"set "Text area"#159 milk↵eggs↵bread"##).unwrap().unwrap(),
+            Action::Set { target: Target { id: Some(159), name: Some("Text area".into()), role: None }, text: "milk\neggs\nbread".into() }
+        );
+        assert_eq!(parse_line("type_text a ↵ b").unwrap().unwrap(), Action::TypeText("a\nb".into()));
+        assert!(matches!(parse_line(": key enter").unwrap().unwrap(), Action::Key(_)));
     }
 }
