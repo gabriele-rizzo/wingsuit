@@ -108,7 +108,14 @@ pub fn parse_line(line: &str) -> Option<Result<Action, ParseError>> {
 }
 
 fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
-    let target_only = |rest: &str| parse_target(rest).map(|(t, _)| t).ok_or_else(|| ParseError::MissingTarget(verb.into()));
+    // For verbs that take only a target, an unquoted non-numeric rest is a name:
+    // `click Clear entry` (handy for voice and the command line).
+    let target_only = |rest: &str| {
+        parse_target(rest)
+            .map(|(t, _)| t)
+            .or_else(|| (!rest.trim().is_empty()).then(|| Target { name: Some(unquote(rest)), ..Default::default() }))
+            .ok_or_else(|| ParseError::MissingTarget(verb.into()))
+    };
     let target_and_text = |rest: &str| {
         parse_target(rest).map(|(t, text)| (t, unquote(text))).ok_or_else(|| ParseError::MissingTarget(verb.into()))
     };
@@ -193,6 +200,7 @@ mod tests {
         assert_eq!(p("click \"Seven\"#45"), Action::Click(named("Seven", Some(45))));
         assert_eq!(p("click \"Seven\" #45"), Action::Click(named("Seven", Some(45))));
         assert_eq!(p("click \"Seven\""), Action::Click(named("Seven", None)));
+        assert_eq!(p("click Clear entry"), Action::Click(named("Clear entry", None)));
         assert_eq!(
             p("click Button \"OK\"#3"),
             Action::Click(Target { id: Some(3), name: Some("OK".into()), role: Some("Button".into()) })

@@ -46,6 +46,23 @@ enum Command {
         #[arg(long, default_value_t = 450)]
         interval: u64,
     },
+    /// Run one action line directly, no model (e.g. 'click "Seven"').
+    Act {
+        line: String,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Stream the window's live UI changes as text events.
+    Watch {
+        #[command(flatten)]
+        target: Target,
+        /// Seconds to watch.
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        /// Action lines to run during the watch (one every 800 ms) to measure event latency.
+        #[arg(long = "act")]
+        acts: Vec<String>,
+    },
     /// Put the mouse cursor back if a crash left it hidden.
     RestoreCursor,
     /// Measure snapshot speed and size for every visible top-level window.
@@ -59,34 +76,89 @@ enum Command {
         instruction: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long, value_enum, default_value_t = ProviderKind::ClaudeAgent)]
-        provider: ProviderKind,
-        /// Model id. Defaults to haiku (claude-agent) / claude-haiku-5-5 (anthropic); required otherwise.
-        #[arg(long)]
-        model: Option<String>,
-        /// Override the provider's base URL (OpenAI-compatible providers).
-        #[arg(long)]
-        base_url: Option<String>,
-        /// Maximum observe -> act rounds.
-        #[arg(long, default_value_t = 6)]
-        max_steps: usize,
-        /// Print actions without executing them.
-        #[arg(long)]
-        dry_run: bool,
-        /// claude-agent: reasoning effort (low, medium, high, xhigh, max).
-        #[arg(long, default_value = "low")]
-        effort: String,
-        /// claude-agent: turn prompt caching back on. Off by default: every step is a
-        /// fresh request, so cache writes were paid but never read (measured ~30% cheaper off).
-        #[arg(long)]
-        cache: bool,
-        /// Don't show the agent cursor (and don't hide yours).
-        #[arg(long)]
-        no_overlay: bool,
-        /// Pause this many ms after moving the agent cursor, before acting, so you can follow it.
-        #[arg(long, default_value_t = 0)]
-        pace: u64,
+        #[command(flatten)]
+        agent: AgentArgs,
     },
+    /// Speak an instruction (hold Right Ctrl, or --file) and carry it out.
+    Live {
+        /// Use a WAV file as the microphone (played in real time) instead of the mic.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        agent: AgentArgs,
+    },
+    /// Speech-to-text only: show partial/final transcripts with timings.
+    Listen {
+        /// Use a WAV file as the microphone (played in real time).
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Push-to-talk (hold Right Ctrl) instead of voice activity detection.
+        #[arg(long)]
+        ptt: bool,
+        /// Partial transcript interval in ms (0 = off).
+        #[arg(long, default_value_t = 500)]
+        partial_ms: u64,
+        /// Silence that ends an utterance (VAD mode), ms.
+        #[arg(long, default_value_t = 300)]
+        silence_ms: u64,
+        /// How long to listen to the mic, seconds.
+        #[arg(long, default_value_t = 15)]
+        seconds: u64,
+    },
+    /// Voice model management.
+    Voice {
+        #[command(subcommand)]
+        command: VoiceCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum VoiceCommand {
+    /// Download the speech models (~490 MB, once).
+    Setup,
+}
+
+#[derive(clap::Args, Clone)]
+struct AgentArgs {
+    #[arg(long, value_enum, default_value_t = ProviderKind::ClaudeAgent)]
+    provider: ProviderKind,
+    /// Model id. Defaults to haiku (claude-agent) / claude-haiku-5-5 (anthropic); required otherwise.
+    #[arg(long)]
+    model: Option<String>,
+    /// Override the provider's base URL (OpenAI-compatible providers).
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Maximum observe -> act rounds.
+    #[arg(long, default_value_t = 6)]
+    max_steps: usize,
+    /// Print actions without executing them.
+    #[arg(long)]
+    dry_run: bool,
+    /// claude-agent: reasoning effort (low, medium, high, xhigh, max).
+    #[arg(long, default_value = "low")]
+    effort: String,
+    /// claude-agent: turn prompt caching back on (off by default; measured ~30% cheaper off).
+    #[arg(long)]
+    cache: bool,
+    /// Don't show the agent cursor (and don't hide yours).
+    #[arg(long)]
+    no_overlay: bool,
+    /// Pause this many ms after moving the agent cursor, before acting, so you can follow it.
+    #[arg(long, default_value_t = 0)]
+    pace: u64,
+}
+
+impl AgentArgs {
+    fn provider(&self) -> Result<Provider> {
+        let mut provider = build_provider(self.provider, self.model.clone(), self.base_url.clone())?;
+        if let Provider::ClaudeAgent(agent) = &mut provider {
+            agent.effort = Some(self.effort.clone());
+            agent.prompt_caching = self.cache;
+        }
+        Ok(provider)
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -150,19 +222,22 @@ async fn main() -> Result<()> {
         Command::Tree { target } => win::tree(&target),
         Command::Bench { runs } => win::bench(runs),
         Command::Demo { target, interval } => win::demo(&target, interval),
+        Command::Act { line, target } => win::act(&line, &target),
+        Command::Watch { target, seconds, acts } => win::watch(&target, seconds, &acts),
         Command::RestoreCursor => {
             wingsuit_windows::overlay::restore_system_cursor();
             Ok(())
         }
-        Command::Do { instruction, target, provider, model, base_url, max_steps, dry_run, effort, cache, no_overlay, pace } => {
-            let mut provider = build_provider(provider, model, base_url)?;
-            if let Provider::ClaudeAgent(agent) = &mut provider {
-                agent.effort = Some(effort);
-                agent.prompt_caching = cache;
-            }
-            let opts = win::RunOptions { max_steps, dry_run, overlay: !no_overlay, pace };
+        Command::Do { instruction, target, agent } => {
+            let provider = agent.provider()?;
+            let opts = win::RunOptions::from_args(&agent, None);
             win::run(&instruction, &target, provider, opts).await
         }
+        Command::Live { file, target, agent } => voice::live(file, &target, &agent).await,
+        Command::Listen { file, ptt, partial_ms, silence_ms, seconds } => {
+            voice::listen(file, ptt, partial_ms, silence_ms, seconds)
+        }
+        Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
     }
 }
 
@@ -194,6 +269,75 @@ mod win {
         let ms = t.elapsed().as_millis();
         print!("{}", snap.snapshot.render(RenderOptions::default()));
         eprintln!("\n{} elements captured in {ms} ms", snap.snapshot.node_count);
+        Ok(())
+    }
+
+    fn act_once(backend: &Backend, window: &uiautomation::UIElement, line: &str) -> Result<(Instant, String)> {
+        let action = match parse_line(line) {
+            Some(Ok(a)) => a,
+            Some(Err(e)) => anyhow::bail!("{e}"),
+            None => anyhow::bail!("empty action"),
+        };
+        let snap = backend.snapshot(window)?;
+        let id = match action.target() {
+            Some(t) => Some(snap.snapshot.resolve(t).map_err(anyhow::Error::msg)?.id),
+            None => None,
+        };
+        let shown = id.and_then(|i| snap.snapshot.find(i)).map(wingsuit_core::ui::label).unwrap_or_default();
+        let at = Instant::now();
+        backend.execute(&snap, &action, id)?;
+        Ok((at, shown))
+    }
+
+    pub fn act(line: &str, target: &Target) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let t = Instant::now();
+        let (at, shown) = act_once(&backend, &window, line)?;
+        eprintln!("{line} -> {shown}: snapshot+resolve {} ms, action {} ms", at.duration_since(t).as_millis(), at.elapsed().as_millis());
+        Ok(())
+    }
+
+    pub fn watch(target: &Target, seconds: u64, acts: &[String]) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let watcher = wingsuit_windows::events::Watcher::start(&window)?;
+        let origin = Instant::now();
+        eprintln!("watching {} for {seconds}s…", window.get_name().unwrap_or_default());
+        let mut pending = acts.iter();
+        let mut next_act = origin + std::time::Duration::from_millis(500);
+        let mut last_act: Option<Instant> = None;
+        let mut first_after_act = true;
+        let mut latencies = Vec::new();
+        while origin.elapsed() < std::time::Duration::from_secs(seconds) {
+            if Instant::now() >= next_act
+                && let Some(line) = pending.next()
+            {
+                let (at, shown) = act_once(&backend, &window, line)?;
+                eprintln!("[{:>5} ms] ACT {line} -> {shown}", at.duration_since(origin).as_millis());
+                last_act = Some(at);
+                first_after_act = true;
+                next_act = Instant::now() + std::time::Duration::from_millis(800);
+            }
+            while let Ok(ev) = watcher.rx.try_recv() {
+                let since = match last_act {
+                    Some(a) if ev.at >= a => {
+                        let d = ev.at.duration_since(a).as_millis();
+                        if first_after_act {
+                            latencies.push(d);
+                            first_after_act = false;
+                        }
+                        format!("  (act+{d} ms)")
+                    }
+                    _ => String::new(),
+                };
+                eprintln!("[{:>5} ms] {}{since}", ev.at.duration_since(origin).as_millis(), ev.text);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !latencies.is_empty() {
+            eprintln!("\naction -> first event: {latencies:?} ms");
+        }
         Ok(())
     }
 
@@ -292,6 +436,14 @@ mod win {
         pub dry_run: bool,
         pub overlay: bool,
         pub pace: u64,
+        /// Timeline origin (e.g. the moment the user stopped speaking).
+        pub t0: Option<Instant>,
+    }
+
+    impl RunOptions {
+        pub fn from_args(a: &AgentArgs, t0: Option<Instant>) -> Self {
+            Self { max_steps: a.max_steps, dry_run: a.dry_run, overlay: !a.no_overlay, pace: a.pace, t0 }
+        }
     }
 
     pub async fn run(instruction: &str, target: &Target, provider: Provider, opts: RunOptions) -> Result<()> {
@@ -317,7 +469,7 @@ mod win {
             }
         };
         let client = reqwest::Client::builder().pool_idle_timeout(None).build()?;
-        let t0 = Instant::now();
+        let t0 = opts.t0.unwrap_or_else(Instant::now);
         let ms = |t: Instant| t.duration_since(t0).as_millis();
 
         // Start the model connection / Claude Code process while reading the screen.
@@ -491,5 +643,226 @@ mod win {
             eprintln!("{plan}");
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod voice {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use wingsuit_voice::{Mode, Pipeline, PipelineConfig, SAMPLE_RATE, VoiceEvent, models};
+
+    pub async fn setup() -> Result<()> {
+        let paths = models::paths();
+        if paths.installed() {
+            eprintln!("models already installed in {}", models::models_dir().display());
+            return Ok(());
+        }
+        eprintln!("downloading speech models to {} …", models::models_dir().display());
+        let last = std::sync::Mutex::new(0u64);
+        models::download(|label, done, total| {
+            let mut l = last.lock().unwrap();
+            if done - *l > 25_000_000 || done == total {
+                *l = done;
+                eprintln!("  {label}: {} / {} MB", done / 1_000_000, total / 1_000_000);
+            }
+        })
+        .await?;
+        eprintln!("done");
+        Ok(())
+    }
+
+    fn pipeline(mode: Mode, partial_ms: u64, silence_ms: u64) -> Result<Pipeline> {
+        let paths = models::paths();
+        if !paths.installed() {
+            anyhow::bail!("speech models missing: run `wingsuit voice setup` first");
+        }
+        let t = Instant::now();
+        let p = Pipeline::new(
+            &paths,
+            PipelineConfig {
+                mode,
+                partial_every: Duration::from_millis(partial_ms),
+                min_silence: Duration::from_millis(silence_ms),
+                ..Default::default()
+            },
+        )?;
+        eprintln!("speech model loaded in {} ms", t.elapsed().as_millis());
+        Ok(p)
+    }
+
+    /// A WAV as 16 kHz mono, plus where speech really ends (last loud sample).
+    fn load_wav(path: &std::path::Path) -> Result<(Vec<f32>, Duration)> {
+        let wave = sherpa_onnx::Wave::read(&path.to_string_lossy()).context("reading WAV")?;
+        let samples = if wave.sample_rate() == SAMPLE_RATE {
+            wave.samples().to_vec()
+        } else {
+            sherpa_onnx::LinearResampler::create(wave.sample_rate(), SAMPLE_RATE)
+                .context("resampler")?
+                .resample(wave.samples(), true)
+        };
+        let last = samples.iter().rposition(|s| s.abs() > 0.02).unwrap_or(samples.len());
+        Ok((samples, Duration::from_secs_f32(last as f32 / SAMPLE_RATE as f32)))
+    }
+
+    /// Feed audio in 20 ms chunks at real-time pace, like a microphone would.
+    /// Returns the wall-clock instant at which speech ended.
+    fn play_file(p: &mut Pipeline, samples: &[f32], speech_end: Duration, ptt: bool, on: &mut impl FnMut(VoiceEvent)) -> Instant {
+        let chunk = SAMPLE_RATE as usize / 50;
+        let start = Instant::now();
+        let speech_end_at = start + speech_end;
+        // PTT: you let go of the key ~100 ms after your last word.
+        let release_at = speech_end + Duration::from_millis(100);
+        let mut silence = vec![0.0f32; SAMPLE_RATE as usize * 3 / 2];
+        let mut all: Vec<f32> = samples.to_vec();
+        if !ptt {
+            all.append(&mut silence);
+        }
+        for (i, c) in all.chunks(chunk).enumerate() {
+            let offset = Duration::from_secs_f32((i * chunk) as f32 / SAMPLE_RATE as f32);
+            if ptt && offset >= release_at {
+                break;
+            }
+            if let Some(wait) = (start + offset).checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            for e in p.push(c) {
+                let fin = matches!(e, VoiceEvent::Final { .. });
+                on(e);
+                if fin {
+                    return speech_end_at;
+                }
+            }
+        }
+        if ptt && let Some(e) = p.end_turn() {
+            on(e);
+        }
+        speech_end_at
+    }
+
+    fn print_event(e: &VoiceEvent, speech_end: Option<Instant>, origin: Instant) {
+        let rel = |at: Instant| match speech_end {
+            Some(end) if at >= end => format!("end+{:>4} ms", at.duration_since(end).as_millis()),
+            Some(end) => format!("end-{:>4} ms", end.duration_since(at).as_millis()),
+            None => format!("{:>6} ms", at.duration_since(origin).as_millis()),
+        };
+        match e {
+            VoiceEvent::SpeechStart { at } => eprintln!("[{}] speech started", rel(*at)),
+            VoiceEvent::Partial { text, at, decode } => {
+                eprintln!("[{}] partial ({} ms decode): {text}", rel(*at), decode.as_millis())
+            }
+            VoiceEvent::Final { text, at, decode, audio } => eprintln!(
+                "[{}] FINAL ({} ms decode, {:.1} s audio): {text}",
+                rel(*at),
+                decode.as_millis(),
+                audio.as_secs_f32()
+            ),
+        }
+    }
+
+    pub fn listen(file: Option<PathBuf>, ptt: bool, partial_ms: u64, silence_ms: u64, seconds: u64) -> Result<()> {
+        let mode = if ptt { Mode::PushToTalk } else { Mode::Vad };
+        let mut p = pipeline(mode, partial_ms, silence_ms)?;
+        let origin = Instant::now();
+        match file {
+            Some(path) => {
+                let (samples, speech_end) = load_wav(&path)?;
+                eprintln!("playing {} ({:.1} s, speech ends at {:.2} s) as {}", path.display(), samples.len() as f32 / 16000.0, speech_end.as_secs_f32(), if ptt { "push-to-talk" } else { "VAD" });
+                let mut events = Vec::new();
+                let end = play_file(&mut p, &samples, speech_end, ptt, &mut |e| events.push(e));
+                for e in &events {
+                    print_event(e, Some(end), origin);
+                }
+                if let Some(VoiceEvent::Final { at, decode, .. }) = events.iter().find(|e| matches!(e, VoiceEvent::Final { .. })) {
+                    eprintln!("\nend of speech -> final transcript: {} ms (decode {} ms)", at.saturating_duration_since(end).as_millis(), decode.as_millis());
+                }
+            }
+            None => {
+                let mic = wingsuit_voice::mic::start()?;
+                eprintln!("mic: {} ({} Hz). {} for {seconds}s…", mic.device, mic.native_rate, if ptt { "Hold Right Ctrl and speak" } else { "Speak" });
+                let mut held = false;
+                while origin.elapsed() < Duration::from_secs(seconds) {
+                    let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(50)) else { continue };
+                    if ptt {
+                        let down = wingsuit_windows::push_to_talk_down();
+                        if down {
+                            held = true;
+                            for e in p.push(&chunk) {
+                                print_event(&e, None, origin);
+                            }
+                        } else if held {
+                            held = false;
+                            let released_at = Some(Instant::now());
+                            if let Some(e) = p.end_turn() {
+                                print_event(&e, released_at, origin);
+                            }
+                        }
+                    } else {
+                        for e in p.push(&chunk) {
+                            print_event(&e, None, origin);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn live(file: Option<PathBuf>, target: &Target, agent: &AgentArgs) -> Result<()> {
+        let provider = agent.provider()?;
+        // Start Claude Code / open the connection while the user is still talking.
+        let client = reqwest::Client::new();
+        provider.prewarm(&client).await;
+        let mut p = pipeline(Mode::PushToTalk, 400, 300)?;
+        let origin = Instant::now();
+
+        let (text, speech_end) = match file {
+            Some(path) => {
+                let (samples, end) = load_wav(&path)?;
+                let mut fin = None;
+                let at = play_file(&mut p, &samples, end, true, &mut |e| {
+                    if let VoiceEvent::Final { text, .. } = &e {
+                        fin = Some(text.clone());
+                    }
+                    print_event(&e, None, origin);
+                });
+                (fin.unwrap_or_default(), at)
+            }
+            None => {
+                let mic = wingsuit_voice::mic::start()?;
+                eprintln!("mic: {}. Hold Right Ctrl and say what to do…", mic.device);
+                let mut held = false;
+                loop {
+                    let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
+                    if wingsuit_windows::push_to_talk_down() {
+                        held = true;
+                        for e in p.push(&chunk) {
+                            print_event(&e, None, origin);
+                        }
+                    } else if held {
+                        let released = Instant::now();
+                        let e = p.end_turn();
+                        let text = match &e {
+                            Some(VoiceEvent::Final { text, .. }) => text.clone(),
+                            _ => String::new(),
+                        };
+                        if let Some(e) = e {
+                            print_event(&e, Some(released), origin);
+                        }
+                        break (text, released);
+                    }
+                }
+            }
+        };
+        let t_text = Instant::now();
+        eprintln!("[end+{:>4} ms] heard: \"{text}\"", t_text.duration_since(speech_end).as_millis());
+        if text.trim().is_empty() {
+            anyhow::bail!("didn't catch anything");
+        }
+        eprintln!("(timeline below is measured from the end of speech)");
+        let opts = win::RunOptions::from_args(agent, Some(speech_end));
+        win::run(&text, target, provider, opts).await
     }
 }

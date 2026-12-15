@@ -3,6 +3,7 @@
 
 #![cfg(windows)]
 
+pub mod events;
 pub mod overlay;
 
 use std::time::Duration;
@@ -191,6 +192,12 @@ impl Backend {
         }
         Ok(Outcome::Ok)
     }
+}
+
+/// Push-to-talk key (Right Ctrl) currently held. Polling avoids a keyboard hook.
+pub fn push_to_talk_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RCONTROL};
+    unsafe { GetAsyncKeyState(VK_RCONTROL.0 as i32) as u16 & 0x8000 != 0 }
 }
 
 /// A Chromium page with content: a Document that has children.

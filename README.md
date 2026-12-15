@@ -36,6 +36,19 @@ cargo build --release
 # See the agent cursor tour a window (no model calls)
 .\target\release\wingsuit.exe demo --window Calculator
 
+# Voice: download the on-device speech models once (~490 MB)
+.\target\release\wingsuit.exe voice setup
+
+# Hold Right Ctrl, say what to do, release: transcribed locally, then carried out
+.\target\release\wingsuit.exe live --window Calculator
+
+# Speech-to-text only, with timings (add --ptt for push-to-talk)
+.\target\release\wingsuit.exe listen
+
+# Live UI changes as text, and one-off actions without a model
+.\target\release\wingsuit.exe watch --window Calculator --seconds 10
+.\target\release\wingsuit.exe act "click Clear" --window Calculator
+
 # Carry out an instruction with your Claude subscription (default backend)
 .\target\release\wingsuit.exe do "compute 12 times 7" --window Calculator
 
@@ -63,22 +76,35 @@ timeline shows when that happens).
 Measured on Windows 11 with `haiku`: first action 1.1-1.4 s after the command,
 ~1.8-2.4k input tokens per step.
 
+### Voice and live screen events (measured, Windows 11, CPU only)
+
+| Stage | Latency |
+|---|---|
+| Speech-to-text decode (Parakeet v3 int8, 1.5-2.3 s of speech) | 60-136 ms |
+| End of speech -> final transcript, push-to-talk | ~190-265 ms |
+| End of speech -> final transcript, VAD (300 ms silence) | ~500 ms |
+| UI action -> matching UI Automation event | 7-20 ms |
+| Model-free action (snapshot + resolve + click) | ~27 ms |
+| End of speech -> first agent action (claude-agent/haiku) | ~1.46 s |
+
+Speech never leaves the machine. Parakeet v3 covers 25 European languages
+including Italian.
+
 ## Layout
 
 | Crate | Purpose |
 |---|---|
 | `wingsuit-core` | Snapshot model, prompt rendering, the line-based action language |
-| `wingsuit-windows` | UI Automation snapshot (one cached call) and action execution |
+| `wingsuit-windows` | UI Automation snapshot (one cached call), action execution, live UI events, agent cursor overlay |
 | `wingsuit-providers` | Streaming backends with usage reporting: Claude Agent (your subscription), Anthropic API, any OpenAI-compatible server |
+| `wingsuit-voice` | Microphone capture, Silero VAD, Parakeet speech-to-text (sherpa-onnx, statically linked), model download |
 | `wingsuit-cli` | The `wingsuit` binary |
 
 ## Roadmap
 
 1. **Spike (now):** pass = median speech-to-first-action under 1.5 s on 20
    scripted tasks.
-2. **Voice:** push-to-talk, Silero VAD, local streaming speech recognition
-   (Parakeet v3 via sherpa-onnx; model downloaded on first run), eager
-   end-of-turn.
+2. **Voice (in):** push-to-talk + VAD, local streaming Parakeet, live UI events. Next: event bus feeding a persistent model session, reflex layer for simple commands, acting on partial transcripts.
 3. **Overlay app:** Tauri 2 tray app with a click-through overlay showing what
    the agent is about to do; moving the mouse takes control back.
 4. **More subscription backends:** Sign in with ChatGPT, GitHub Copilot SDK

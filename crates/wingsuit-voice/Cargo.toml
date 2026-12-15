@@ -1,0 +1,16 @@
+[package]
+name = "wingsuit-voice"
+description = "Wingsuit voice input: microphone capture, VAD and local speech recognition."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+futures-util = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+sherpa-onnx = "2"
+cpal = "0.18"
+bzip2 = "0.6"
+tar = "0.4"
