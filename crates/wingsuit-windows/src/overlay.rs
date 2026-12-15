@@ -10,6 +10,7 @@
 //! `wingsuit restore-cursor` (or sign out) to get the cursor back.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
-    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BitBlt, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
@@ -26,14 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, MSG, OCR_APPSTARTING,
     OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
     OCR_UP, OCR_WAIT, PM_REMOVE, PeekMessageW, RegisterClassW, SPI_SETCURSORS, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, ShowWindow, SystemParametersInfoW, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
 
 /// Base size of the overlay window at 96 DPI (room for the ripple).
-const BASE_SIZE: i32 = 84;
+const BASE_SIZE: i32 = 72;
 /// Ripple length.
 const RIPPLE: f32 = 0.6;
 /// Fade out after this long without a new target.
@@ -149,13 +150,126 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-struct Painter {
-    hwnd: HWND,
-    size: i32,
-    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+/// A 32-bit top-down DIB selected into its own memory DC.
+struct Surface {
+    dc: HDC,
     bitmap: HGDIOBJ,
     old: HGDIOBJ,
     pixels: *mut u32,
+}
+
+impl Surface {
+    fn new(size: i32) -> Result<Self> {
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            ReleaseDC(None, screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: size,
+                    biHeight: -size, // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+            let bitmap: HGDIOBJ = dib.into();
+            let old = SelectObject(dc, bitmap);
+            Ok(Self { dc, bitmap, old, pixels: bits.cast() })
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// Latest patch, capture counter, and where it was captured.
+type Patch = (Vec<u32>, u64, (i32, i32));
+
+/// Grabs the screen under the overlay on its own thread while a ripple runs.
+/// A screen BitBlt costs ~7 ms (GPU readback), so doing it in the render loop
+/// would drop frames; the render loop just uses the latest patch.
+struct Grabber {
+    /// Top-left of the patch to capture, or None when idle.
+    want: Arc<Mutex<Option<(i32, i32)>>>,
+    /// Latest captured patch (BGRA, top-down), a counter bumped per capture,
+    /// and the top-left it was captured at.
+    latest: Arc<Mutex<Patch>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Grabber {
+    fn start(size: i32) -> Self {
+        let want = Arc::new(Mutex::new(None::<(i32, i32)>));
+        let latest: Arc<Mutex<Patch>> = Arc::new(Mutex::new((vec![0u32; (size * size) as usize], 0, (i32::MIN, i32::MIN))));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (w, l, s) = (want.clone(), latest.clone(), stop.clone());
+        let _ = std::thread::Builder::new().name("wingsuit-overlay-grab".into()).spawn(move || {
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+            let Ok(surface) = Surface::new(size) else { return };
+            let n = (size * size) as usize;
+            while !s.load(Ordering::Relaxed) {
+                let at = *w.lock().unwrap();
+                let Some((x, y)) = at else {
+                    std::thread::sleep(Duration::from_millis(4));
+                    continue;
+                };
+                let started = Instant::now();
+                let ok = unsafe {
+                    let screen = GetDC(None);
+                    let ok = BitBlt(surface.dc, 0, 0, size, size, Some(screen), x, y, SRCCOPY).is_ok();
+                    ReleaseDC(None, screen);
+                    ok
+                };
+                if ok {
+                    let px = unsafe { std::slice::from_raw_parts(surface.pixels, n) };
+                    let mut g = l.lock().unwrap();
+                    g.0.copy_from_slice(px);
+                    g.1 += 1;
+                    g.2 = (x, y);
+                }
+                // ~60 captures/s is plenty for a 0.6 s effect; capturing flat out
+                // makes the compositor itself drop frames.
+                if let Some(rest) = Duration::from_millis(16).checked_sub(started.elapsed()) {
+                    std::thread::sleep(rest);
+                }
+            }
+        });
+        Self { want, latest, stop }
+    }
+}
+
+impl Drop for Grabber {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Painter {
+    hwnd: HWND,
+    size: i32,
+    /// What we draw and hand to UpdateLayeredWindow.
+    out: Surface,
+    /// The screen under the cursor (latest patch from the grabber).
+    bg: Vec<u32>,
+    bg_seq: u64,
+    grabber: Grabber,
+    /// Debug: dump ripple frames as BMPs into this directory (WINGSUIT_OVERLAY_DUMP).
+    dump: Option<std::path::PathBuf>,
 }
 
 impl Painter {
@@ -188,30 +302,20 @@ impl Painter {
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let size = BASE_SIZE * dpi / 96;
 
-            let screen = GetDC(None);
-            let mem_dc = CreateCompatibleDC(Some(screen));
-            ReleaseDC(None, screen);
-            let info = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: size,
-                    biHeight: -size, // top-down
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits = std::ptr::null_mut();
-            let dib = CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let bitmap: HGDIOBJ = dib.into();
-            let old = SelectObject(mem_dc, bitmap);
-            Ok(Self { hwnd, size, mem_dc, bitmap, old, pixels: bits.cast() })
+            let dump = std::env::var_os("WINGSUIT_OVERLAY_DUMP").map(std::path::PathBuf::from);
+            Ok(Self {
+                hwnd,
+                size,
+                out: Surface::new(size)?,
+                bg: vec![0; (size * size) as usize],
+                bg_seq: 0,
+                grabber: Grabber::start(size),
+                dump,
+            })
         }
     }
 
-    fn run(self, rx: Receiver<Cmd>) {
+    fn run(mut self, rx: Receiver<Cmd>) {
         let mut pos = (0.0f32, 0.0f32);
         let mut vel = (0.0f32, 0.0f32);
         let mut target = pos;
@@ -224,9 +328,13 @@ impl Painter {
         let start = Instant::now();
         let mut prev = Instant::now();
         let mut quitting = false;
+        let mut excluded = false;
+        let mut frame_no = 0u32;
         // WINGSUIT_OVERLAY_STATS=1 prints frame pacing and paint cost on exit.
         let stats = std::env::var_os("WINGSUIT_OVERLAY_STATS").is_some();
         let (mut frames, mut paint_total, mut max_gap, mut first_frame) = (0u32, Duration::ZERO, Duration::ZERO, None::<Instant>);
+        let (mut captures, mut capture_total) = (0u32, Duration::ZERO);
+        let (mut ripple_frames, mut ripple_time) = (0u32, 0.0f32);
 
         loop {
             for cmd in rx.try_iter() {
@@ -303,8 +411,31 @@ impl Painter {
                 // so slow movement glides instead of stepping pixel by pixel.
                 let fx = pos.0 - pos.0.floor();
                 let fy = pos.1 - pos.1.floor();
+                // Refraction needs the pixels under us: while the ripple runs, keep
+                // the overlay out of screen capture and grab the patch beneath it.
+                let rippling = ripple >= 0.0;
+                if rippling != excluded {
+                    excluded = rippling;
+                    unsafe {
+                        let _ = SetWindowDisplayAffinity(self.hwnd, if rippling { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+                    }
+                }
+                let tc = Instant::now();
+                let have_bg = self.update_background(rippling, (pos.0.floor(), pos.1.floor()));
+                if stats && have_bg {
+                    captures += 1;
+                    capture_total += tc.elapsed();
+                }
+                if stats && rippling {
+                    ripple_frames += 1;
+                    ripple_time += dt;
+                }
                 let tp = Instant::now();
-                self.paint(t, ripple, fx, fy);
+                self.paint(t, ripple, fx, fy, have_bg);
+                if have_bg && let Some(dir) = &self.dump {
+                    self.dump_frame(dir, frame_no);
+                }
+                frame_no += 1;
                 if stats {
                     paint_total += tp.elapsed();
                     frames += 1;
@@ -336,63 +467,167 @@ impl Painter {
         if stats && frames > 0 {
             let span = first_frame.map(|f| f.elapsed().as_secs_f32()).unwrap_or(1.0);
             eprintln!(
-                "overlay: {frames} frames, {:.0} fps, paint {:.0} µs/frame avg, worst frame gap {:.1} ms",
+                "overlay: {frames} frames, {:.0} fps, paint {:.0} us/frame avg, worst frame gap {:.1} ms, screen capture {:.0} us avg over {captures} ripple frames",
                 frames as f32 / span,
                 paint_total.as_secs_f64() * 1e6 / frames as f64,
-                max_gap.as_secs_f64() * 1e3
+                max_gap.as_secs_f64() * 1e3,
+                if captures > 0 { capture_total.as_secs_f64() * 1e6 / captures as f64 } else { 0.0 }
+            );
+            let idle_frames = frames.saturating_sub(ripple_frames);
+            eprintln!(
+                "overlay: during ripples {:.0} fps, otherwise {:.0} fps",
+                ripple_frames as f32 / ripple_time.max(1e-3),
+                idle_frames as f32 / (span - ripple_time).max(1e-3)
             );
         }
         restore_system_cursor();
     }
 
-    /// Draw the cursor into the DIB as premultiplied BGRA, fragment-shader
-    /// style (one function of distance per pixel):
-    /// - a borderless white dot with a crisp, ~1 px anti-aliased edge;
-    /// - on arrival: the dot flashes, then a sharp ring expands with an
-    ///   ease-out curve, thinning and fading, followed by a fainter echo ring.
-    fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32) {
+    /// Point the grabber at the patch under the overlay (or idle it) and take
+    /// its newest capture. Returns whether a background is available.
+    fn update_background(&mut self, rippling: bool, pos: (f32, f32)) -> bool {
+        let half = self.size / 2;
+        let at = (pos.0 as i32 - half, pos.1 as i32 - half);
+        *self.grabber.want.lock().unwrap() = rippling.then_some(at);
+        if !rippling {
+            self.bg_seq = 0;
+            return false;
+        }
+        let g = self.grabber.latest.lock().unwrap();
+        // Only use a patch captured at this exact spot (not the previous ripple's).
+        if g.2 == at && g.1 != self.bg_seq {
+            self.bg.copy_from_slice(&g.0);
+            self.bg_seq = g.1;
+        }
+        self.bg_seq != 0 && g.2 == at
+    }
+
+    /// Draw the cursor into `out` as premultiplied BGRA, fragment-shader style.
+    ///
+    /// - A borderless white dot with a crisp, ~1 px anti-aliased edge.
+    /// - On arrival, a refraction wave: a smooth bump travels outwards and bends
+    ///   the screen beneath it like light through water (each pixel samples the
+    ///   captured background displaced along the wave's slope), with a faint
+    ///   sheen on its leading edge. No outlines.
+    fn paint(&self, t: f32, ripple: f32, fx: f32, fy: f32, have_bg: bool) {
+        let n = self.size as usize;
         let s = self.size as f32;
         let scale = s / BASE_SIZE as f32;
         let (cx, cy) = (s / 2.0 + fx, s / 2.0 + fy);
         let breathe = (t * 3.0).sin() * 0.5 + 0.5;
         let r = (8.0 + breathe * 0.6) * scale;
-        let aa = 0.75 * scale; // half-width of the anti-aliased edge, in px
+        let aa = 0.75 * scale;
 
-        // Ripple parameters for this frame.
-        let ring = |p: f32, strength: f32| -> Option<(f32, f32, f32)> {
-            if !(0.0..1.0).contains(&p) {
-                return None;
-            }
+        // Wave state for this frame.
+        let wave = (ripple >= 0.0 && have_bg).then(|| {
+            let p = ripple;
             let e = 1.0 - (1.0 - p).powi(3); // ease-out cubic
-            let radius = r + e * 24.0 * scale;
-            let width = (1.6 - 0.9 * p) * scale; // thins as it grows
-            let alpha = (1.0 - p).powi(2) * strength;
-            Some((radius, width, alpha))
-        };
-        let (main, echo, flash) = if ripple >= 0.0 {
-            (ring(ripple, 0.75), ring((ripple - 0.18) / 0.82, 0.35), (1.0 - ripple / 0.35).max(0.0) * 0.35)
-        } else {
-            (None, None, 0.0)
-        };
+            let radius = r + (2.0 + e * 15.0) * scale; // small: travels ~15 px
+            let width = (3.0 + 2.5 * p) * scale; // spreads as it travels
+            let amp = (1.0 - p).powf(1.6); // fades out
+            (radius, width, amp)
+        });
+        let flash = if ripple >= 0.0 { (1.0 - ripple / 0.3).max(0.0) * 0.3 } else { 0.0 };
         let dot_alpha = 0.6 + flash;
 
-        let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.size * self.size) as usize) };
-        for y in 0..self.size {
-            for x in 0..self.size {
+        let out = unsafe { std::slice::from_raw_parts_mut(self.out.pixels, n * n) };
+        let bg = &self.bg;
+        // Bilinear sample of the background, returns (b, g, r) in 0..255.
+        let sample = |x: f32, y: f32| -> (f32, f32, f32) {
+            let x = x.clamp(0.0, s - 1.001);
+            let y = y.clamp(0.0, s - 1.001);
+            let (x0, y0) = (x as usize, y as usize);
+            let (tx, ty) = (x - x0 as f32, y - y0 as f32);
+            let at = |xx: usize, yy: usize| {
+                let p = bg[yy * n + xx];
+                (((p) & 0xFF) as f32, ((p >> 8) & 0xFF) as f32, ((p >> 16) & 0xFF) as f32)
+            };
+            let (a, b, c, d) = (at(x0, y0), at(x0 + 1, y0), at(x0, y0 + 1), at(x0 + 1, y0 + 1));
+            let lerp = |p: f32, q: f32, t: f32| p + (q - p) * t;
+            (
+                lerp(lerp(a.0, b.0, tx), lerp(c.0, d.0, tx), ty),
+                lerp(lerp(a.1, b.1, tx), lerp(c.1, d.1, tx), ty),
+                lerp(lerp(a.2, b.2, tx), lerp(c.2, d.2, tx), ty),
+            )
+        };
+
+        for y in 0..n {
+            for x in 0..n {
                 let dx = x as f32 + 0.5 - cx;
                 let dy = y as f32 + 0.5 - cy;
-                let d = (dx * dx + dy * dy).sqrt();
-                // crisp disc: coverage falls from 1 to 0 across ~1.5 px at the edge
-                let mut a = ((r - d) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * dot_alpha;
-                for (radius, width, alpha) in [main, echo].into_iter().flatten() {
-                    // crisp ring: anti-aliased band of the given width
-                    let band = ((width * 0.5 - (d - radius).abs()) / (2.0 * aa) + 0.5).clamp(0.0, 1.0);
-                    a = a.max(band * alpha);
+                let d = (dx * dx + dy * dy).sqrt().max(1e-4);
+
+                // Refraction layer (premultiplied colour + alpha).
+                let (mut lb, mut lg, mut lr, mut la) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                if let Some((radius, width, amp)) = wave
+                    && ((d - radius) / width).abs() < 2.6
+                {
+                    // (outside ±2.6 widths the bump is < 0.1% — skip the work)
+                    let u = (d - radius) / width;
+                    let g = (-u * u).exp(); // bump profile
+                    let slope = -2.0 * u * g; // its derivative, sign = which side of the crest
+                    let mask = (g * 2.2).min(1.0) * amp.min(1.0).sqrt();
+                    if mask > 0.004 {
+                        // bend: sample further out on the inner side, inward on the outer side
+                        let disp = slope * amp * 2.6 * scale;
+                        let (sx, sy) = (x as f32 + 0.5 - dx / d * disp - 0.5, y as f32 + 0.5 - dy / d * disp - 0.5);
+                        let (b, gg, rr) = sample(sx, sy);
+                        // faint sheen where the wave faces outwards (leading edge)
+                        let sheen = (slope.max(0.0) * amp * 38.0).min(40.0);
+                        lb = (b + sheen).min(255.0) * mask;
+                        lg = (gg + sheen).min(255.0) * mask;
+                        lr = (rr + sheen).min(255.0) * mask;
+                        la = mask;
+                    }
                 }
-                let a8 = (a.min(1.0) * 255.0).round() as u32;
-                px[(y * self.size + x) as usize] = (a8 << 24) | (a8 << 16) | (a8 << 8) | a8;
+
+                // Dot on top: crisp disc, premultiplied white.
+                let da = ((r - d) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * dot_alpha.min(1.0);
+                let a = da + la * (1.0 - da);
+                let w = 255.0 * da;
+                let b = w + lb * (1.0 - da);
+                let g = w + lg * (1.0 - da);
+                let rr = w + lr * (1.0 - da);
+                out[y * n + x] = ((a * 255.0).round() as u32) << 24
+                    | (rr.round() as u32) << 16
+                    | (g.round() as u32) << 8
+                    | b.round() as u32;
             }
         }
+    }
+
+    /// Debug: write the frame composited over the captured background as a BMP.
+    fn dump_frame(&self, dir: &std::path::Path, no: u32) {
+        let n = self.size as usize;
+        let out = unsafe { std::slice::from_raw_parts(self.out.pixels, n * n) };
+        let bg = &self.bg;
+        let mut px = Vec::with_capacity(n * n * 4);
+        for y in (0..n).rev() {
+            for x in 0..n {
+                let (o, b) = (out[y * n + x], bg[y * n + x]);
+                let a = (o >> 24) & 0xFF;
+                for sh in [0, 8, 16] {
+                    let c = ((o >> sh) & 0xFF) + (((b >> sh) & 0xFF) * (255 - a)) / 255;
+                    px.push(c.min(255) as u8);
+                }
+                px.push(255);
+            }
+        }
+        let size = 54 + px.len() as u32;
+        let mut f = Vec::with_capacity(size as usize);
+        f.extend_from_slice(b"BM");
+        f.extend_from_slice(&size.to_le_bytes());
+        f.extend_from_slice(&[0, 0, 0, 0]);
+        f.extend_from_slice(&54u32.to_le_bytes());
+        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&(n as i32).to_le_bytes());
+        f.extend_from_slice(&(n as i32).to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&32u16.to_le_bytes());
+        f.extend_from_slice(&[0u8; 24]);
+        f.extend_from_slice(&px);
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(format!("ripple_{no:05}.bmp")), f);
     }
 
     fn present(&self, pos: (f32, f32), alpha: f32) {
@@ -413,7 +648,7 @@ impl Painter {
                 None,
                 Some(&dst),
                 Some(&size),
-                Some(self.mem_dc),
+                Some(self.out.dc),
                 Some(&src),
                 COLORREF(0),
                 Some(&blend),
@@ -426,9 +661,6 @@ impl Painter {
 impl Drop for Painter {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.mem_dc, self.old);
-            let _ = DeleteObject(self.bitmap);
-            let _ = DeleteDC(self.mem_dc);
             let _ = DestroyWindow(self.hwnd);
         }
     }
