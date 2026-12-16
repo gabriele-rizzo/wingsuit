@@ -105,6 +105,21 @@ impl Pipeline {
         events
     }
 
+    /// Parakeet only (its partials re-transcribe the utterance); Apple's
+    /// recognizer streams, so partials cost nothing extra.
+    pub fn set_partial_window(&mut self, _window: Option<Duration>) {}
+
+    /// Forget the utterance in progress (after skipping audio the pipeline
+    /// fell behind on).
+    pub fn reset(&mut self) {
+        self.session = None;
+        self.heard = 0;
+        self.preroll.clear();
+        if let Some(vad) = &mut self.vad {
+            vad.force_end();
+        }
+    }
+
     /// End the turn now (push-to-talk released). Returns the final transcript.
     pub fn end_turn(&mut self) -> Option<VoiceEvent> {
         if self.heard == 0 {

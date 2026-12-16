@@ -32,6 +32,7 @@
 //! expect Display is 56     text that will appear when the task worked; checked
 //!                          locally from live UI events instead of another model call
 //! done Saved.              task finished
+//! ignore                   the speech wasn't for Wingsuit (background audio)
 //! ```
 
 /// Which element an action refers to, as written by the model.
@@ -155,8 +156,12 @@ pub enum ParseError {
 const VERBS: &[&str] = &[
     "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
     "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to", "learn",
-    "wait", "say", "expect", "done", "read",
+    "wait", "say", "expect", "done", "read", "ignore",
 ];
+
+/// The summary of `ignore`: speech heard without the wake phrase that wasn't
+/// an instruction (a video, the TV, someone else talking).
+pub const IGNORED: &str = "(not meant for me)";
 
 /// Parse one line. Blank lines, comments (`#`, `//`) and code fences return `None`.
 pub fn parse_line(line: &str) -> Option<Result<Action, ParseError>> {
@@ -269,6 +274,7 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "expect" if !rest.is_empty() => Ok(Action::Expect(unquote(rest))),
         "expect" => Err(ParseError::MissingArg(verb.into())),
         "done" => Ok(Action::Done(unquote(rest))),
+        "ignore" => Ok(Action::Done(IGNORED.into())),
         _ => Err(ParseError::Prose),
     }
 }
@@ -325,6 +331,11 @@ fn unquote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ignore_is_a_done_that_says_not_for_me() {
+        assert_eq!(parse_line("ignore"), Some(Ok(Action::Done(IGNORED.into()))));
+    }
+
     use super::*;
 
     fn p(s: &str) -> Action {

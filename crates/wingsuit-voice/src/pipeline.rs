@@ -52,7 +52,10 @@ pub struct Pipeline {
     /// Last ~0.4 s before speech was detected, so the first syllable isn't lost.
     preroll: VecDeque<f32>,
     in_speech: bool,
-    samples_at_last_partial: usize,
+    /// The next partial is due once the utterance is this long (samples).
+    next_partial_at: usize,
+    /// Partials only transcribe this much of the start (samples).
+    partial_window: Option<usize>,
 }
 
 const PREROLL: usize = (SAMPLE_RATE as usize) * 2 / 5;
@@ -90,7 +93,8 @@ impl Pipeline {
             utterance: Vec::new(),
             preroll: VecDeque::with_capacity(PREROLL),
             in_speech: false,
-            samples_at_last_partial: 0,
+            next_partial_at: 0,
+            partial_window: None,
         };
         // Warm up: the first decode is much slower (allocations, caches).
         let _ = p.transcriber.transcribe(&vec![0.0; SAMPLE_RATE as usize / 2]);
@@ -120,7 +124,7 @@ impl Pipeline {
                     self.in_speech = true;
                     self.utterance.clear();
                     self.utterance.extend(self.preroll.drain(..));
-                    self.samples_at_last_partial = 0;
+                    self.next_partial_at = 0;
                     events.push(VoiceEvent::SpeechStart { at: Instant::now() });
                 }
                 if self.in_speech {
@@ -145,14 +149,48 @@ impl Pipeline {
             }
         }
         let every = (self.config.partial_every.as_secs_f32() * SAMPLE_RATE as f32) as usize;
-        if self.in_speech && every > 0 && self.utterance.len() >= self.samples_at_last_partial + every {
-            self.samples_at_last_partial = self.utterance.len();
-            let (text, decode) = self.transcriber.transcribe(&self.utterance);
+        if self.in_speech && every > 0 && self.utterance.len() >= self.next_partial_at.max(every) {
+            // Each partial re-transcribes the utterance from its start, so the
+            // cost grows with its length: a video talking on without pauses
+            // made decoding fall behind the microphone by minutes.
+            let audio = match self.partial_window {
+                Some(w) if self.utterance.len() > w => {
+                    // Nothing new in the window since the last partial.
+                    if self.next_partial_at > w {
+                        return events;
+                    }
+                    &self.utterance[..w]
+                }
+                _ => &self.utterance[..],
+            };
+            let (text, decode) = self.transcriber.transcribe(audio);
+            // Pace: wait at least twice as long as decoding took.
+            let paced = (decode.as_secs_f32() * 2.0 * SAMPLE_RATE as f32) as usize;
+            self.next_partial_at = self.utterance.len() + every.max(paced);
             if !text.is_empty() {
                 events.push(VoiceEvent::Partial { text, at: Instant::now(), decode });
             }
         }
         events
+    }
+
+    /// Partials transcribe only the first `window` of an utterance (`None`:
+    /// all of it). Enough to spot the wake phrase, which has to come first,
+    /// at a fixed cost however long a video talks.
+    pub fn set_partial_window(&mut self, window: Option<Duration>) {
+        self.partial_window = window.map(|w| (w.as_secs_f32() * SAMPLE_RATE as f32) as usize);
+    }
+
+    /// Forget the utterance in progress and the VAD's state (after skipping
+    /// audio the pipeline fell behind on).
+    pub fn reset(&mut self) {
+        self.in_speech = false;
+        self.next_partial_at = 0;
+        self.utterance.clear();
+        self.preroll.clear();
+        if let Some(vad) = &self.vad {
+            vad.reset();
+        }
     }
 
     /// End the turn now (push-to-talk released). Returns the final transcript.
@@ -166,7 +204,7 @@ impl Pipeline {
 
     fn finish(&mut self, audio: &[f32]) -> VoiceEvent {
         self.in_speech = false;
-        self.samples_at_last_partial = 0;
+        self.next_partial_at = 0;
         self.utterance.clear();
         let (text, decode) = self.transcriber.transcribe(audio);
         VoiceEvent::Final {

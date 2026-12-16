@@ -194,6 +194,16 @@ app = "Google Chrome"
 check = ["Display is 81"]
 check_window = "Calculator"
 tags = ["fast", "cross-app"]
+[[task]]
+id = "reflex-open-current-app"
+instruction = "can you open chrome"
+app = "Google Chrome"
+setup = ["key ctrl+t"]
+cleanup = ["key ctrl+w"]
+# Chrome is already in front: done, without clicking the "Chrome" (three dots) menu.
+check_absent = ["New Incognito window"]
+tags = ["reflex", "web"]
+
 # ── A local form (evals/fixtures/form.html, nothing is sent) ────────────────
 # Fields with text the model only sees when it asks (read) or when the
 # instruction is about text.

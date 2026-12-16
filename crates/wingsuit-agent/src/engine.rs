@@ -82,6 +82,11 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// End the follow-up window now: the next instruction needs the wake phrase.
+fn close_follow_up() {
+    FOLLOW_UP_UNTIL.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn open_follow_up() {
     FOLLOW_UP_UNTIL.store(now_ms() + FOLLOW_UP.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
 }
@@ -152,9 +157,20 @@ const TICK: &str = "\u{0}";
 pub(crate) enum Voice {
     SpeechStart,
     Partial(String),
-    Final { text: String, speech_end: Instant },
+    /// `addressed`: push-to-talk, the wake phrase, an answer to a question,
+    /// or what follows a bare "Hey Wingsuit". Otherwise it was only heard
+    /// while the follow-up window was open (or a command ran) and may be a
+    /// video or someone else talking.
+    Final { text: String, speech_end: Instant, addressed: bool },
     End,
 }
+
+/// Speech heard without the wake phrase longer than this is narration (a
+/// video, the TV), not an instruction: dropped without asking the model.
+const UNADDRESSED_MAX_WORDS: usize = 30;
+/// Unaddressed speech longer than this skips the reflex layer (the model
+/// decides whether it was meant for Wingsuit at all).
+const UNADDRESSED_REFLEX_WORDS: usize = 6;
 
 enum Req {
     Turn { text: String, image: Option<Vec<u8>>, chunks: mpsc::UnboundedSender<String>, done: oneshot::Sender<Result<TurnResult>> },
@@ -302,6 +318,8 @@ pub(crate) struct Engine<'a> {
     /// Recent commands and how they ended, recapped for the smart brain (its
     /// session starts fresh for every command).
     recent: VecDeque<String>,
+    /// The command being run was heard without the wake phrase (see Voice::Final).
+    pub(crate) heard_unaddressed: bool,
     /// Someone can answer confirmations and questions (false in the eval:
     /// the command stops instead of waiting).
     interactive: bool,
@@ -331,7 +349,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -462,6 +480,19 @@ impl<'a> Engine<'a> {
         (first, ok)
     }
 
+    /// Whether `window` is the app called `name` ("chrome", "calculator"):
+    /// its title or its executable says so.
+    fn window_is_app(&self, window: &crate::platform::Window, name: &str) -> bool {
+        let name = name.to_lowercase();
+        let words: Vec<&str> = name.split_whitespace().filter(|w| w.len() > 2).collect();
+        if words.is_empty() {
+            return false;
+        }
+        let title = window.get_name().unwrap_or_default().to_lowercase();
+        let exe = self.backend.process_name(window);
+        words.iter().all(|w| title.contains(w)) || words.iter().any(|w| exe.contains(w))
+    }
+
     fn look(&self, rect: Rect) {
         if let (Some(o), false) = (&self.overlay, rect.is_empty()) {
             let (x, y) = rect.center();
@@ -480,8 +511,15 @@ impl<'a> Engine<'a> {
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = self.command_inner(text, t0, voice).await;
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-        // Keep the conversation open for a follow-up without the wake phrase.
-        open_follow_up();
+        // Keep the conversation open for a follow-up without the wake phrase,
+        // unless what we heard wasn't for us: then a video talking on can't
+        // keep it open forever.
+        if r.as_ref().is_ok_and(|rep| rep.outcome.contains(wingsuit_core::action::IGNORED)) {
+            log!("   not an instruction: the next one needs the wake phrase");
+            close_follow_up();
+        } else {
+            open_follow_up();
+        }
         r
     }
 
@@ -530,8 +568,26 @@ impl<'a> Engine<'a> {
             snap.snapshot.node_count
         );
 
+        // Heard without the wake phrase and more than a few words: let the model
+        // decide whether it was meant for us before anything runs.
+        let reflex_ok = !self.heard_unaddressed || text.split_whitespace().count() <= UNADDRESSED_REFLEX_WORDS;
+        // 0. "Open Chrome" when Chrome is what's in front (switched to above, or
+        // already there): nothing to do. Without this the reflex layer clicked
+        // the element named like the app: Chrome's three-dots menu is "Chrome".
+        if !self.agent.no_reflex
+            && reflex_ok
+            && let Some(name) = win::app_launch_target(text)
+            && self.window_is_app(&window, &name)
+        {
+            log!("[end+{:>4} ms] {name} is already in front: done (no model)", ms(Instant::now()));
+            emit(AgentEvent::Finished { finished: true, stopped: false });
+            return Ok(report("launch", Some(Instant::now()), true, "done", Usage::default(), vec![format!("switch_to {name}")]));
+        }
+
         // 1. Reflex layer.
         if !self.agent.no_reflex
+            && reflex_ok
+            && win::app_launch_target(text).is_none()
             && let Some(plan) = wingsuit_core::reflex::plan(text, &snap.snapshot)
         {
             log!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
@@ -543,6 +599,7 @@ impl<'a> Engine<'a> {
 
         // 1b. "Open Chrome": launch the app directly, no model.
         if !self.agent.no_reflex
+            && reflex_ok
             && let Some(name) = win::app_launch_target(text)
             && crate::platform::apps::find(&name).is_some()
         {
@@ -720,6 +777,9 @@ impl<'a> Engine<'a> {
                 let mut m = String::new();
                 if first_for_brain {
                     m.push_str(&format!("Instruction: {text}\n"));
+                    if self.heard_unaddressed {
+                        m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
+                    }
                     let me = std::process::id();
                     let others: Vec<String> = open_windows
                         .iter()
@@ -1193,7 +1253,9 @@ impl<'a> Engine<'a> {
             (None, false, true) => "stopped by the user".into(),
             (None, false, false) => "not finished".into(),
         };
-        self.recent.push_back(format!("\"{text}\" -> {}", win::short(&outcome, 200)));
+        if !outcome.contains(wingsuit_core::action::IGNORED) {
+            self.recent.push_back(format!("\"{text}\" -> {}", win::short(&outcome, 200)));
+        }
         if self.recent.len() > 4 {
             self.recent.pop_front();
         }
@@ -1538,7 +1600,7 @@ pub async fn live_until(
                     }
                     forward(e, &send);
                 });
-                send(Voice::Final { text: fin, speech_end });
+                send(Voice::Final { text: fin, speech_end, addressed: true });
             }
             let _ = next_rx.recv();
             send(Voice::End);
@@ -1558,13 +1620,33 @@ pub async fn live_until(
         // Wake word state: heard in the current utterance, or "Hey Wingsuit"
         // said alone and we're waiting for the command.
         let mut woke_now = false;
+        // The utterance after a bare "Hey Wingsuit" is addressed to us.
+        let mut after_bare_wake = false;
         let mut awaiting_until: Option<Instant> = None;
         loop {
             if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
                 send(Voice::End);
                 return;
             }
-            let Ok(chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
+            let Ok(mut chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
+            // Never work on stale audio: if transcription fell behind the
+            // microphone (it once lagged by minutes on a video talking non-stop),
+            // skip what's waiting and start fresh. Otherwise old speech would be
+            // heard as new, and as push-to-talk if the key is down now.
+            let mut waiting = Vec::new();
+            while let Ok(more) = mic.rx.try_recv() {
+                waiting.push(more);
+            }
+            let behind: usize = waiting.iter().map(Vec::len).sum();
+            if behind > 2 * wingsuit_voice::SAMPLE_RATE as usize {
+                log!("[voice] fell {:.1} s behind the microphone: skipped it", behind as f32 / wingsuit_voice::SAMPLE_RATE as f32);
+                pipeline.reset();
+                woke_now = false;
+                continue;
+            }
+            for more in waiting {
+                chunk.extend(more);
+            }
             let ptt = crate::platform::keys_down(&ptt_keys);
             if ptt || held {
                 if ptt {
@@ -1576,11 +1658,12 @@ pub async fn live_until(
                             send(Voice::SpeechStart);
                         }
                     }
+                    pipeline.set_partial_window(None);
                     for e in pipeline.push(&chunk) {
                         match e {
                             VoiceEvent::SpeechStart { .. } if !wake_word => send(Voice::SpeechStart),
                             VoiceEvent::Partial { text, .. } => send(Voice::Partial(text)),
-                            VoiceEvent::Final { text, .. } if wake_word => send(Voice::Final { text, speech_end: Instant::now() }),
+                            VoiceEvent::Final { text, .. } if wake_word => send(Voice::Final { text, speech_end: Instant::now(), addressed: true }),
                             _ => {}
                         }
                     }
@@ -1593,7 +1676,7 @@ pub async fn live_until(
                     Some(VoiceEvent::Final { text, .. }) => text,
                     _ => String::new(),
                 };
-                send(Voice::Final { text, speech_end });
+                send(Voice::Final { text, speech_end, addressed: true });
                 continue;
             }
             if !wake_word {
@@ -1611,6 +1694,8 @@ pub async fn live_until(
                 awaiting_until = None;
                 emit(AgentEvent::FollowUpEnded);
             }
+            // Only listening for the wake phrase: partials need just the start.
+            pipeline.set_partial_window(if woke_now || awaiting_until.is_some() { None } else { Some(Duration::from_secs(4)) });
             for e in pipeline.push(&chunk) {
                 match e {
                     VoiceEvent::SpeechStart { .. } => {
@@ -1638,15 +1723,26 @@ pub async fn live_until(
                             emit(AgentEvent::Woke);
                             send(Voice::SpeechStart);
                         }
-                        if woke_now || stripped.is_some() || awaiting_until.is_some() {
+                        if stripped.is_some() {
+                            log!("[wake] on \"{text}\"");
+                        }
+                        // A noisy partial ("a wing sit…") woke it, but the final
+                        // transcript has no wake phrase: not for us.
+                        if woke_now && stripped.is_none() && awaiting_until.is_none() {
+                            log!("[wake] a partial matched, the final didn't: dropped \"{text}\"");
+                            emit(AgentEvent::FollowUpEnded);
+                        } else if stripped.is_some() || awaiting_until.is_some() {
+                            let addressed = stripped.is_some() || after_bare_wake || EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
                             let command = stripped.unwrap_or(text);
                             if command.trim().is_empty() {
                                 // "Hey Wingsuit" alone: listen for the command next.
                                 awaiting_until = Some(Instant::now() + Duration::from_secs(8));
+                                after_bare_wake = true;
                                 open_follow_up();
                             } else {
                                 awaiting_until = None;
-                                send(Voice::Final { text: command, speech_end });
+                                after_bare_wake = false;
+                                send(Voice::Final { text: command, speech_end, addressed });
                             }
                         }
                         // Anything else is not for us and is dropped.
@@ -1706,8 +1802,15 @@ pub async fn live_until(
                     }
                 }
             }
-            Voice::Final { text, speech_end } => {
-                log!("\n[end+{:>4} ms] heard: \"{text}\"", speech_end.elapsed().as_millis());
+            Voice::Final { text, speech_end, addressed } => {
+                if !addressed && text.split_whitespace().count() > UNADDRESSED_MAX_WORDS {
+                    log!("\n[end+{:>4} ms] ignored (long, no wake phrase: background audio?): \"{}\"", speech_end.elapsed().as_millis(), win::short(&text, 120));
+                    close_follow_up();
+                    let _ = next_tx.send(());
+                    continue;
+                }
+                log!("\n[end+{:>4} ms] heard{}: \"{text}\"", speech_end.elapsed().as_millis(), if addressed { "" } else { " (no wake phrase)" });
+                engine.heard_unaddressed = !addressed;
                 emit(AgentEvent::Heard(text.clone()));
                 if let Some(rx) = prime_pending.take()
                     && let Ok(Ok(r)) = rx.await
@@ -1720,6 +1823,7 @@ pub async fn live_until(
                 {
                     log!("(command failed: {e:#})");
                 }
+                engine.heard_unaddressed = false;
                 let _ = next_tx.send(());
             }
         }
