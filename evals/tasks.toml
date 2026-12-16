@@ -217,3 +217,22 @@ app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
 check_field = { "Message" = "Thank you for your help with the order." }
 tags = ["fast", "web", "read"]
+
+# ── Vision (evals/fixtures/canvas.html: drawn on a canvas, invisible to the
+# accessibility tree; the outcome shows in the page title) ──────────────────
+
+[[task]]
+id = "vision-click"
+instruction = "click the blue square"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/canvas.html", "key enter", "wait 1200"]
+check_title = ["Canvas: blue clicked"]
+tags = ["smart", "web", "vision"]
+
+[[task]]
+id = "vision-drag"
+instruction = "drag the red circle into the box"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/canvas.html", "key enter", "wait 1200"]
+check_title = ["Canvas: red in box"]
+tags = ["smart", "web", "vision"]

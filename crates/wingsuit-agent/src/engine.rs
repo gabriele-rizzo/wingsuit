@@ -693,6 +693,12 @@ impl<'a> Engine<'a> {
                 if !first_for_brain {
                     m.push_str("\nContinue the instruction, or reply done if it is complete.");
                 }
+                // The fast brain's last step before the smart one takes over: a
+                // step that reaches the goal should say so (expect/done) instead of
+                // leaving the smart brain a paid turn just to confirm it.
+                if !smart && fast_steps + 1 == max_steps {
+                    m.push_str("\nThis is your last quick step: if these actions complete the instruction, end with expect <text that will appear> (or done); if you can't finish it, reply escalate.");
+                }
                 m
             };
             want_look = false;

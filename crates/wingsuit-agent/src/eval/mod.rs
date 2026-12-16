@@ -421,7 +421,11 @@ fn short(s: &str, n: usize) -> String {
 
 /// File URL of a folder (for `{evals_url}` in setup lines).
 pub fn file_url(path: &std::path::Path) -> String {
-    let p = path.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+    let p = path.to_string_lossy();
+    // canonicalize on Windows gives a verbatim path (\\?\C:\...), which as
+    // file:////?/C:/... makes Chrome search for it instead of opening it.
+    let p = p.strip_prefix(r"\\?\").unwrap_or(&p);
+    let p = p.replace('\\', "/").replace(' ', "%20");
     if p.starts_with('/') { format!("file://{p}") } else { format!("file:///{p}") }
 }
 
@@ -514,6 +518,7 @@ mod tests {
     fn file_urls() {
         assert_eq!(file_url(std::path::Path::new("/Users/a b/evals")), "file:///Users/a%20b/evals");
         assert_eq!(file_url(std::path::Path::new("C:\\work\\evals")), "file:///C:/work/evals");
+        assert_eq!(file_url(std::path::Path::new(r"\\?\C:\work\evals")), "file:///C:/work/evals");
     }
 
     #[test]

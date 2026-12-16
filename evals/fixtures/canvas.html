@@ -1,0 +1,96 @@
+<!doctype html>
+<!--
+  Vision eval page: everything that matters is drawn on a canvas, so the
+  accessibility tree shows nothing but the canvas itself. The outcome goes into
+  the page title, which the eval checks (check_title):
+    "Canvas: red in box"     the red circle was dragged into the box
+    "Canvas: blue clicked"   the blue square was clicked
+    "Canvas: wrong ..."      a different shape was moved or clicked
+  Nothing is sent anywhere.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Canvas test</title>
+<style>
+  html, body { margin: 0; background: #f4f4f1; font-family: system-ui, sans-serif; }
+  main { padding: 24px; }
+  canvas { background: #fff; border: 1px solid #ccc; touch-action: none; }
+</style>
+</head>
+<body>
+<main>
+<canvas id="c" width="720" height="420"></canvas>
+</main>
+<script>
+const c = document.getElementById('c');
+const g = c.getContext('2d');
+const box = { x: 500, y: 130, w: 170, h: 170 };
+const shapes = [
+  { id: 'red',   kind: 'circle',   x: 110, y: 110, r: 38, color: '#d93a3a' },
+  { id: 'blue',  kind: 'square',   x: 250, y: 300, r: 38, color: '#2f63d6' },
+  { id: 'green', kind: 'triangle', x: 330, y: 120, r: 42, color: '#2f9e57' },
+];
+let dragging = null, moved = false, offset = [0, 0];
+
+function draw() {
+  g.clearRect(0, 0, c.width, c.height);
+  g.setLineDash([8, 6]);
+  g.strokeStyle = '#555';
+  g.lineWidth = 2;
+  g.strokeRect(box.x, box.y, box.w, box.h);
+  g.setLineDash([]);
+  g.fillStyle = '#555';
+  g.font = '18px system-ui';
+  g.fillText('Box', box.x + 8, box.y - 10);
+  for (const s of shapes) {
+    g.fillStyle = s.color;
+    g.beginPath();
+    if (s.kind === 'circle') g.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    if (s.kind === 'square') g.rect(s.x - s.r, s.y - s.r, s.r * 2, s.r * 2);
+    if (s.kind === 'triangle') { g.moveTo(s.x, s.y - s.r); g.lineTo(s.x + s.r, s.y + s.r); g.lineTo(s.x - s.r, s.y + s.r); g.closePath(); }
+    g.fill();
+  }
+}
+
+function at(e) {
+  const r = c.getBoundingClientRect();
+  return [(e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height];
+}
+function hit(x, y) {
+  for (let i = shapes.length - 1; i >= 0; i--) {
+    const s = shapes[i];
+    if (Math.abs(x - s.x) <= s.r && Math.abs(y - s.y) <= s.r) return s;
+  }
+  return null;
+}
+const inBox = s => s.x > box.x && s.x < box.x + box.w && s.y > box.y && s.y < box.y + box.h;
+
+c.addEventListener('pointerdown', e => {
+  const [x, y] = at(e);
+  dragging = hit(x, y);
+  moved = false;
+  if (dragging) { offset = [x - dragging.x, y - dragging.y]; c.setPointerCapture(e.pointerId); }
+});
+c.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const [x, y] = at(e);
+  if (Math.hypot(x - offset[0] - dragging.x, y - offset[1] - dragging.y) > 3) moved = true;
+  dragging.x = x - offset[0];
+  dragging.y = y - offset[1];
+  draw();
+});
+c.addEventListener('pointerup', () => {
+  const s = dragging;
+  dragging = null;
+  if (!s) return;
+  if (moved) {
+    if (inBox(s)) document.title = s.id === 'red' ? 'Canvas: red in box' : `Canvas: wrong, ${s.id} in box`;
+  } else {
+    document.title = s.id === 'blue' ? 'Canvas: blue clicked' : `Canvas: wrong, ${s.id} clicked`;
+  }
+});
+draw();
+</script>
+</body>
+</html>
