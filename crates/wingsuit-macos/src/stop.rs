@@ -1,7 +1,7 @@
 //! The user's stop button: pressing Esc, or moving the mouse yourself while
 //! the agent cursor is showing, requests a stop (the running command is
-//! abandoned and the model's turn interrupted). The agent's own mouse
-//! movements (clicks, drags) don't count. Same as on Windows.
+//! abandoned and the model's turn interrupted). The agent's own input
+//! (clicks, drags, `key escape`) doesn't count. Same as on Windows.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,10 +48,13 @@ pub fn watch_keys() {
         let mut last_mouse = crate::input::mouse_location();
         loop {
             let down = crate::input::key_held(0x35);
-            if down && !was_down {
-                request();
+            // The agent's own Esc isn't the user's (see the Windows watcher).
+            if !agent_moving() {
+                if down && !was_down {
+                    request();
+                }
+                was_down = down;
             }
-            was_down = down;
             // The user grabbed the mouse while the agent is acting: hand back control.
             let mouse = crate::input::mouse_location();
             if let (Some(a), Some(b)) = (last_mouse, mouse) {

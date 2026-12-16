@@ -16,7 +16,7 @@
 #   wav           recording for --voice (default: synthesized, evals/audio/<id>.wav)
 #   timeout_s     default 90
 #
-# Tasks only reset state inside the apps (new Notepad/Edge tabs, Calculator
+# Tasks only reset state inside the apps (new Notepad/Chrome tabs, Calculator
 # Escape). Nothing is saved, deleted or changed in system settings.
 
 # ── Calculator ──────────────────────────────────────────────────────────────
@@ -154,13 +154,12 @@ app = "Settings"
 check = ["Device specifications"]
 tags = ["fast", "settings"]
 
-# ── Edge (each task starts in a new tab) ────────────────────────────────────
+# ── Chrome (each task starts in a new tab) ──────────────────────────────────
 
 [[task]]
 id = "web-goto"
 instruction = "go to example.com"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t"]
 check = ["Example Domain"]
 tags = ["fast", "web"]
@@ -168,8 +167,7 @@ tags = ["fast", "web"]
 [[task]]
 id = "web-repo"
 instruction = "open github.com/rust-lang/rust"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t"]
 check = ["rust-lang/rust"]
 tags = ["fast", "web"]
@@ -177,8 +175,7 @@ tags = ["fast", "web"]
 [[task]]
 id = "web-wikipedia"
 instruction = "look up the Rust programming language on Wikipedia"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t"]
 check = ["Rust (programming language)"]
 timeout_s = 120
@@ -189,8 +186,7 @@ tags = ["smart", "web"]
 [[task]]
 id = "cross-calc"
 instruction = "open the calculator and work out 9 times 9"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 check = ["Display is 81"]
 check_window = "Calculator"
 tags = ["fast", "cross-app"]
@@ -201,8 +197,7 @@ tags = ["fast", "cross-app"]
 [[task]]
 id = "form-copy-reference"
 instruction = "copy the reference code into the Confirm reference field"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
 check_field = { "Confirm reference" = "WS-48213-QX" }
 tags = ["fast", "web", "read"]
@@ -210,8 +205,7 @@ tags = ["fast", "web", "read"]
 [[task]]
 id = "form-fill"
 instruction = "fill in the form: name Ada Lovelace, email ada@example.com"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
 check_field = { "Name" = "Ada Lovelace", "Email" = "ada@example.com" }
 tags = ["fast", "web", "read"]
@@ -219,8 +213,7 @@ tags = ["fast", "web", "read"]
 [[task]]
 id = "form-fix-typo"
 instruction = "fix the typo in the message"
-app = "Edge"
-launch = "Microsoft Edge"
+app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
 check_field = { "Message" = "Thank you for your help with the order." }
 tags = ["fast", "web", "read"]

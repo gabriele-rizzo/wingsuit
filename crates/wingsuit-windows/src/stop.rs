@@ -2,7 +2,7 @@
 //!
 //! Pressing Esc, or moving the mouse yourself while the agent works, requests a
 //! stop: the running command is abandoned and the model's turn interrupted.
-//! The agent's own mouse movements (clicks, drags) don't count.
+//! The agent's own input (clicks, drags, `key escape`) doesn't count.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,7 +31,7 @@ pub fn reset() {
     STOP.store(false, Ordering::SeqCst);
 }
 
-/// Mark the next `ms` milliseconds of mouse movement as the agent's own.
+/// Mark the next `ms` milliseconds of input (mouse, Esc) as the agent's own.
 pub fn agent_input(ms: u64) {
     AGENT_INPUT_UNTIL.store(now_ms() + ms, Ordering::SeqCst);
 }
@@ -53,6 +53,13 @@ pub fn watch_keys() {
             // tap between two polls isn't missed.
             let state = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16;
             let down = state & 0x8000 != 0;
+            // The agent's own Esc (closing a menu, eval setup) isn't the user's:
+            // skip it, and leave was_down so an Esc the user is holding still
+            // counts once the agent's input is over.
+            if agent_moving() {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                continue;
+            }
             if (down && !was_down) || state & 1 != 0 {
                 request();
             }

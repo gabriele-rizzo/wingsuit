@@ -155,13 +155,14 @@ impl Backend {
         Ok(found)
     }
 
-    /// Launch an app by name and return its window once it appears (up to ~6 s).
+    /// Launch an app by name and return its window once it appears (up to ~10 s:
+    /// Store apps like Calculator can take longer than 6 s from cold).
     pub fn open_app(&self, name: &str) -> Result<(String, UIElement)> {
         let app = apps::find(name).ok_or_else(|| anyhow!("no app called \"{name}\" in the Start menu"))?;
         let before = self.foreground_window().ok().and_then(|w| w.get_native_window_handle().ok()).map(isize::from);
         apps::launch(&app)?;
         let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(6) {
+        while start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(150));
             if let Ok(fg) = self.foreground_window() {
                 let h = fg.get_native_window_handle().ok().map(isize::from);

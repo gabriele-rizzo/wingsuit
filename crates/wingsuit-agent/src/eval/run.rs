@@ -267,6 +267,9 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
 
 /// Find or launch the task's window, bring it forward, run the setup lines.
 fn prepare(backend: &Backend, task: &Task, evals_url: &str) -> Result<()> {
+    // A stop from the previous task (its timeout, a stray Esc) belongs to it,
+    // not to this task's setup.
+    crate::platform::stop::reset();
     let Some(app) = &task.app else { return Ok(()) };
     let window = match backend.find_window(app) {
         Ok(w) => w,
