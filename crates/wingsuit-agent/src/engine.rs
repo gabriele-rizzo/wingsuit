@@ -500,9 +500,12 @@ impl<'a> Engine<'a> {
         };
         crate::platform::stop::reset();
         emit(AgentEvent::Working(text.to_string()));
+        let phase = Instant::now();
         let mut window = win::pick_window(&self.backend, &self.target)?;
+        let t_pick = phase.elapsed().as_millis();
         // One scan of the open windows per command (it costs ~100-300 ms).
         let open_windows = self.backend.top_level_windows().unwrap_or_default();
+        let t_scan = phase.elapsed().as_millis() - t_pick;
         // "Open a new Chrome tab" while another app is in front: go to Chrome first.
         if self.target.window.is_none() {
             let current = window.get_name().unwrap_or_default();
@@ -514,11 +517,18 @@ impl<'a> Engine<'a> {
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
+        let t_snap0 = phase.elapsed().as_millis();
         let mut snap = self.backend.snapshot(&window)?;
+        let t_snap = phase.elapsed().as_millis() - t_snap0;
         let mut watcher = Watcher::start(&window).ok();
+        let t_events = phase.elapsed().as_millis() - t_snap0 - t_snap;
         // Which app (or website) this is, for app memory.
         let app = self.app_key(&window, &snap);
-        log!("[end+{:>4} ms]   ready to plan (window scan + snapshot of {} elements)", ms(Instant::now()), snap.snapshot.node_count);
+        log!(
+            "[end+{:>4} ms]   ready to plan (window {t_pick} ms, window scan {t_scan} ms, snapshot of {} elements {t_snap} ms, events {t_events} ms)",
+            ms(Instant::now()),
+            snap.snapshot.node_count
+        );
 
         // 1. Reflex layer.
         if !self.agent.no_reflex

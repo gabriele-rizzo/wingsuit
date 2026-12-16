@@ -85,6 +85,11 @@ fn plan_one(text: &str, snap: &Snapshot, inherited: Verb) -> Option<(Verb, Actio
         if matches!(words[0].as_str(), "write" | "scrivi") && COMPOSE_OPENERS.contains(&object[0].as_str()) {
             return None;
         }
+        // "type the numbers from 1 to 300, one per line": a description of
+        // the text, which the reflex would type word for word.
+        if describes_text(&object.join(" ")) {
+            return None;
+        }
         // Type into the focused editable element (keep the original casing).
         let target = focused_editable(&snap.root)?;
         let typed = original_tail(text, object.len())?;
@@ -574,6 +579,21 @@ fn non_empty(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// Text to type that describes what to write instead of being it.
+fn describes_text(object: &str) -> bool {
+    const CUES: &[&str] = &[
+        "per line", "per row", "on separate lines", "each on", "a list of", "the numbers", "numbers from", "the alphabet", "the letters",
+        "uno per riga", "una per riga", "per riga", "i numeri", "numeri da", "l'alfabeto", "una lista di", "un elenco di",
+    ];
+    let o = object.to_lowercase();
+    if CUES.iter().any(|c| o.contains(c)) {
+        return true;
+    }
+    // "from 1 to 300" / "da 1 a 10": a range to fill in.
+    let w: Vec<&str> = o.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).collect();
+    w.windows(4).any(|x| matches!(x[0], "from" | "da") && x[1].parse::<f64>().is_ok() && matches!(x[2], "to" | "a" | "through") && x[3].parse::<f64>().is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -632,6 +652,14 @@ mod tests {
 
     fn ok(u: &str) -> Vec<String> {
         ids(&plan(u, &snap()).unwrap_or_else(|| panic!("no plan for {u:?}")))
+    }
+
+    #[test]
+    fn a_description_of_the_text_goes_to_the_model() {
+        assert!(plan("type the numbers from 1 to 300, one per line", &snap()).is_none());
+        assert!(plan("type a list of five fruits", &snap()).is_none());
+        assert!(plan("scrivi i numeri da 1 a 10, uno per riga", &snap()).is_none());
+        assert_eq!(ok("type meet me at 5 to 6"), ["type#9:meet me at 5 to 6"]);
     }
 
     #[test]

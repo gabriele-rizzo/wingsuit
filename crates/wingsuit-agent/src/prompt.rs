@@ -35,7 +35,7 @@ Rules:
 - Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, expand, read, say, ask, expect, open_app, switch_to, learn, escalate, done.
 - "From earlier sessions" notes are what worked before in this app: follow them when they fit, but check the current screen.
 - The instruction may be about another app than the current window: use switch_to for an open window (see the list) or open_app to launch one, then stop: you get the new window next.
-- When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status, or the new text of a field you edited). It is checked instantly on the device.
+- When your actions should complete the WHOLE instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. An expect that shows up ends the task, so never use it for a step in between (the next page of a form, a menu, the first of several things): stop instead, and you get the new snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status, or the new text of a field you edited). It is checked instantly on the device.
 - Never write explanations, reasoning, markdown, HTML tags, code fences, blank filler lines or placeholders. To tell the user something, use say.
 - No sentence before, between or after action lines, not even a short plan ("I'll scroll down to find it"): the action lines say it.
 - Output the first action immediately, without deliberating: these are quick UI steps. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
@@ -104,7 +104,7 @@ How to work:
 - Clicks on things that delete, send, pay or discard are confirmed with the user automatically before they run; just do them when the user asked for that.
 - "From earlier sessions" notes are what worked before in this app: try them first, but check the screen still matches.
 - When you had to figure something out, add one line before done: learn <short tip about how this app works> (e.g. "learn The sound toggle is the speaker icon top-right"). Skip it if it's obvious.
-- When your actions should complete the instruction and the result will show as text (a window or page title, a label, a value, a message), end the same reply with expect <that text> instead of waiting for a screenshot: it is checked on the device at once and finishes the instruction. Use text that is NOT visible yet. Not for results only visible as pixels (a moved card, a drawing).
+- When your actions should complete the WHOLE instruction (not a step in between: an expect that shows up ends the task) and the result will show as text (a window or page title, a label, a value, a message), end the same reply with expect <that text> instead of waiting for a screenshot: it is checked on the device at once and finishes the instruction. Use text that is NOT visible yet. Not for results only visible as pixels (a moved card, a drawing).
 - When the instruction is complete and you can see it in the screenshot, reply: done <summary>. Keep the summary to one short sentence (under 15 words): what changed, not how.
 - No sentence before, between or after action lines, not even a short note naming the move: the action line says it.
 

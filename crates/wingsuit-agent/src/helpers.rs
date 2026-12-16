@@ -59,6 +59,12 @@ pub fn verify(
     loop {
         if let Some(w) = watcher {
             while let Ok(ev) = w.rx.try_recv() {
+                // Text that was already there only counts if it (re)appears:
+                // a state change on it says nothing ("Create account" turning
+                // enabled once the terms were ticked ended a sign-up early).
+                if already && is_state_event(&ev.text) {
+                    continue;
+                }
                 if ev.at >= since && norm(&ev.text).contains(&needle) {
                     return Some(format!("from a UI event ({})", ev.text));
                 }
@@ -79,6 +85,12 @@ pub fn verify(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+/// An event line about an element's state, not its text appearing:
+/// "enabled = true Button "Create account"", "focus -> ...", "toggle = ...".
+pub fn is_state_event(line: &str) -> bool {
+    ["enabled =", "toggle =", "selected =", "expanded state =", "focus ->"].iter().any(|p| line.starts_with(p))
 }
 
 pub fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
@@ -171,6 +183,14 @@ pub fn mentioned_window(text: &str, current_title: &str, windows: &[(String, cra
 #[cfg(test)]
 mod tests {
     use super::app_launch_target as t;
+
+    #[test]
+    fn state_events_are_not_appearances() {
+        assert!(super::is_state_event("enabled = true Button \"Create account\""));
+        assert!(super::is_state_event("focus -> Edit \"Search\""));
+        assert!(!super::is_state_event("changed Text \"Display is 56\""));
+        assert!(!super::is_state_event("appeared in Text \"Account created\""));
+    }
 
     #[test]
     fn app_words_skip_generic_ones() {

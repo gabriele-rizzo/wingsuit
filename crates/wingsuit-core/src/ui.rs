@@ -415,15 +415,37 @@ fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
     s
 }
 
+/// Rows and cells: structure only. Unnamed and inert, their children are
+/// hoisted (web tables wrap every row, cell and spacer row in one).
+const ROW_ROLES: &[&str] = &["DataItem", "ListItem", "TreeItem", "HeaderItem"];
+
 /// Whether a node adds nothing on its own line.
 fn is_noise(node: &UiNode, parent_name: &str) -> bool {
     let name = node.name.trim();
-    let interesting = !name.is_empty() || node.actionable || node.editable || node.focused;
-    if !interesting && (NOISE_ROLES.contains(&node.role.as_str()) || STATIC_ROLES.contains(&node.role.as_str())) {
+    let inert = !node.actionable && !node.editable && !node.focused;
+    if inert && name.is_empty() && (node.children.is_empty() || NOISE_ROLES.contains(&node.role.as_str()) || STATIC_ROLES.contains(&node.role.as_str()) || ROW_ROLES.contains(&node.role.as_str())) {
+        return true;
+    }
+    // An inert wrapper named after one of its children (a list item or table
+    // cell around the link that carries the same text): the child says it.
+    if inert
+        && !name.is_empty()
+        && (ROW_ROLES.contains(&node.role.as_str()) || NOISE_ROLES.contains(&node.role.as_str()) || node.role == "Text")
+        && (node.children.iter().any(|c| normalize(&c.name) == normalize(name)) || is_children_joined(node))
+    {
         return true;
     }
     // A text label that just repeats its parent's name ("Button "Save"" > "Text "Save"").
     STATIC_ROLES.contains(&node.role.as_str()) && !name.is_empty() && name.eq_ignore_ascii_case(parent_name.trim())
+}
+
+/// The name is just the children's names run together (web list items:
+/// "HistoryToggle History subsection" around "History" and "Toggle History
+/// subsection").
+fn is_children_joined(node: &UiNode) -> bool {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
+    let named: Vec<&UiNode> = node.children.iter().filter(|c| !c.name.trim().is_empty()).collect();
+    named.len() >= 2 && squash(&node.name) == named.iter().map(|c| squash(&c.name)).collect::<String>()
 }
 
 fn render_node(node: &UiNode, depth: usize, parent: Option<&UiNode>, opts: &RenderOptions, lines: &mut Vec<Line>) {
@@ -455,9 +477,14 @@ fn render_node(node: &UiNode, depth: usize, parent: Option<&UiNode>, opts: &Rend
                 }
             }
             let hidden = run - opts.collapse_to;
+            // An unnamed container is offered by its role ("Table"#12, which
+            // the resolver maps to that element): an empty "" invited the
+            // model to fill in a nearby name, and the name wins over the id.
+            let name = node.name.trim();
+            let shown = if name.is_empty() { node.role.as_str() } else { name };
             lines.push(Line {
                 depth: child_depth,
-                text: format!("… {hidden} more {role} (expand \"{}\"#{} to list them)", truncate(node.name.trim(), 40), node.id),
+                text: format!("… {hidden} more {role} (expand \"{}\"#{} to list them)", truncate(shown, 40), node.id),
                 parent: None,
             });
         } else {
@@ -620,6 +647,16 @@ mod tests {
         let mut opts = RenderOptions::default();
         opts.expanded.insert(1);
         assert!(snap.render(opts).contains("File 29"));
+        // Unnamed: offered by role, and that resolves to the container.
+        let rows: Vec<UiNode> = (0..30).map(|i| node(100 + i, "Hyperlink", &format!("Row {i}"), vec![])).collect();
+        let snap = Snapshot {
+            window_title: "X".into(),
+            root: node(1, "Window", "X", vec![node(5, "Text", "Recent orders", vec![]), node(6, "Table", "", rows)]),
+            node_count: 32,
+        };
+        let text = snap.render(RenderOptions::default());
+        assert!(text.contains("(expand \"Table\"#6 to list them)"), "{text}");
+        assert_eq!(snap.resolve(&t(Some("Table"), Some(6))).unwrap().id, 6);
     }
 
     #[test]
@@ -630,6 +667,30 @@ mod tests {
             node_count: 4,
         };
         assert_eq!(snap.render(RenderOptions::default()), "Window: X\nWindow \"X\" #1\n Button \"Save\" #2\n");
+    }
+
+    #[test]
+    fn hoists_rows_and_wrappers_that_repeat_their_child() {
+        let cell = node(4, "DataItem", "Volumetric clouds", vec![node(5, "Hyperlink", "Volumetric clouds", vec![])]);
+        let spacer = node(6, "DataItem", "", vec![]);
+        let item = node(7, "ListItem", "Issues\u{a0}(5k+)", vec![node(8, "Hyperlink", "Issues \u{a0}(5k+)", vec![])]);
+        let info = node(9, "DataItem", "97 points by Ericuka", vec![node(10, "Hyperlink", "Ericuka", vec![])]);
+        let row = node(3, "DataItem", "", vec![cell, spacer, item, info]);
+        let snap = Snapshot { window_title: "HN".into(), root: node(1, "Window", "HN", vec![node(2, "Table", "", vec![row])]), node_count: 10 };
+        let text = snap.render(RenderOptions::default());
+        assert!(!text.contains("#3") && !text.contains("#4") && !text.contains("#6") && !text.contains("#7"), "{text}");
+        assert!(text.contains("Hyperlink \"Volumetric clouds\" #5"), "{text}");
+        assert!(text.contains("DataItem \"97 points by Ericuka\" #9"), "{text}");
+        // Named after its children run together; an empty unnamed list.
+        let joined = node(12, "ListItem", "HistoryToggle History subsection", vec![node(13, "Hyperlink", "History", vec![]), node(14, "Button", "Toggle History subsection", vec![])]);
+        let snap = Snapshot { window_title: "W".into(), root: node(1, "List", "Contents", vec![joined, node(15, "List", "", vec![])]), node_count: 5 };
+        let text = snap.render(RenderOptions::default());
+        assert!(!text.contains("#12") && !text.contains("#15") && text.contains("#13") && text.contains("#14"), "{text}");
+        // A selectable list item (Explorer's files) stays.
+        let mut file = node(11, "ListItem", "", vec![]);
+        file.actionable = true;
+        let snap = Snapshot { window_title: "X".into(), root: node(1, "List", "Files", vec![file]), node_count: 2 };
+        assert!(snap.render(RenderOptions::default()).contains("ListItem #11"));
     }
 
     #[test]

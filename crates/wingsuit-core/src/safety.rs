@@ -20,12 +20,13 @@ const RISKY: &[&str] = &[
 pub fn needs_confirmation(action: &Action, target: Option<&UiNode>) -> Option<String> {
     match action {
         Action::Click(_) | Action::DoubleClick(_) => {
-            let name = target?.name.to_lowercase();
+            let node = target?;
+            let name = node.name.to_lowercase();
             let name = name.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
             RISKY
                 .iter()
-                .find(|w| has_words(&name, w))
-                .map(|_| format!("click \"{}\"", target.map(|t| t.name.trim()).unwrap_or_default()))
+                .find(|w| has_words(&name, w) && !is_navigation(node, &name, w))
+                .map(|_| format!("click \"{}\"", node.name.trim()))
         }
         Action::Key(keys) => {
             let k: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -33,6 +34,15 @@ pub fn needs_confirmation(action: &Action, target: Option<&UiNode>) -> Option<St
         }
         _ => None,
     }
+}
+
+/// A link that opens a page about the risky thing rather than doing it:
+/// Control Panel's "Uninstall a program", "Remove a device". The verb is
+/// followed by "a"/"an"/"un"/"una" (any one, not this one). A "Delete" link
+/// or button still asks.
+fn is_navigation(node: &UiNode, name: &str, risky: &str) -> bool {
+    node.role == "Hyperlink"
+        && name.match_indices(risky).any(|(i, m)| matches!(name[i + m.len()..].split_whitespace().next(), Some("a" | "an" | "un" | "una" | "uno")))
 }
 
 /// `phrase` occurs in `text` as whole words: "More information" doesn't
@@ -72,6 +82,16 @@ mod tests {
         assert!(needs_confirmation(&click, Some(&btn("Esci dall'account"))).is_some());
         assert!(needs_confirmation(&click, Some(&btn("Empty Recycle Bin"))).is_some());
         assert!(needs_confirmation(&Action::Key(vec!["shift".into(), "delete".into()]), None).is_some());
+    }
+
+    #[test]
+    fn links_to_a_page_about_it_are_navigation() {
+        let click = Action::Click(Target::id(1));
+        let link = |name: &str| UiNode { role: "Hyperlink".into(), ..btn(name) };
+        assert!(needs_confirmation(&click, Some(&link("Uninstall a program"))).is_none());
+        assert!(needs_confirmation(&click, Some(&link("Delete"))).is_some());
+        assert!(needs_confirmation(&click, Some(&link("Delete this message"))).is_some());
+        assert!(needs_confirmation(&click, Some(&btn("Uninstall a program"))).is_some());
     }
 
     #[test]
