@@ -47,7 +47,10 @@ pub fn watch_keys() {
     }
     let _ = std::thread::Builder::new().name("wingsuit-stop".into()).spawn(|| {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
-        let mut was_down = false;
+        // The first read reports an Esc pressed any time before (even by
+        // another process): the eval's setup stopped itself on an Esc from
+        // minutes earlier. Read once to clear it; a key held now still counts.
+        let mut was_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } as u16 & 0x8000 != 0;
         loop {
             // High bit: held now. Low bit: pressed since the last call, so a quick
             // tap between two polls isn't missed.

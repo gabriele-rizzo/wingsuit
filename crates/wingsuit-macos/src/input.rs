@@ -84,6 +84,10 @@ pub fn type_text(pid: i32, text: &str) -> Result<()> {
         // Quartz takes up to ~20 UTF-16 units per event.
         let units: Vec<u16> = chunk.encode_utf16().collect();
         for part in units.chunks(20) {
+            // Typing a page takes seconds: honour the stop button between chunks.
+            if crate::stop::requested() {
+                bail!("stopped by the user");
+            }
             for down in [true, false] {
                 let e = CGEvent::new_keyboard_event(source()?, 0, down).map_err(|_| anyhow!("can't create a key event"))?;
                 e.set_string_from_utf16_unchecked(part);
@@ -98,6 +102,9 @@ pub fn type_text(pid: i32, text: &str) -> Result<()> {
         match c {
             '\n' => {
                 flush(&mut chunk)?;
+                if crate::stop::requested() {
+                    bail!("stopped by the user");
+                }
                 press(pid, KEY_RETURN, CGEventFlags::CGEventFlagNull)?;
             }
             '\t' => {

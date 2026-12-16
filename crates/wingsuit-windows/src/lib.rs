@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 pub mod apps;
+mod clipboard;
 pub mod events;
 pub mod glow;
 pub mod overlay;
@@ -32,9 +33,9 @@ pub struct Backend {
     /// keeps its id across snapshots, so the model can reuse ids and the live
     /// session can be sent only what changed.
     ids: std::cell::RefCell<std::collections::HashMap<String, usize>>,
-    /// Chromium windows whose page never exposed content (e.g. a canvas):
-    /// don't wait for it again on every snapshot.
-    no_web_content: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Chromium pages (window id, title) that never exposed content (e.g. a
+    /// canvas): don't wait for them again on every snapshot.
+    no_web_content: std::cell::RefCell<std::collections::HashSet<(usize, String)>>,
 }
 
 /// A snapshot plus the live elements its ids point to.
@@ -65,6 +66,9 @@ impl Backend {
             if el.get_name().unwrap_or_default().to_lowercase().contains(&needle) {
                 return Ok(el);
             }
+            if is_desktop(&el) {
+                break;
+            }
             child = walker.get_next_sibling(&el).ok();
         }
         bail!("no top-level window title contains \"{needle}\"")
@@ -80,6 +84,9 @@ impl Backend {
             let name = el.get_name().unwrap_or_default();
             if !name.trim().is_empty() && !el.is_offscreen().unwrap_or(true) {
                 out.push((name, el.clone()));
+            }
+            if is_desktop(&el) {
+                break;
             }
             child = walker.get_next_sibling(&el).ok();
         }
@@ -159,18 +166,34 @@ impl Backend {
     /// Store apps like Calculator can take longer than 6 s from cold).
     pub fn open_app(&self, name: &str) -> Result<(String, UIElement)> {
         let app = apps::find(name).ok_or_else(|| anyhow!("no app called \"{name}\" in the Start menu"))?;
-        let before = self.foreground_window().ok().and_then(|w| w.get_native_window_handle().ok()).map(isize::from);
+        let handle = |w: &UIElement| w.get_native_window_handle().ok().map(isize::from);
+        let before = self.foreground_window().ok().and_then(|w| handle(&w));
+        let existing: std::collections::HashSet<isize> = self.top_level_windows().unwrap_or_default().iter().filter_map(|(_, w)| handle(w)).collect();
         apps::launch(&app)?;
         let start = std::time::Instant::now();
+        let mut polls = 0u32;
         while start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(150));
+            polls += 1;
             if let Ok(fg) = self.foreground_window() {
-                let h = fg.get_native_window_handle().ok().map(isize::from);
+                let h = handle(&fg);
                 if h != before && fg.get_process_id().unwrap_or(0) != std::process::id() && !fg.get_name().unwrap_or_default().is_empty() {
                     // Give the window a moment to build its UI.
                     std::thread::sleep(Duration::from_millis(300));
                     return Ok((app.name, fg));
                 }
+            }
+            // Windows may refuse the new window the foreground (a launcher
+            // in the background can't hand it over): it opens behind. A new
+            // window titled like the app is it; bring it forward ourselves.
+            if polls.is_multiple_of(3)
+                && let Some((_, w)) = self.top_level_windows().unwrap_or_default().into_iter().find(|(t, w)| {
+                    handle(w).is_some_and(|h| !existing.contains(&h)) && title_matches_app(t, &app.name)
+                })
+            {
+                let _ = self.activate(&w);
+                std::thread::sleep(Duration::from_millis(300));
+                return Ok((app.name, w));
             }
         }
         Err(anyhow!("{} started but no window appeared", app.name))
@@ -210,24 +233,25 @@ impl Backend {
     /// can switch it off again when idle. If the page area is still empty, give
     /// it a moment and read again.
     pub fn snapshot(&self, window: &UIElement) -> Result<WindowSnapshot> {
-        let mut snap = self.snapshot_once(window)?;
         let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
-        let root = snap.snapshot.root.id;
-        if chromium && !has_web_content(&snap.snapshot.root) && !self.no_web_content.borrow().contains(&root) {
-            let mut tries = 0;
-            while !has_web_content(&snap.snapshot.root) && tries < 8 {
+        let mut snap = self.snapshot_once(window, chromium)?;
+        let page = (snap.snapshot.root.id, snap.snapshot.window_title.clone());
+        if chromium && !has_web_content(&snap.snapshot.root) && !self.no_web_content.borrow().contains(&page) {
+            // Measured: a big page (Wikipedia) in a Chrome that had no
+            // accessibility client yet stayed empty for over 800 ms.
+            let deadline = std::time::Instant::now() + Duration::from_millis(2000);
+            while !has_web_content(&snap.snapshot.root) && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(100));
-                snap = self.snapshot_once(window)?;
-                tries += 1;
+                snap = self.snapshot_once(window, chromium)?;
             }
             if !has_web_content(&snap.snapshot.root) {
-                self.no_web_content.borrow_mut().insert(root);
+                self.no_web_content.borrow_mut().insert(page);
             }
         }
         Ok(snap)
     }
 
-    fn snapshot_once(&self, window: &UIElement) -> Result<WindowSnapshot> {
+    fn snapshot_once(&self, window: &UIElement, chromium: bool) -> Result<WindowSnapshot> {
         let req = self.automation.create_cache_request()?;
         for p in [
             UIProperty::Name,
@@ -253,13 +277,22 @@ impl Backend {
             req.add_pattern(p)?;
         }
         req.set_tree_scope(TreeScope::Subtree)?;
+        // Skip off-screen elements on the provider's side: a long web page
+        // keeps thousands of them (Wikipedia: 1275 kept, ~800 ms with them
+        // fetched and dropped here). build_node still drops any that slip by.
+        let on_screen = self.automation.create_property_condition(UIProperty::IsOffscreen, uiautomation::variants::Variant::from(false), None)?;
+        req.set_tree_filter(self.automation.create_and_condition(self.automation.get_control_view_condition()?, on_screen)?)?;
         let root = window.build_updated_cache(&req).context("caching window subtree")?;
 
         let mut elements = std::collections::HashMap::new();
         let mut ids = self.ids.borrow_mut();
-        let root_node = build_node(&root, &mut elements, &mut ids, "", 0).ok_or_else(|| anyhow!("window is not visible"))?;
+        let mut root_node = build_node(&root, &mut elements, &mut ids, "", 0, false).ok_or_else(|| anyhow!("window is not visible"))?;
+        let window_title = root.get_cached_name().unwrap_or_default();
+        if chromium {
+            drop_background_pages(&mut root_node, &window_title);
+        }
         let snapshot = Snapshot {
-            window_title: root.get_cached_name().unwrap_or_default(),
+            window_title,
             root: root_node,
             node_count: elements.len(),
         };
@@ -309,8 +342,12 @@ impl Backend {
             }
             Action::Set { text, .. } => {
                 let e = el()?;
-                let value: UIValuePattern = e.get_pattern().context("element has no Value pattern; use type")?;
-                value.set_value(text)?;
+                if e.get_control_type().is_ok_and(|t| t == uiautomation::types::ControlType::ComboBox) {
+                    self.choose_option(e, text)?;
+                } else {
+                    let value: UIValuePattern = e.get_pattern().context("element has no Value pattern; use type")?;
+                    value.set_value(text)?;
+                }
             }
             Action::Key(keys) => {
                 let _ = snap.window.set_focus();
@@ -355,6 +392,44 @@ impl Backend {
     }
 }
 
+impl Backend {
+    /// Pick a dropdown's option by name. Chrome's <select> takes a Value
+    /// pattern write, reports success and changes nothing ("set Billing
+    /// period Yearly" stayed Monthly), so select the option element instead.
+    fn choose_option(&self, combo: &UIElement, option: &str) -> Result<()> {
+        let want = option.trim().to_lowercase();
+        let expander = combo.get_pattern::<UIExpandCollapsePattern>().ok();
+        if let Some(x) = &expander {
+            let _ = x.expand();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let all = combo.find_all(TreeScope::Descendants, &self.automation.create_true_condition()?).unwrap_or_default();
+        let named: Vec<(String, &UIElement)> = all.iter().filter_map(|o| o.get_name().ok().map(|n| (n.trim().to_lowercase(), o))).filter(|(n, _)| !n.is_empty()).collect();
+        let pick = named.iter().find(|(n, _)| *n == want).or_else(|| named.iter().find(|(n, _)| n.contains(&want) || (want.contains(n.as_str()) && n.len() >= 3)));
+        let result = match pick {
+            Some((_, o)) => match o.get_pattern::<UISelectionItemPattern>() {
+                Ok(s) => s.select().map_err(|e| anyhow!("selecting \"{option}\": {e}")),
+                Err(_) => click(o),
+            },
+            None => {
+                // Not a list we can see into (an editable combo box): write it.
+                let written = combo.get_pattern::<UIValuePattern>().and_then(|v| v.set_value(option).and_then(|_| v.get_value()));
+                match written {
+                    Ok(now) if now.trim().eq_ignore_ascii_case(option.trim()) => Ok(()),
+                    _ => {
+                        let names: Vec<&str> = named.iter().map(|(n, _)| n.as_str()).take(12).collect();
+                        Err(anyhow!("no option \"{option}\" in the list (options: {})", names.join(", ")))
+                    }
+                }
+            }
+        };
+        if let Some(x) = &expander {
+            let _ = x.collapse();
+        }
+        result
+    }
+}
+
 /// Create a UI Automation client. `UIAutomation::new` puts the calling thread's
 /// COM in multithreaded mode and fails if something else (e.g. an audio
 /// library) already chose single-threaded mode on this thread; COM is usable
@@ -386,26 +461,98 @@ pub fn keys_down(vks: &[u16]) -> bool {
     !vks.is_empty() && vks.iter().all(|vk| unsafe { GetAsyncKeyState(*vk as i32) as u16 & 0x8000 != 0 })
 }
 
+/// Chromium keeps the page of a tab you left in the tree, not marked
+/// off-screen and still "focused" (seen: GitHub's whole page ahead of the
+/// Hacker News tab in front, 4.5k characters). Keep only the pages whose
+/// title starts the window's ("Hacker News - Google Chrome"), and of those
+/// (two tabs of one site) the last: the active tab's comes after the stale
+/// ones. If none matches, the last page.
+fn drop_background_pages(root: &mut UiNode, window_title: &str) {
+    fn pages(n: &UiNode, out: &mut Vec<(usize, String)>) {
+        if n.role == "Document" {
+            out.push((n.id, n.name.trim().to_lowercase()));
+            return;
+        }
+        n.children.iter().for_each(|c| pages(c, out));
+    }
+    fn remove(n: &mut UiNode, drop: &[usize]) {
+        n.children.retain(|c| !drop.contains(&c.id));
+        n.children.iter_mut().for_each(|c| remove(c, drop));
+    }
+    let mut found = Vec::new();
+    pages(root, &mut found);
+    if found.len() < 2 {
+        return;
+    }
+    let title = window_title.to_lowercase();
+    let matches = |name: &str| !name.is_empty() && title.starts_with(name);
+    let Some(keep) = found.iter().rev().find(|(_, n)| matches(n)).or(found.last()).map(|(id, _)| *id) else { return };
+    let drop: Vec<usize> = found.iter().map(|(id, _)| *id).filter(|id| *id != keep).collect();
+    remove(root, &drop);
+}
+
+/// The desktop ("Program Manager"): the bottom of the window order. Walking
+/// past it reaches hidden windows, and one that doesn't answer UI Automation
+/// cost every window scan its 2 s timeout (seen during evals: every command
+/// took 2 s before the first action).
+fn is_desktop(el: &UIElement) -> bool {
+    el.get_classname().is_ok_and(|c| c == "Progman")
+}
+
+/// A window title that names the app: "Calculator", "Control Panel",
+/// "New Tab - Google Chrome" for Google Chrome (every word of the app's name
+/// longer than 2 letters, or its last word).
+fn title_matches_app(title: &str, app: &str) -> bool {
+    let t = title.to_lowercase();
+    let words: Vec<String> = app.to_lowercase().split_whitespace().filter(|w| w.len() > 2).map(str::to_owned).collect();
+    !words.is_empty() && (words.iter().all(|w| t.contains(w.as_str())) || words.last().is_some_and(|w| t.contains(w.as_str())))
+}
+
 /// A Chromium page with content: a Document that has children.
 fn has_web_content(node: &UiNode) -> bool {
     (node.role == "Document" && !node.children.is_empty()) || node.children.iter().any(has_web_content)
 }
 
 /// Type text, pressing Enter for each new line (typing a bare "\n" isn't
-/// reliably a line break in every app).
+/// reliably a line break in every app). Long text goes out in short chunks,
+/// checking the stop button between them: typing a page takes seconds.
 fn type_lines(text: &str) -> Result<()> {
+    // Several lines: paste them (see clipboard.rs); typing is the fallback.
+    if text.trim_end_matches(['\n', '\r']).contains('\n') {
+        if stop::requested() {
+            bail!("stopped by the user");
+        }
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        match clipboard::paste(&text, || send_vk_combo(&[0x11], 0x56)) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!("paste didn't work ({e:#}): typing instead"),
+        }
+    }
     let kb = Keyboard::default();
     for (i, line) in text.split('\n').enumerate() {
-        if i > 0 {
-            kb.send_keys("{enter}")?;
+        if stop::requested() {
+            bail!("stopped by the user");
         }
-        let line = line.trim_end_matches('\r');
-        if !line.is_empty() {
-            kb.send_text(line)?;
+        if i > 0 {
+            // (Only when pasting didn't work.) Typed characters go in as
+            // unicode packets, which the app may handle after an Enter sent
+            // right behind them: Notepad reordered lines with no pause.
+            std::thread::sleep(Duration::from_millis(ENTER_SETTLE_MS));
+            kb.send_keys("{enter}")?;
+            std::thread::sleep(Duration::from_millis(ENTER_SETTLE_MS));
+        }
+        let chars: Vec<char> = line.trim_end_matches('\r').chars().collect();
+        for (k, part) in chars.chunks(32).enumerate() {
+            if k > 0 && stop::requested() {
+                bail!("stopped by the user");
+            }
+            kb.send_text(&part.iter().collect::<String>())?;
         }
     }
     Ok(())
 }
+
+const ENTER_SETTLE_MS: u64 = 40;
 
 /// Instant mouse: the library default animates the cursor for 500 ms and waits
 /// 100 ms between events, which made every fallback click cost ~650 ms.
@@ -530,6 +677,7 @@ fn build_node(
     ids: &mut std::collections::HashMap<String, usize>,
     parent_key: &str,
     depth: usize,
+    in_page: bool,
 ) -> Option<UiNode> {
     if depth > 0 && cached_bool(el, UIProperty::IsOffscreen) {
         return None;
@@ -577,8 +725,11 @@ fn build_node(
     // A label whose visible text isn't its name: Notepad's status bar names
     // its zoom indicator "Zoom" but shows " 110%". Read the text (one live
     // call, only for short label-like names) and show both: "Zoom 110%".
+    // Not inside web pages: their text elements are named by their text, and
+    // a page has hundreds of them (the live call made a Wikipedia snapshot
+    // take ~800 ms).
     let mut name = el.get_cached_name().unwrap_or_default();
-    if role == "Text" && is_label_like(&name)
+    if role == "Text" && !in_page && is_label_like(&name)
         && let Ok(tp) = el.get_cached_pattern::<UITextPattern>()
         && let Ok(text) = tp.get_document_range().and_then(|r| r.get_text(64))
     {
@@ -592,7 +743,7 @@ fn build_node(
         .get_cached_children()
         .unwrap_or_default()
         .iter()
-        .filter_map(|c| build_node(c, table, ids, &key, depth + 1))
+        .filter_map(|c| build_node(c, table, ids, &key, depth + 1, in_page || role == "Document"))
         .collect();
 
     Some(UiNode {
@@ -612,7 +763,39 @@ fn build_node(
 
 #[cfg(test)]
 mod tests {
-    use super::{key_expression, oem_combo};
+    use super::{drop_background_pages, key_expression, oem_combo};
+    use wingsuit_core::UiNode;
+
+    fn n(id: usize, role: &str, name: &str, children: Vec<UiNode>) -> UiNode {
+        UiNode { id, role: role.into(), name: name.into(), children, ..Default::default() }
+    }
+
+    #[test]
+    fn titles_name_their_app() {
+        use super::title_matches_app as m;
+        assert!(m("Calculator", "Calculator"));
+        assert!(m("Control Panel", "Control Panel"));
+        assert!(m("New Tab - Google Chrome", "Google Chrome"));
+        assert!(!m("Untitled - Notepad", "Calculator"));
+    }
+
+    #[test]
+    fn keeps_only_the_page_in_front() {
+        let stale = n(2, "Document", "rust-lang/rust: Empowering everyone", vec![n(3, "Hyperlink", "Code", vec![])]);
+        let front = n(5, "Document", "Hacker News", vec![n(6, "Hyperlink", "new", vec![])]);
+        let mut root = n(1, "Window", "Hacker News - Google Chrome", vec![stale, n(4, "Pane", "Hacker News - Google Chrome", vec![front])]);
+        drop_background_pages(&mut root, "Hacker News - Google Chrome");
+        assert_eq!(root.children.len(), 1);
+        assert_eq!(root.children[0].children[0].id, 5);
+        // Two tabs of the same site: the later one is the tab in front.
+        let mut root = n(1, "Window", "Hacker News - Google Chrome", vec![n(2, "Document", "Hacker News", vec![]), n(3, "Document", "Hacker News", vec![])]);
+        drop_background_pages(&mut root, "Hacker News - Google Chrome");
+        assert_eq!(root.children.iter().map(|c| c.id).collect::<Vec<_>>(), vec![3]);
+        // No title match: the last page wins.
+        let mut root = n(1, "Window", "Untitled - Google Chrome", vec![n(2, "Document", "a", vec![]), n(3, "Document", "b", vec![])]);
+        drop_background_pages(&mut root, "Untitled - Google Chrome");
+        assert_eq!(root.children.iter().map(|c| c.id).collect::<Vec<_>>(), vec![3]);
+    }
 
     #[test]
     fn builds_key_expressions() {

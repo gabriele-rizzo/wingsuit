@@ -92,8 +92,33 @@ pub fn find(query: &str) -> Option<App> {
     best.first().map(|(_, a)| (*a).clone())
 }
 
+/// Chrome with several profiles opens on its profile picker ("Who's using
+/// Chrome?") when started from the Start menu, and the task stalls there.
+/// Start it in the profile used last instead. Reads only the profile name
+/// from Chrome's "Local State" file.
+fn chrome_command() -> Option<std::process::Command> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    let data = std::path::Path::new(&local).join("Google").join("Chrome").join("User Data");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("Local State")).ok()?).ok()?;
+    let profile = state["profile"]["last_used"].as_str().filter(|p| !p.is_empty())?.to_string();
+    let exe = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|base| std::path::Path::new(&base).join("Google").join("Chrome").join("Application").join("chrome.exe"))
+        .find(|p| p.exists())?;
+    let mut c = std::process::Command::new(exe);
+    c.arg(format!("--profile-directory={profile}")).creation_flags(CREATE_NO_WINDOW);
+    Some(c)
+}
+
 /// Start an app.
 pub fn launch(app: &App) -> Result<()> {
+    if norm(&app.name) == "google chrome"
+        && let Some(mut c) = chrome_command()
+        && c.spawn().is_ok()
+    {
+        return Ok(());
+    }
     std::process::Command::new("explorer.exe")
         .arg(format!("shell:AppsFolder\\{}", app.id))
         .creation_flags(CREATE_NO_WINDOW)
