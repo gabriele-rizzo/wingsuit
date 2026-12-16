@@ -164,6 +164,8 @@ enum Req {
 /// ordinary steps; Sonnet once thought 6k tokens (45 s) before acting.
 const FAST_THINKING_CAP: u64 = 500;
 const SMART_THINKING_CAP: u64 = 1500;
+/// Invalid action lines in one reply before it's cut off as a loop.
+const MAX_INVALID_LINES: usize = 6;
 
 const SESSION_RULES: &str = "
 
@@ -772,6 +774,13 @@ impl<'a> Engine<'a> {
                     let brain = if smart { &self.smart } else { &self.fast };
                     brain.interrupter.interrupt().await;
                 }
+                // A degenerate loop of invalid lines (seen: 150 bare "click"s).
+                if !rambled && !interrupted && !done && step_log.iter().filter(|l| l.contains(" -> invalid (")).count() >= MAX_INVALID_LINES {
+                    rambled = true;
+                    log!("[end+{:>4} ms]   {brain_name} keeps writing invalid lines: cutting it off", ms(Instant::now()));
+                    let brain = if smart { &self.smart } else { &self.fast };
+                    brain.interrupter.interrupt().await;
+                }
                 if first_token {
                     first_token = false;
                     log!("[end+{:>4} ms]   {brain_name}: first token", ms(Instant::now()));
@@ -855,7 +864,7 @@ impl<'a> Engine<'a> {
             }
             nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
             if rambled {
-                step_log.push("Your last reply was long prose with no actions and was cut off. Reply ONLY with action lines; think silently.".into());
+                step_log.push("Your last reply was cut off: long prose or repeated invalid lines. Reply ONLY with valid action lines; think silently.".into());
                 if smart {
                     smart_steps = smart_steps.max(1);
                 }

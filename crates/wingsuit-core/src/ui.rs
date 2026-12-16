@@ -296,13 +296,20 @@ impl Snapshot {
         if let Some(r) = pick(contains, "loose match") {
             return r;
         }
-        // ...or the model wrote more than the name ("Save button" -> "Save").
+        // ...or the model wrote more than the name ("Save button" -> "Save"):
+        // whole words, at least half of what it wrote. Not "Gabriele" inside a
+        // file path that happens to contain it.
+        let words = |s: &str| s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+        let written = words(&name);
         let contained: Vec<&UiNode> = nodes
             .iter()
             .copied()
             .filter(|n| {
-                let nn = normalize(&n.name);
-                role_ok(n) && nn.len() >= 3 && name.contains(&nn)
+                let nw = words(&normalize(&n.name));
+                role_ok(n)
+                    && nw.iter().map(|w| w.len()).sum::<usize>() >= 3
+                    && nw.len() * 2 >= written.len()
+                    && written.windows(nw.len().max(1)).any(|win| win == nw.as_slice())
             })
             .collect();
         if let Some(r) = pick(contained, "loose match") {
@@ -655,5 +662,19 @@ mod tests {
         assert_eq!(calc().resolve(&t(Some("Tow"), None)).unwrap().id, 4); // fuzzy
         assert!(calc().resolve(&t(Some("Seven"), None)).is_err());
         assert_eq!(calc().resolve(&t(None, Some(5))).unwrap().id, 5);
+    }
+
+    #[test]
+    fn a_longer_name_matches_whole_words_not_any_substring() {
+        let s = Snapshot {
+            window_title: "Chrome".into(),
+            root: node(0, "Window", "Chrome", vec![node(749, "Button", "Gabriele", vec![]), node(12, "Button", "Save", vec![]), node(1703, "Tab", "Form", vec![])]),
+            node_count: 4,
+        };
+        // "Save button" is the Save button...
+        assert_eq!(s.resolve(&t(Some("Save button"), None)).unwrap().id, 12);
+        // ...but a file path that contains "Gabriele" is not the profile button:
+        // the id the model wrote wins.
+        assert_eq!(s.resolve(&t(Some("file:////?/C:/Users/Gabriele/Documents/form.html"), Some(1703))).unwrap().id, 1703);
     }
 }

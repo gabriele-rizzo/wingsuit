@@ -66,7 +66,7 @@ id = "calc-scientific"
 instruction = "switch to scientific mode"
 app = "Calculator"
 setup = ["key alt+1"]
-check = ["Sine"]
+check = ["Trigonometry"]
 tags = ["fast", "calculator"]
 
 [[task]]
@@ -74,7 +74,7 @@ id = "calc-standard"
 instruction = "go back to the standard calculator"
 app = "Calculator"
 setup = ["key alt+2"]
-check_absent = ["Sine"]
+check_absent = ["Trigonometry"]
 tags = ["fast", "calculator"]
 
 # ── Notepad (each task starts in a new, empty tab) ──────────────────────────

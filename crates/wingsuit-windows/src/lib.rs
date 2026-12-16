@@ -460,12 +460,14 @@ fn key_expression(keys: &[String]) -> String {
         } else if k.chars().count() == 1 {
             main.push_str(k);
         } else {
-            let k = match k {
-                "escape" => "esc",
-                "return" => "enter",
-                other => other,
-            };
-            main.push_str(&format!("{{{k}}}"));
+            match k {
+                // The "=" and "-" keys, as on macOS (ctrl+plus zooms in).
+                "plus" => main.push('='),
+                "minus" => main.push('-'),
+                "escape" => main.push_str("{esc}"),
+                "return" => main.push_str("{enter}"),
+                other => main.push_str(&format!("{{{other}}}")),
+            }
         }
     }
     if mods.is_empty() { main } else { format!("{mods}({main})") }
@@ -558,5 +560,7 @@ mod tests {
         assert_eq!(k(&["ctrl", "shift", "esc"]), "{ctrl}{shift}({esc})");
         assert_eq!(k(&["enter"]), "{enter}");
         assert_eq!(k(&["cmd", "a"]), "{win}(a)");
+        assert_eq!(k(&["ctrl", "plus"]), "{ctrl}(=)");
+        assert_eq!(k(&["ctrl", "minus"]), "{ctrl}(-)");
     }
 }
