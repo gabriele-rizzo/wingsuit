@@ -31,7 +31,7 @@ const shapes = [
   { id: 'blue',  kind: 'square',   x: 250, y: 300, r: 38, color: '#2f63d6' },
   { id: 'green', kind: 'triangle', x: 330, y: 120, r: 42, color: '#2f9e57' },
 ];
-let dragging = null, moved = false, offset = [0, 0];
+let dragging = null, moved = false, offset = [0, 0], picked = null;
 
 function draw() {
   g.clearRect(0, 0, c.width, c.height);
@@ -50,6 +50,8 @@ function draw() {
     if (s.kind === 'square') g.rect(s.x - s.r, s.y - s.r, s.r * 2, s.r * 2);
     if (s.kind === 'triangle') { g.moveTo(s.x, s.y - s.r); g.lineTo(s.x + s.r, s.y + s.r); g.lineTo(s.x - s.r, s.y + s.r); g.closePath(); }
     g.fill();
+    // What was clicked gets a ring, as real UIs show a selection.
+    if (s === picked) { g.strokeStyle = '#f0a400'; g.lineWidth = 5; g.beginPath(); g.arc(s.x, s.y, s.r + 10, 0, Math.PI * 2); g.stroke(); }
   }
 }
 
@@ -87,6 +89,8 @@ c.addEventListener('pointerup', () => {
   if (moved) {
     if (inBox(s)) document.title = s.id === 'red' ? 'Canvas: red in box' : `Canvas: wrong, ${s.id} in box`;
   } else {
+    picked = s;
+    draw();
     document.title = s.id === 'blue' ? 'Canvas: blue clicked' : `Canvas: wrong, ${s.id} clicked`;
   }
 });

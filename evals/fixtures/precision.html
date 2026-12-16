@@ -1,0 +1,113 @@
+<!doctype html>
+<!--
+  Vision precision page for the eval: small targets drawn on a canvas, invisible
+  to the accessibility tree. Pick the test with the query string; the outcome
+  goes into the page title (check_title):
+    ?grid    9x9 grid, no labels       "Grid: row R, column C"
+    ?words   48 words in 12 px text    "Words: <word>"
+    ?icons   18 px symbol toolbar      "Icons: <name>"
+    ?slider  0-100 slider              "Slider: ok (N)" within 2 of 70, else "Slider: N"
+  Positions are fixed so runs are comparable. Nothing is sent anywhere.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Precision test</title>
+<style>
+  html, body { margin: 0; background: #f4f4f1; font-family: system-ui, sans-serif; }
+  main { padding: 24px; }
+  canvas { background: #fff; border: 1px solid #ccc; touch-action: none; }
+</style>
+</head>
+<body>
+<main><canvas id="c" width="900" height="460"></canvas></main>
+<script>
+const c = document.getElementById('c');
+const g = c.getContext('2d');
+const test = location.search.replace('?', '') || 'grid';
+const at = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) * c.width / r.width, (e.clientY - r.top) * c.height / r.height]; };
+let draw = () => {}, down = () => {}, move = () => {}, up = () => {};
+
+if (test === 'grid') {
+  const x0 = 60, y0 = 40, s = 40;
+  draw = () => {
+    g.strokeStyle = '#444';
+    for (let i = 0; i <= 9; i++) {
+      g.lineWidth = i % 3 === 0 ? 2.5 : 1;
+      g.beginPath(); g.moveTo(x0 + i * s, y0); g.lineTo(x0 + i * s, y0 + 9 * s); g.stroke();
+      g.beginPath(); g.moveTo(x0, y0 + i * s); g.lineTo(x0 + 9 * s, y0 + i * s); g.stroke();
+    }
+  };
+  down = e => {
+    const [x, y] = at(e);
+    const col = Math.floor((x - x0) / s) + 1, row = Math.floor((y - y0) / s) + 1;
+    if (row >= 1 && row <= 9 && col >= 1 && col <= 9) {
+      document.title = `Grid: row ${row}, column ${col}`;
+      g.fillStyle = 'rgba(47,99,214,.25)'; g.fillRect(x0 + (col - 1) * s, y0 + (row - 1) * s, s, s);
+    }
+  };
+}
+
+if (test === 'words') {
+  const words = ['amber', 'basil', 'cedar', 'delta', 'ember', 'fable', 'grove', 'harbor', 'ivory', 'jasper', 'kettle', 'lantern',
+    'maple', 'nectar', 'olive', 'pepper', 'quartz', 'raven', 'saffron', 'timber', 'umber', 'velvet', 'willow', 'yarrow',
+    'zephyr', 'anchor', 'birch', 'cobalt', 'dune', 'falcon', 'garnet', 'hazel', 'indigo', 'juniper', 'kelp', 'lilac',
+    'meadow', 'orchid', 'opal', 'pine', 'quill', 'russet', 'sage', 'thistle', 'umbra', 'violet', 'walnut', 'yew'];
+  const boxes = [];
+  draw = () => {
+    g.font = '12px system-ui'; g.fillStyle = '#222'; g.textBaseline = 'top';
+    words.forEach((w, i) => {
+      const x = 40 + (i % 8) * 105 + ((i * 37) % 23), y = 40 + Math.floor(i / 8) * 62 + ((i * 53) % 19);
+      g.fillText(w, x, y);
+      boxes.push({ w, x, y, wd: g.measureText(w).width, h: 14 });
+    });
+  };
+  down = e => {
+    const [x, y] = at(e);
+    const b = boxes.find(b => x >= b.x - 2 && x <= b.x + b.wd + 2 && y >= b.y - 2 && y <= b.y + b.h + 2);
+    if (b) { g.fillStyle = 'rgba(240,164,0,.35)'; g.fillRect(b.x - 2, b.y - 2, b.wd + 4, b.h + 4); }
+    document.title = b ? `Words: ${b.w}` : 'Words: missed';
+  };
+}
+
+if (test === 'icons') {
+  const icons = [['scissors', '✂'], ['pencil', '✎'], ['star', '★'], ['heart', '♥'], ['envelope', '✉'], ['gear', '⚙'], ['umbrella', '☂'],
+    ['sun', '☀'], ['note', '♪'], ['flag', '⚑'], ['airplane', '✈'], ['phone', '☎'], ['hourglass', '⌛'], ['snowflake', '❄']];
+  const x0 = 60, y = 60, step = 30;
+  draw = () => {
+    g.fillStyle = '#eee'; g.fillRect(x0 - 10, y - 22, icons.length * step + 10, 40);
+    g.font = '18px "Segoe UI Symbol", system-ui'; g.fillStyle = '#333'; g.textBaseline = 'middle'; g.textAlign = 'center';
+    icons.forEach(([, ch], i) => g.fillText(ch, x0 + i * step + 5, y));
+  };
+  down = e => {
+    const [x, yy] = at(e);
+    const i = Math.round((x - x0 - 5) / step);
+    const hit = Math.abs(yy - y) <= 16 && i >= 0 && i < icons.length;
+    if (hit) { g.strokeStyle = '#f0a400'; g.lineWidth = 2; g.strokeRect(x0 + i * step - 10, y - 16, 30, 32); }
+    document.title = hit ? `Icons: ${icons[i][0]}` : 'Icons: missed';
+  };
+}
+
+if (test === 'slider') {
+  const x0 = 120, x1 = 720, y = 200;
+  let v = 20, dragging = false;
+  const xOf = v => x0 + (x1 - x0) * v / 100;
+  draw = () => {
+    g.clearRect(0, 0, c.width, c.height);
+    g.strokeStyle = '#999'; g.lineWidth = 4; g.beginPath(); g.moveTo(x0, y); g.lineTo(x1, y); g.stroke();
+    g.font = '13px system-ui'; g.fillStyle = '#444'; g.textAlign = 'center'; g.textBaseline = 'top'; g.lineWidth = 1;
+    for (let t = 0; t <= 100; t += 10) { g.beginPath(); g.moveTo(xOf(t), y + 8); g.lineTo(xOf(t), y + 16); g.stroke(); g.fillText(String(t), xOf(t), y + 20); }
+    g.fillStyle = '#2f63d6'; g.beginPath(); g.arc(xOf(v), y, 11, 0, Math.PI * 2); g.fill();
+  };
+  down = e => { const [x, yy] = at(e); if (Math.abs(x - xOf(v)) <= 14 && Math.abs(yy - y) <= 14) { dragging = true; c.setPointerCapture(e.pointerId); } };
+  move = e => { if (!dragging) return; const [x] = at(e); v = Math.round(Math.max(0, Math.min(100, (x - x0) / (x1 - x0) * 100))); draw(); };
+  up = () => { if (!dragging) return; dragging = false; document.title = Math.abs(v - 70) <= 2 ? `Slider: ok (${v})` : `Slider: ${v}`; };
+}
+
+c.addEventListener('pointerdown', e => down(e));
+c.addEventListener('pointermove', e => move(e));
+c.addEventListener('pointerup', e => up(e));
+draw();
+</script>
+</body>
+</html>

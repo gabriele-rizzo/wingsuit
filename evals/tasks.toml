@@ -43,7 +43,7 @@ instruction = "what is 250 divided by 5"
 app = "Calculator"
 setup = ["key Escape"]
 check = ["Display is 50"]
-tags = ["fast", "calculator"]
+tags = ["reflex", "calculator"]
 
 [[task]]
 id = "calc-sqrt"
@@ -51,7 +51,7 @@ instruction = "take the square root of 144"
 app = "Calculator"
 setup = ["key Escape"]
 check = ["Display is 12"]
-tags = ["fast", "calculator"]
+tags = ["reflex", "calculator"]
 
 [[task]]
 id = "calc-clear"
@@ -129,14 +129,14 @@ id = "explorer-downloads"
 instruction = "open the Downloads folder"
 app = "File Explorer"
 check = ["Downloads - File Explorer"]
-tags = ["fast", "explorer"]
+tags = ["reflex", "explorer"]
 
 [[task]]
 id = "explorer-documents"
 instruction = "go to my Documents"
 app = "File Explorer"
 check = ["Documents - File Explorer"]
-tags = ["fast", "explorer"]
+tags = ["reflex", "explorer"]
 
 # ── Settings (navigation only) ──────────────────────────────────────────────
 
@@ -162,7 +162,7 @@ instruction = "go to example.com"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
 check = ["Example Domain"]
-tags = ["fast", "web"]
+tags = ["reflex", "web"]
 
 [[task]]
 id = "web-repo"
@@ -170,7 +170,7 @@ instruction = "open github.com/rust-lang/rust"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
 check = ["rust-lang/rust"]
-tags = ["fast", "web"]
+tags = ["reflex", "web"]
 
 [[task]]
 id = "web-wikipedia"
@@ -236,3 +236,76 @@ app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/canvas.html", "key enter", "wait 1200"]
 check_title = ["Canvas: red in box"]
 tags = ["smart", "web", "vision"]
+
+[[task]]
+id = "vision-grid"
+instruction = "click the cell in row 7, column 3 of the grid"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?grid", "key enter", "wait 1200"]
+check_title = ["Grid: row 7, column 3"]
+tags = ["smart", "web", "vision", "precision"]
+
+[[task]]
+id = "vision-words"
+instruction = "click the word orchid"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?words", "key enter", "wait 1200"]
+check_title = ["Words: orchid"]
+tags = ["smart", "web", "vision", "precision"]
+
+[[task]]
+id = "vision-icons"
+instruction = "click the envelope icon in the toolbar"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?icons", "key enter", "wait 1200"]
+check_title = ["Icons: envelope"]
+tags = ["smart", "web", "vision", "precision"]
+
+[[task]]
+id = "vision-slider"
+instruction = "set the slider to 70"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?slider", "key enter", "wait 1200"]
+check_title = ["Slider: ok"]
+tags = ["smart", "web", "vision", "precision"]
+
+# ── Reflexes (no model): screens where a known phrase maps to known controls ──
+
+[[task]]
+id = "reflex-url-from-page"
+instruction = "go to example.com"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+check = ["Example Domain"]
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-url-italian"
+instruction = "vai su wikipedia.org"
+app = "Google Chrome"
+setup = ["key ctrl+t"]
+check_title = ["Wikipedia"]
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-calc-subtract"
+instruction = "subtract 8 from 20"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 12"]
+tags = ["reflex", "calculator"]
+
+[[task]]
+id = "reflex-calc-decimal"
+instruction = "what is 2.5 times 4"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["Display is 10"]
+tags = ["reflex", "calculator"]
+
+[[task]]
+id = "reflex-explorer-pictures"
+instruction = "open my Pictures folder"
+app = "File Explorer"
+check = ["Pictures - File Explorer"]
+tags = ["reflex", "explorer"]
