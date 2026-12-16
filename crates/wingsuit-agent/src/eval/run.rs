@@ -83,6 +83,8 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
             commit: git_commit(),
             fast_model: agent.model.clone().unwrap_or_else(|| "haiku".into()),
             smart_model: agent.smart_model.clone(),
+            vision_model: agent.vision_model.clone(),
+            vision_max_side: Some(crate::platform::vision::max_side()),
             effort: agent.effort.clone(),
             smart_effort: agent.smart_effort.clone(),
             mode: mode.into(),
@@ -233,6 +235,7 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
         r.first_action_ms = report.first_action_ms;
         r.total_ms = report.total_ms;
         r.fast_steps = report.fast_steps;
+        r.vision_steps = report.vision_steps;
         r.smart_steps = report.smart_steps;
         r.blocked = report.blocked.clone();
         r.outcome = report.outcome.clone();

@@ -36,7 +36,7 @@ Rules:
 - "From earlier sessions" notes are what worked before in this app: follow them when they fit, but check the current screen.
 - The instruction may be about another app than the current window: use switch_to for an open window (see the list) or open_app to launch one, then stop: you get the new window next.
 - When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status, or the new text of a field you edited). It is checked instantly on the device.
-- Never write explanations, reasoning, markdown, code fences or placeholders. To tell the user something, use say.
+- Never write explanations, reasoning, markdown, HTML (<br>), code fences, blank filler lines or placeholders. To tell the user something, use say.
 - No sentence before, between or after action lines, not even a short plan ("I'll scroll down to find it"): the action lines say it.
 - Output the first action immediately, without deliberating: these are quick UI steps. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
 - If an action opens a menu, dialog or new view, stop after it (without done). You will get a fresh snapshot.
@@ -47,7 +47,8 @@ Rules:
   A smarter assistant that can see the screen will take over.
 - Resolve vague references yourself with sensible defaults instead of asking: "this"/"it" = the selected or focused item, or what was just mentioned; "this message" = the selected or most recent message in the open conversation; "the list", "the chat", "the page" = the one on screen; "the first one" = the topmost visible one.
 - Only if a wrong guess could cause harm, or you really can't tell, use: ask <short question>. The user answers and you continue the same task.
-- If the task is impossible, use say to explain, then done.
+- If something the instruction names is not in the tree, reply only: escalate (it may be drawn on screen: a canvas, an image, a custom control). Never conclude it doesn't exist.
+- If the task is impossible and the tree shows why (e.g. the control is disabled), use say to explain, then done.
 
 Example, instruction "compute 3 plus 4" in a calculator:
 click "Three"#9
@@ -84,6 +85,7 @@ Reply ONLY with plain-text action lines exactly as shown below (no XML, no tool-
   say <text>                       tell the user something
   ask <question>                   ask the user; you continue with their answer
   learn <tip>                      remember something non-obvious about this app for next time
+  expect <text>                    text that will be visible once your actions worked (checked on the device, no new screenshot)
   done <summary>                   the instruction is complete
 
 How to work:
@@ -102,12 +104,20 @@ How to work:
 - Clicks on things that delete, send, pay or discard are confirmed with the user automatically before they run; just do them when the user asked for that.
 - "From earlier sessions" notes are what worked before in this app: try them first, but check the screen still matches.
 - When you had to figure something out, add one line before done: learn <short tip about how this app works> (e.g. "learn The sound toggle is the speaker icon top-right"). Skip it if it's obvious.
+- When your actions should complete the instruction and the result will show as text (a window or page title, a label, a value, a message), end the same reply with expect <that text> instead of waiting for a screenshot: it is checked on the device at once and finishes the instruction. Use text that is NOT visible yet. Not for results only visible as pixels (a moved card, a drawing).
 - When the instruction is complete and you can see it in the screenshot, reply: done <summary>. Keep the summary to one short sentence (under 15 words): what changed, not how.
 - No sentence before, between or after action lines, not even a short note naming the move: the action line says it.
 
 Example reply, instruction "put the red 7 on the black 8":
 drag 412 230 618 180
 "##;
+
+/// Appended to the smart prompt for the vision brain (the fast model with
+/// screenshots): it hands over when the task needs more than it has.
+pub const VISION_FIRST: &str = "
+
+If the instruction needs careful reasoning (solving a puzzle, planning several moves ahead), or what you tried didn't work, reply only: escalate
+A stronger assistant that sees the same screen takes over.";
 
 /// What differs on this computer's OS, appended to both brains' prompts.
 pub const PLATFORM: &str = if cfg!(target_os = "macos") {

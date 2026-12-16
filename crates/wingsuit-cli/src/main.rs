@@ -251,6 +251,10 @@ struct AgentArgs {
     /// Reasoning effort for the smart model.
     #[arg(long, default_value = "low")]
     smart_effort: String,
+    /// Model tried before the smart one on tasks that need screenshots
+    /// ("off": straight to the smart model).
+    #[arg(long, default_value = "haiku")]
+    vision_model: String,
     /// Don't ask before risky clicks (delete, send, pay...). Careful.
     #[arg(long)]
     yes: bool,
@@ -284,6 +288,7 @@ impl AgentArgs {
             effort: self.effort.clone(),
             smart_model: self.smart_model.clone(),
             smart_effort: self.smart_effort.clone(),
+            vision_model: Some(self.vision_model.clone()),
             max_steps: self.max_steps,
             max_smart_steps: self.max_smart_steps,
             dry_run: self.dry_run,

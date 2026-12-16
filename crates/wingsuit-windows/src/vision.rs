@@ -14,8 +14,17 @@ use wingsuit_core::Rect;
 
 /// Longest side of the image sent to the model. Smaller is cheaper (tokens
 /// grow with pixels) but less precise for clicking.
-pub const MAX_SIDE: u32 = 1280;
+/// 1024: as accurate as 1280 in the precision eval (grid cells, 12 px words,
+/// 18 px icons, a slider), about 15% cheaper per smart step.
+pub const MAX_SIDE: u32 = 1024;
 
+/// Longest side of a screenshot sent to the model: `MAX_SIDE`, or
+/// `WINGSUIT_VISION_MAX_SIDE` (256-4096) to trade accuracy for tokens
+/// (image tokens grow with the area).
+pub fn max_side() -> u32 {
+    static SIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| std::env::var("WINGSUIT_VISION_MAX_SIDE").ok().and_then(|v| v.trim().parse().ok()).map(|v: u32| v.clamp(256, 4096)).unwrap_or(MAX_SIDE))
+}
 /// A screenshot plus how its pixels map to the screen.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -36,7 +45,7 @@ impl Frame {
 }
 
 /// Capture `rect` of the screen (Wingsuit's own overlay windows are layered
-/// and not included) and encode it as a PNG no larger than `MAX_SIDE`.
+/// and not included) and encode it as a PNG no larger than [`max_side`].
 pub fn capture(rect: Rect) -> Result<Frame> {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 {
@@ -76,8 +85,8 @@ pub fn capture(rect: Rect) -> Result<Frame> {
         result.context("capturing the screen")?
     };
 
-    // Downscale (box filter) to fit MAX_SIDE, BGRA -> RGB.
-    let scale = (w.max(h) as f32 / MAX_SIDE as f32).max(1.0);
+    // Downscale (box filter) to fit max_side(), BGRA -> RGB.
+    let scale = (w.max(h) as f32 / max_side() as f32).max(1.0);
     let (ow, oh) = (((w as f32) / scale).round().max(1.0) as u32, ((h as f32) / scale).round().max(1.0) as u32);
     let mut rgb = vec![0u8; (ow * oh * 3) as usize];
     for oy in 0..oh {

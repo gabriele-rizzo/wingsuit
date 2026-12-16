@@ -4,8 +4,17 @@ use anyhow::{Context, Result, bail};
 use wingsuit_core::Rect;
 
 /// Longest side of the image sent to the model, in pixels.
-pub const MAX_SIDE: u32 = 1280;
+/// 1024: as accurate as 1280 in the precision eval (grid cells, 12 px words,
+/// 18 px icons, a slider), about 15% cheaper per smart step.
+pub const MAX_SIDE: u32 = 1024;
 
+/// Longest side of a screenshot sent to the model: `MAX_SIDE`, or
+/// `WINGSUIT_VISION_MAX_SIDE` (256-4096) to trade accuracy for tokens
+/// (image tokens grow with the area).
+pub fn max_side() -> u32 {
+    static SIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| std::env::var("WINGSUIT_VISION_MAX_SIDE").ok().and_then(|v| v.trim().parse().ok()).map(|v: u32| v.clamp(256, 4096)).unwrap_or(MAX_SIDE))
+}
 #[derive(Clone)]
 pub struct Frame {
     pub png: Vec<u8>,
@@ -24,7 +33,7 @@ impl Frame {
     }
 }
 
-/// Capture `rect` (points) as a PNG no larger than `MAX_SIDE`. Needs Screen
+/// Capture `rect` (points) as a PNG no larger than [`max_side`]. Needs Screen
 /// Recording access for the app Wingsuit runs from.
 pub fn capture(rect: Rect) -> Result<Frame> {
     if rect.is_empty() {
@@ -42,7 +51,7 @@ pub fn capture(rect: Rect) -> Result<Frame> {
         bail!("screenshot failed: give the app you run Wingsuit from Screen Recording access (System Settings > Privacy & Security)");
     }
     // Retina captures are 2x: scale down to what the model needs.
-    let _ = std::process::Command::new("sips").args(["-Z", &MAX_SIDE.to_string()]).arg(&path).output();
+    let _ = std::process::Command::new("sips").args(["-Z", &max_side().to_string()]).arg(&path).output();
     let png = std::fs::read(&path).context("reading the screenshot")?;
     let _ = std::fs::remove_file(&path);
     let (width, height) = png_size(&png).context("the screenshot is not a PNG")?;

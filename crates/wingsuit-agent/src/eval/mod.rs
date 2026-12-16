@@ -130,11 +130,12 @@ pub struct RunResult {
     pub error: Option<String>,
     pub timed_out: bool,
     pub blocked: Option<String>,
-    /// reflex, launch, replay, fast or smart.
+    /// reflex, launch, replay, fast, vision or smart.
     pub path: String,
     pub first_action_ms: Option<u64>,
     pub total_ms: u64,
     pub fast_steps: usize,
+    pub vision_steps: usize,
     pub smart_steps: usize,
     pub transcript: Option<String>,
     /// `check` entries that were not visible.
@@ -165,6 +166,9 @@ pub struct Meta {
     pub commit: Option<String>,
     pub fast_model: String,
     pub smart_model: String,
+    pub vision_model: Option<String>,
+    /// Screenshot size limit (longest side, px).
+    pub vision_max_side: Option<u32>,
     pub effort: String,
     pub smart_effort: String,
     pub mode: String,
@@ -281,7 +285,7 @@ pub fn render_summary(file: &EvalFile) -> String {
         let passed = counted.iter().filter(|r| r.passed).count();
         let firsts: Vec<u64> = counted.iter().filter_map(|r| r.first_action_ms).collect();
         let totals: Vec<u64> = counted.iter().map(|r| r.total_ms).collect();
-        let steps: Vec<u64> = counted.iter().map(|r| (r.fast_steps + r.smart_steps) as u64).collect();
+        let steps: Vec<u64> = counted.iter().map(|r| (r.fast_steps + r.vision_steps + r.smart_steps) as u64).collect();
         let tokens: u64 = counted.iter().map(|r| r.input_tokens + r.output_tokens).sum::<u64>() / counted.len() as u64;
         // (fold from +0.0: an empty f64 sum is -0.0 and prints as "-0.0000")
         let cost: f64 = counted.iter().filter_map(|r| r.cost_usd).fold(0.0, |a, c| a + c) / counted.len() as f64;

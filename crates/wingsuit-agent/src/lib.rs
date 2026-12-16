@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod eval;
+pub mod framediff;
 pub mod events;
 pub mod keys;
 pub mod memory;

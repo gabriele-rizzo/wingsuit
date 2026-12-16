@@ -36,6 +36,9 @@ pub struct AgentConfig {
     pub effort: String,
     pub smart_model: String,
     pub smart_effort: String,
+    /// Tried before the smart model on tasks that need screenshots (`None`
+    /// or "off" = straight to the smart model).
+    pub vision_model: Option<String>,
     pub max_steps: usize,
     pub max_smart_steps: usize,
     pub dry_run: bool,
@@ -61,6 +64,7 @@ impl Default for AgentConfig {
             smart_model: "sonnet".into(),
             // "medium" sometimes thought for 45 s (6k tokens) before acting.
             smart_effort: "low".into(),
+            vision_model: Some("haiku".into()),
             max_steps: 6,
             max_smart_steps: 25,
             dry_run: false,

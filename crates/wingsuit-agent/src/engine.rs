@@ -44,12 +44,14 @@ use crate::{audio as voice, helpers as win, log, prompt};
 #[derive(Debug, Clone, Default)]
 pub struct CommandReport {
     /// What carried it out: "reflex", "launch" (open an app, no model),
-    /// "replay" (app memory, no model), "fast" or "smart".
+    /// "replay" (app memory, no model), "fast", "vision" (fast model with
+    /// screenshots) or "smart".
     pub path: &'static str,
     /// From `t0` (end of speech, or when the typed instruction was given).
     pub first_action_ms: Option<u64>,
     pub total_ms: u64,
     pub fast_steps: usize,
+    pub vision_steps: usize,
     pub smart_steps: usize,
     pub finished: bool,
     pub stopped: bool,
@@ -164,7 +166,16 @@ enum Req {
 /// ordinary steps; Sonnet once thought 6k tokens (45 s) before acting.
 const FAST_THINKING_CAP: u64 = 500;
 const SMART_THINKING_CAP: u64 = 1500;
-/// Invalid action lines in one reply before it's cut off as a loop.
+/// The vision brain (fast model with screenshots) thinks a little more than
+/// the fast one: it reads an image.
+const VISION_THINKING_CAP: u64 = 800;
+/// The agent cursor dot (18 px) around a pixel action, in screen pixels: left
+/// out when comparing screenshots. Only the dot: what a click highlights next
+/// to it (a selected cell) must count.
+const CURSOR_RADIUS: f32 = 12.0;
+/// Steps the vision brain gets before the smart one takes over.
+const MAX_VISION_STEPS: usize = 4;
+/// Invalid or stray lines in one reply before it's cut off as a loop.
 const MAX_INVALID_LINES: usize = 6;
 
 const SESSION_RULES: &str = "
@@ -283,6 +294,9 @@ pub(crate) struct Engine<'a> {
     pub(crate) overlay: Option<crate::platform::overlay::Overlay>,
     fast: Brain,
     smart: Brain,
+    /// The fast model with screenshots and the smart prompt: tried before the
+    /// smart brain on vision tasks (a third of the cost). `None` = off.
+    vision: Option<Brain>,
     total: Usage,
     memory: crate::memory::Memory,
     /// Recent commands and how they ended, recapped for the smart brain (its
@@ -304,16 +318,42 @@ impl<'a> Engine<'a> {
         // The smart brain starts fresh for every command (old screenshots would
         // be re-read on every step) and mid-command past 30k tokens; recent
         // commands are recapped in text instead.
-        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{}{SESSION_RULES}", prompt::SMART, prompt::PLATFORM), Some(agent.smart_effort.clone()), 30_000, SMART_THINKING_CAP).await?;
+        let smart = Brain::start("smart", agent.smart_model.clone(), format!("{}{}{SESSION_RULES}", prompt::SMART, prompt::PLATFORM), Some(agent.smart_effort.clone()), 30_000, SMART_THINKING_CAP);
+        let vision_model = agent.vision_model.clone().filter(|m| !m.is_empty() && m != "off");
+        let vision = async {
+            match vision_model {
+                Some(m) => Brain::start("vision", m, format!("{}{}{}{SESSION_RULES}", prompt::SMART, prompt::VISION_FIRST, prompt::PLATFORM), Some(agent.effort.clone()), 30_000, VISION_THINKING_CAP).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (smart, vision) = tokio::try_join!(smart, vision)?;
         let backend = Backend::new()?;
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, total: Usage::default(), memory, recent: VecDeque::new(), interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
         &self.total
+    }
+
+    /// The brain for this step: fast (tree only), or with screenshots the
+    /// vision brain first and the smart one once it's `heavy`.
+    fn brain(&self, smart: bool, heavy: bool) -> &Brain {
+        match (smart, heavy, &self.vision) {
+            (false, _, _) => &self.fast,
+            (true, false, Some(v)) => v,
+            _ => &self.smart,
+        }
+    }
+
+    fn brain_mut(&mut self, smart: bool, heavy: bool) -> &mut Brain {
+        match (smart, heavy, &mut self.vision) {
+            (false, _, _) => &mut self.fast,
+            (true, false, Some(v)) => v,
+            _ => &mut self.smart,
+        }
     }
 
     /// Forget the conversation: fresh sessions for both brains and no recap
@@ -322,6 +362,9 @@ impl<'a> Engine<'a> {
         self.recent.clear();
         self.fast.maybe_rotate(true).await;
         self.smart.maybe_rotate(true).await;
+        if let Some(v) = &mut self.vision {
+            v.maybe_rotate(true).await;
+        }
     }
 
     /// Run remembered steps by element name, waiting (up to ~2.5 s each) for
@@ -544,6 +587,18 @@ impl<'a> Engine<'a> {
         }
         self.fast.restore_cap();
         self.smart.restore_cap();
+        if let Some(v) = &mut self.vision {
+            v.restore_cap();
+        }
+        // With screenshots: the vision brain first, the smart one when it's
+        // stuck, asks for it, or there is no vision brain.
+        let mut heavy = self.vision.is_none();
+        let (mut vision_steps, mut heavy_steps) = (0usize, 0usize);
+        let mut vision_stalled = false;
+        // Where the last step's pixel actions hit (only when that step had no
+        // tree actions), and whether the next screenshot showed no change.
+        let mut last_points: Vec<(f32, f32)> = Vec::new();
+        let mut screen_unchanged = false;
         // The fast brain handed over with `escalate`: if the smart brain then
         // finishes, remember that this app needs vision.
         let mut fast_escalated = false;
@@ -595,11 +650,15 @@ impl<'a> Engine<'a> {
                 log!("[end+{:>4} ms]   quick steps aren't getting there: switching to the smart brain", ms(Instant::now()));
                 smart = true;
             }
+            if smart && !heavy && vision_steps > 0 && (vision_stalled || vision_steps >= MAX_VISION_STEPS) {
+                log!("[end+{:>4} ms]   the vision brain isn't getting there: switching to the smart brain", ms(Instant::now()));
+                heavy = true;
+            }
             if smart && smart_steps >= max_smart {
                 log!("[end+{:>4} ms]   stopped after {smart_steps} smart steps", ms(Instant::now()));
                 break;
             }
-            let brain_name = if smart { "smart" } else { "fast" };
+            let brain_name = self.brain(smart, heavy).name;
             let opts = RenderOptions {
                 expanded: expanded.clone(),
                 read: read.clone(),
@@ -617,15 +676,20 @@ impl<'a> Engine<'a> {
             // Compose the message.
             // Past its budget mid-command, the smart brain continues in a fresh
             // session with a recap of the steps so far.
-            let restart = smart && smart_steps > 0 && self.smart.over_budget();
+            let own_steps = match (smart, heavy) {
+                (false, _) => fast_steps,
+                (true, false) => vision_steps,
+                (true, true) => heavy_steps,
+            };
+            let restart = smart && own_steps > 0 && self.brain(smart, heavy).over_budget();
             if restart {
-                log!("[end+{:>4} ms]   smart brain: fresh session ({} tokens of history)", ms(Instant::now()), self.smart.context);
+                log!("[end+{:>4} ms]   {brain_name} brain: fresh session ({} tokens of history)", ms(Instant::now()), self.brain(smart, heavy).context);
             }
-            let first_for_brain = if smart { smart_steps == 0 || restart } else { fast_steps == 0 };
+            let first_for_brain = own_steps == 0 || restart;
             let mut frame: Option<Frame> = None;
             let mut send_image = false;
             let message = {
-                let brain = if smart { &mut self.smart } else { &mut self.fast };
+                let brain = self.brain_mut(smart, heavy);
                 if first_for_brain {
                     brain.maybe_rotate(smart).await;
                 }
@@ -659,7 +723,7 @@ impl<'a> Engine<'a> {
                         snap.snapshot.window_title,
                         if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
                     ));
-                    if smart && smart_steps == 0 && !self.recent.is_empty() {
+                    if smart && !restart && !self.recent.is_empty() {
                         m.push_str(&format!(
                             "Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{}\n",
                             self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
@@ -669,7 +733,8 @@ impl<'a> Engine<'a> {
                         if restart {
                             m.push_str(&format!("You already worked on this instruction (earlier screenshots are gone). Steps so far:\n{}\n", history.join("\n")));
                         } else {
-                            m.push_str(&format!("A quicker assistant already tried (without seeing the screen):\n{}\n", history.join("\n")));
+                            let how = if vision_steps > 0 { "it could see the screen too, but didn't get there" } else { "without seeing the screen" };
+                            m.push_str(&format!("A quicker assistant already tried ({how}):\n{}\n", history.join("\n")));
                         }
                     }
                 } else {
@@ -682,6 +747,25 @@ impl<'a> Engine<'a> {
                 } else if smart || want_look {
                     match vision::capture(snap.snapshot.root.rect) {
                         Ok(f) => {
+                            // Did the last pixel actions change anything? A miss
+                            // changes nothing (but the agent cursor, ignored).
+                            screen_unchanged = false;
+                            if let Some(prev) = last_frame.as_ref().filter(|_| !last_points.is_empty()) {
+                                let scale = f.width as f32 / (f.screen.right - f.screen.left).max(1) as f32;
+                                if let Some(n) = crate::framediff::changed_pixels(&prev.png, &f.png, &last_points, CURSOR_RADIUS * scale)
+                                    && n < crate::framediff::UNCHANGED_BELOW
+                                {
+                                    screen_unchanged = true;
+                                    if let Some(dir) = std::env::var_os("WINGSUIT_DEBUG_FRAMES") {
+                                        let dir = std::path::PathBuf::from(dir);
+                                        let _ = std::fs::write(dir.join("before.png"), &prev.png);
+                                        let _ = std::fs::write(dir.join("after.png"), &f.png);
+                                    }
+                                    log!("[end+{:>4} ms]   the screen didn't change after the last pixel actions ({n} px): a click probably missed", ms(Instant::now()));
+                                    m.push_str("\nNote: nothing on screen changed after your last pixel actions, so a click probably missed its target. Aim at the centre of the target and try again; never reply done for an action that had no visible effect.");
+                                }
+                            }
+                            last_points.clear();
                             m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
                             frame = Some(f);
                             last_frame = frame.clone();
@@ -705,11 +789,15 @@ impl<'a> Engine<'a> {
             step_log.clear();
 
             let (mut rx, done_rx) = {
-                let brain = if smart { &self.smart } else { &self.fast };
-                brain.send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))
+                self.brain(smart, heavy).send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))
             };
             if smart {
                 smart_steps += 1;
+                if heavy {
+                    heavy_steps += 1;
+                } else {
+                    vision_steps += 1;
+                }
             } else {
                 fast_steps += 1;
             }
@@ -732,6 +820,8 @@ impl<'a> Engine<'a> {
             // (open a new app?, name or window title)
             let mut switch: Option<(bool, String)> = None;
             let mut learned: Vec<String> = Vec::new();
+            let mut ignored = 0usize;
+            let mut points: Vec<(f32, f32)> = Vec::new();
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = match voice.as_mut() {
@@ -745,7 +835,7 @@ impl<'a> Engine<'a> {
                             {
                                 log!("[end+{:>4} ms]   \"{text}\": stopping", ms(Instant::now()));
                                 interrupted = true;
-                                let brain = if smart { &self.smart } else { &self.fast };
+                                let brain = self.brain(smart, heavy);
                                 brain.interrupter.interrupt().await;
                                 continue;
                             }
@@ -766,7 +856,7 @@ impl<'a> Engine<'a> {
                 if crate::platform::stop::requested() && !interrupted {
                     log!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
                     interrupted = true;
-                    let brain = if smart { &self.smart } else { &self.fast };
+                    let brain = self.brain(smart, heavy);
                     brain.interrupter.interrupt().await;
                 }
                 if chunk.as_deref() == Some(TICK) {
@@ -777,14 +867,15 @@ impl<'a> Engine<'a> {
                 if !rambled && !interrupted && step_log.is_empty() && !done && reply_chars > 1200 {
                     rambled = true;
                     log!("[end+{:>4} ms]   {brain_name} is writing prose instead of acting: cutting it off", ms(Instant::now()));
-                    let brain = if smart { &self.smart } else { &self.fast };
+                    let brain = self.brain(smart, heavy);
                     brain.interrupter.interrupt().await;
                 }
-                // A degenerate loop of invalid lines (seen: 150 bare "click"s).
-                if !rambled && !interrupted && !done && step_log.iter().filter(|l| l.contains(" -> invalid (")).count() >= MAX_INVALID_LINES {
+                // A degenerate loop of invalid or stray lines (seen: 150 bare
+                // "click"s, 140 "<br>"s).
+                if !rambled && !interrupted && !done && step_log.iter().filter(|l| l.contains(" -> invalid (")).count() + ignored >= MAX_INVALID_LINES {
                     rambled = true;
                     log!("[end+{:>4} ms]   {brain_name} keeps writing invalid lines: cutting it off", ms(Instant::now()));
-                    let brain = if smart { &self.smart } else { &self.fast };
+                    let brain = self.brain(smart, heavy);
                     brain.interrupter.interrupt().await;
                 }
                 if first_token {
@@ -812,6 +903,8 @@ impl<'a> Engine<'a> {
                         switch: &mut switch,
                         learned: &mut learned,
                         pixels: &mut pixels,
+                        ignored: &mut ignored,
+                        points: &mut points,
                         summary: &mut summary,
                     });
                 }
@@ -835,6 +928,8 @@ impl<'a> Engine<'a> {
                     switch: &mut switch,
                     learned: &mut learned,
                     pixels: &mut pixels,
+                    ignored: &mut ignored,
+                    points: &mut points,
                     summary: &mut summary,
                 });
             }
@@ -847,11 +942,11 @@ impl<'a> Engine<'a> {
             };
             log!("[end+{:>4} ms]   {brain_name} usage: {}", ms(Instant::now()), result.usage);
             self.total.add(&result.usage);
-            if smart {
-                self.smart.record(&result.usage);
-            } else {
-                self.fast.record(&result.usage);
-            }
+            self.brain_mut(smart, heavy).record(&result.usage);
+            // Tree actions move the agent cursor to elements: compare
+            // screenshots only after steps that acted by pixels alone.
+            let tree_acted = step_log.iter().any(|l| l.ends_with("-> ok") && l.matches(" -> ").count() >= 2);
+            last_points = if tree_acted { Vec::new() } else { std::mem::take(&mut points) };
             if self.agent.memory {
                 for tip in learned.drain(..) {
                     log!("[end+{:>4} ms]   learned ({app}): {tip}", ms(Instant::now()));
@@ -869,6 +964,8 @@ impl<'a> Engine<'a> {
                 break;
             }
             nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
+            // The vision brain did nothing useful this step (no action, no look).
+            vision_stalled = smart && !heavy && nothing_done && !want_look && !done;
             if rambled {
                 step_log.push("Your last reply was cut off: long prose or repeated invalid lines. Reply ONLY with valid action lines; think silently.".into());
                 if smart {
@@ -878,7 +975,13 @@ impl<'a> Engine<'a> {
             }
             if result.overthought && !interrupted {
                 overthinks += 1;
-                let brain = if smart { &mut self.smart } else { &mut self.fast };
+                // Needing that much thought is the smart brain's job.
+                if smart && !heavy {
+                    log!("[end+{:>4} ms]   the vision brain needs to think more: switching to the smart brain", ms(Instant::now()));
+                    heavy = true;
+                    continue;
+                }
+                let brain = self.brain_mut(smart, heavy);
                 log!("[end+{:>4} ms]   {brain_name} thought for over {} tokens without acting: cut off", ms(Instant::now()), if brain.cap_lifted { brain.cap * 4 } else { brain.cap });
                 // Twice in one command: this task needs the reasoning.
                 if overthinks >= 2 && !brain.cap_lifted {
@@ -928,8 +1031,16 @@ impl<'a> Engine<'a> {
                         step_log.push(format!("(now in the window \"{title}\")"));
                         window = w;
                         watcher = Watcher::start(&window).ok();
+                        // Getting to the right app is progress (it's checked
+                        // before the switch runs).
+                        fast_progress = true;
+                        vision_stalled = false;
                         // The new window may be a fresh screen for this brain.
-                        if smart { self.smart.screen = None } else { self.fast.screen = None }
+                        self.fast.screen = None;
+                        self.smart.screen = None;
+                        if let Some(v) = &mut self.vision {
+                            v.screen = None;
+                        }
                     }
                     Err(e) => {
                         log!("[end+{:>4} ms]   x {name}: {e:#}", ms(Instant::now()));
@@ -959,9 +1070,30 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            // The vision brain says done, but its click changed nothing on
+            // screen: don't take its word for it.
+            if done && screen_unchanged && smart && !heavy {
+                log!("[end+{:>4} ms]   the vision brain says done, but its last click changed nothing: the smart brain checks", ms(Instant::now()));
+                done = false;
+                heavy = true;
+                let note = "(The last click changed nothing on screen, so the instruction is not done yet.)";
+                step_log.push(note.into());
+                history.push(note.into());
+            }
+            // Clicked and said done in one reply, before any screenshot could
+            // show the click worked: the vision brain looks once more first.
+            if done && smart && !heavy && !last_points.is_empty() {
+                log!("[end+{:>4} ms]   the vision brain says done in the same reply as its click: checking the screen first", ms(Instant::now()));
+                done = false;
+                step_log.push("(You replied done in the same reply as a pixel action, before seeing its effect. Check this screenshot: if the instruction is complete reply done, otherwise fix it.)".into());
+            }
             if done {
                 finished = true;
                 break;
+            }
+            if escalate && smart && !heavy {
+                log!("[end+{:>4} ms]   vision brain escalated: the smart brain takes over", ms(Instant::now()));
+                heavy = true;
             }
             if escalate && !smart {
                 log!("[end+{:>4} ms]   fast brain escalated: the smart brain (with vision) takes over", ms(Instant::now()));
@@ -1023,20 +1155,29 @@ impl<'a> Engine<'a> {
             self.recent.pop_front();
         }
         log!(
-            "--- first action {} ms, {}, {} fast + {} smart steps | total so far: {}",
+            "--- first action {} ms, {}, {} fast + {} vision + {} smart steps | total so far: {}",
             first_action.map(ms).map(|v| v.to_string()).unwrap_or("-".into()),
             if finished { "finished" } else if stopped { "stopped" } else { "not finished" },
             fast_steps,
-            smart_steps,
+            vision_steps,
+            heavy_steps,
             self.total
         );
         if let Some(p) = &self.total.plan {
             log!("    {p}");
         }
         emit(AgentEvent::Finished { finished, stopped });
-        let mut r = report(if smart_steps > 0 { "smart" } else { "fast" }, first_action, finished, &outcome, self.total.since(&usage_before), history);
+        let path = if heavy_steps > 0 {
+            "smart"
+        } else if vision_steps > 0 {
+            "vision"
+        } else {
+            "fast"
+        };
+        let mut r = report(path, first_action, finished, &outcome, self.total.since(&usage_before), history);
         r.fast_steps = fast_steps;
-        r.smart_steps = smart_steps;
+        r.vision_steps = vision_steps;
+        r.smart_steps = heavy_steps;
         r.stopped = stopped;
         r.blocked = blocked;
         Ok(r)
@@ -1052,6 +1193,7 @@ impl<'a> Engine<'a> {
         let action = match parsed {
             Ok(a) => a,
             Err(ParseError::Prose) => {
+                *st.ignored += 1;
                 log!("[end+{:>4} ms]   ~ ignored: {}", ms(Instant::now()), win::short(line, 90));
                 return;
             }
@@ -1115,8 +1257,11 @@ impl<'a> Engine<'a> {
                 log!("[end+{:>4} ms]   > {shown}", ms(at));
                 emit(AgentEvent::Acting(shown.clone()));
                 st.step_log.push(format!("{shown} -> ok"));
-                if pixel_of(&action).is_some() {
+                if let Some(p) = pixel_of(&action) {
                     *st.pixels = true;
+                    // The agent cursor is drawn at this point (a drag's start):
+                    // where a drag ends must still count as a change.
+                    st.points.push(p);
                 }
             }
             Ok(Outcome::Expect(t)) => *st.expectation = Some(t),
@@ -1187,6 +1332,10 @@ struct StepState<'s> {
     learned: &'s mut Vec<String>,
     /// A pixel action (click_at, drag…) ran: the tree didn't show the target.
     pixels: &'s mut bool,
+    /// Lines that were neither actions nor errors (prose, stray markup).
+    ignored: &'s mut usize,
+    /// Screenshot points pixel actions hit this step (the agent cursor goes there).
+    points: &'s mut Vec<(f32, f32)>,
     /// How the command ended, for the recap of recent commands.
     summary: &'s mut Option<String>,
 }
