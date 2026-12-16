@@ -71,7 +71,12 @@ enum Command {
         /// Seconds per phase.
         #[arg(long, default_value_t = 2.5)]
         seconds: f32,
+        /// Play the wake ripple once instead (Windows).
+        #[arg(long)]
+        ripple: bool,
     },
+    /// Show the live caption with sample text (no microphone, no model; Windows).
+    CaptionDemo,
     /// Put the mouse cursor back if a crash left it hidden.
     RestoreCursor,
     /// Measure snapshot speed and size for every visible top-level window.
@@ -418,7 +423,7 @@ async fn main() -> Result<()> {
             eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
         Command::Demo { target, interval } => mac::demo(&target, interval),
-        Command::GlowDemo { seconds } => {
+        Command::GlowDemo { seconds, .. } => {
             use wingsuit_macos::glow::{Glow, GlowMode};
             let glow = Glow::start()?;
             let phase = std::time::Duration::from_secs_f32(seconds);
@@ -451,9 +456,32 @@ async fn main() -> Result<()> {
         Command::Demo { target, interval } => win::demo(&target, interval),
         Command::Act { line, target } => win::act(&line, &target),
         Command::Watch { target, seconds, acts } => win::watch(&target, seconds, &acts),
-        Command::GlowDemo { seconds } => {
+        Command::CaptionDemo => {
+            use wingsuit_windows::caption::{Caption, CaptionKind};
+            let c = Caption::start()?;
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            c.show("", CaptionKind::Partial);
+            pause(900);
+            for p in ["open", "open the", "open the calculator", "open the calculator and work out"] {
+                c.show(p, CaptionKind::Partial);
+                pause(450);
+            }
+            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Working);
+            pause(1600);
+            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Heard);
+            c.hide_after(std::time::Duration::from_millis(1200));
+            pause(1700);
+            Ok(())
+        }
+        Command::GlowDemo { seconds, ripple } => {
             use wingsuit_windows::glow::{Glow, GlowMode};
             let glow = Glow::start()?;
+            if ripple {
+                eprintln!("ripple");
+                glow.set(GlowMode::Ripple);
+                std::thread::sleep(wingsuit_windows::glow::RIPPLE + std::time::Duration::from_millis(300));
+                return Ok(());
+            }
             let phase = std::time::Duration::from_secs_f32(seconds);
             eprintln!("listening…");
             glow.set(GlowMode::Listening);

@@ -126,19 +126,34 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     wingsuit_agent::events::install(Some(tx), false);
     let glow = wingsuit_windows::glow::Glow::start().ok();
+    // What's being heard, at the top centre of the screen.
+    let caption = wingsuit_windows::caption::Caption::start().ok();
     let status_end = status.clone();
     rt.block_on(async move {
         let st = status.clone();
         let events = tokio::spawn(async move {
+            use wingsuit_windows::caption::CaptionKind;
             use wingsuit_windows::glow::GlowMode;
-            let mut off_at: Option<Instant> = None;
+            let cap = |f: &dyn Fn(&wingsuit_windows::caption::Caption)| {
+                if let Some(c) = &caption {
+                    f(c);
+                }
+            };
+            // The glow marks being called: every "Hey Wingsuit" (and the first
+            // push-to-talk of a conversation) sends one ripple in from the
+            // edges, which then disappears. Follow-ups without the wake
+            // phrase, work and questions show nothing (an always-on edge
+            // effect gets too much when you keep talking).
+            let mut in_conversation = false;
+            // Push-to-talk only (no wake word) never gets FollowUpEnded: a
+            // conversation also ends after this long quiet after a command.
+            const QUIET_ENDS: Duration = Duration::from_secs(12);
+            let mut quiet_since: Option<Instant> = None;
             loop {
                 let ev = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
-                if off_at.is_some_and(|t| Instant::now() >= t) {
-                    off_at = None;
-                    if let Some(g) = &glow {
-                        g.set(GlowMode::Off);
-                    }
+                if quiet_since.is_some_and(|t| t.elapsed() >= QUIET_ENDS) {
+                    quiet_since = None;
+                    in_conversation = false;
                 }
                 let ev = match ev {
                     Ok(Some(ev)) => ev,
@@ -147,33 +162,62 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                 };
                 let mut s = st.lock().unwrap();
                 let glow_mode = match &ev {
-                    AgentEvent::Listening | AgentEvent::Woke => {
+                    AgentEvent::Woke => {
+                        quiet_since = None;
+                        in_conversation = true;
+                        cap(&|c| {
+                            c.show("", CaptionKind::Partial);
+                            c.hide_after(Duration::from_secs(6));
+                        });
                         s.state = State::Listening;
                         s.partial = None;
-                        Some(GlowMode::Listening)
+                        Some(GlowMode::Ripple)
+                    }
+                    AgentEvent::Listening => {
+                        quiet_since = None;
+                        cap(&|c| {
+                            c.show("", CaptionKind::Partial);
+                            c.hide_after(Duration::from_secs(6));
+                        });
+                        s.state = State::Listening;
+                        s.partial = None;
+                        if in_conversation {
+                            None
+                        } else {
+                            in_conversation = true;
+                            Some(GlowMode::Ripple)
+                        }
                     }
                     AgentEvent::Partial(t) => {
+                        // (Hides by itself if the speech is dropped: no Heard follows.)
+                        cap(&|c| {
+                            c.show(t, CaptionKind::Partial);
+                            c.hide_after(Duration::from_secs(4));
+                        });
                         s.partial = Some(t.clone());
                         None
                     }
                     AgentEvent::Heard(t) => {
+                        cap(&|c| c.show(t, CaptionKind::Working));
                         s.heard = Some(t.clone());
                         s.partial = None;
                         s.commands += 1;
-                        Some(GlowMode::Working)
+                        None
                     }
                     AgentEvent::Working(_) => {
+                        quiet_since = None;
                         s.state = State::Working;
-                        Some(GlowMode::Working)
+                        None
                     }
                     AgentEvent::Acting(a) => {
                         s.last_action = Some(a.clone());
                         None
                     }
                     AgentEvent::Asking(q) | AgentEvent::Confirm(q) => {
+                        cap(&|c| c.show(q, CaptionKind::Asking));
                         s.state = State::Asking;
                         s.question = Some(q.clone());
-                        Some(GlowMode::Listening)
+                        None
                     }
                     AgentEvent::Say(t) => {
                         s.log.push_back(format!("wingsuit: {t}"));
@@ -182,12 +226,19 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                     AgentEvent::Finished { .. } => {
                         s.state = State::Idle;
                         s.question = None;
-                        // Faint glow while follow-ups need no wake phrase (~10 s).
-                        off_at = Some(Instant::now() + Duration::from_secs(10));
-                        Some(GlowMode::Ready)
+                        quiet_since = Some(Instant::now());
+                        if let Some(h) = &s.heard {
+                            let h = h.clone();
+                            cap(&|c| c.show(&h, CaptionKind::Heard));
+                        }
+                        cap(&|c| c.hide_after(Duration::from_millis(1500)));
+                        None
                     }
                     AgentEvent::FollowUpEnded => {
-                        off_at = Some(Instant::now());
+                        // The conversation is over: the next wake glows again.
+                        in_conversation = false;
+                        cap(&|c| c.hide_after(Duration::ZERO));
+                        quiet_since = None;
                         None
                     }
                     AgentEvent::Log(line) => {
@@ -201,9 +252,6 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                 }
                 drop(s);
                 if let (Some(g), Some(m)) = (&glow, glow_mode) {
-                    if m != GlowMode::Ready {
-                        off_at = None;
-                    }
                     g.set(m);
                 }
             }

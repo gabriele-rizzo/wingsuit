@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 pub mod apps;
+pub mod caption;
 mod clipboard;
 pub mod events;
 pub mod glow;
@@ -217,6 +218,15 @@ impl Backend {
             // Children report off-screen until the restore animation ends.
             std::thread::sleep(Duration::from_millis(300));
         }
+        // Already in front: leave its focus where it is (see bring_forward).
+        let fg = unsafe { GetForegroundWindow() };
+        let mut fg_pid = 0u32;
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        }
+        if !fg.is_invalid() && window.get_process_id().ok() == Some(fg_pid) && window.get_native_window_handle().ok().map(isize::from) == Some(fg.0 as isize) {
+            return Ok(());
+        }
         window.set_focus().context("focusing target window")?;
         Ok(())
     }
@@ -350,8 +360,8 @@ impl Backend {
                 }
             }
             Action::Key(keys) => {
-                let _ = snap.window.set_focus();
-                match oem_combo(keys) {
+                bring_forward(&snap.window);
+                match vk_combo(keys) {
                     Some((mods, vk)) => send_vk_combo(&mods, vk)?,
                     None => Keyboard::default().send_keys(&key_expression(keys))?,
                 }
@@ -368,7 +378,7 @@ impl Backend {
             Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
             Action::Learn(t) => return Ok(Outcome::Learn(t.clone())),
             Action::ClickAt(x, y) => {
-                let _ = snap.window.set_focus();
+                bring_forward(&snap.window);
                 mouse().click(&at(*x, *y)?)?
             }
             Action::DoubleClickAt(x, y) => mouse().double_click(&at(*x, *y)?)?,
@@ -491,6 +501,21 @@ fn drop_background_pages(root: &mut UiNode, window_title: &str) {
     remove(root, &drop);
 }
 
+/// Give the window keyboard focus only if another app is in front. UI
+/// Automation's SetFocus on a window that already has it resets focus to the
+/// window itself: in Chrome that took it away from the page, so Figma never
+/// saw the Delete key meant for the layer just selected.
+fn bring_forward(window: &UIElement) {
+    let fg = unsafe { GetForegroundWindow() };
+    let mut fg_pid = 0u32;
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+    }
+    if fg.is_invalid() || window.get_process_id().ok() != Some(fg_pid) {
+        let _ = window.set_focus();
+    }
+}
+
 /// The desktop ("Program Manager"): the bottom of the window order. Walking
 /// past it reaches hidden windows, and one that doesn't answer UI Automation
 /// cost every window scan its 2 s timeout (seen during evals: every command
@@ -595,33 +620,84 @@ fn center(el: &UIElement) -> Result<Point> {
     Ok(Point::new((r.get_left() + r.get_right()) / 2, (r.get_top() + r.get_bottom()) / 2))
 }
 
-/// Ctrl+plus / Ctrl+minus (zoom) as the OEM plus/minus *keys*, whatever the
-/// layout: going through characters breaks on layouts where "=" is Shift+0
-/// (Italian), and apps listen for VK_OEM_PLUS / VK_OEM_MINUS. `None` for
-/// other combinations.
-fn oem_combo(keys: &[String]) -> Option<(Vec<u16>, u16)> {
+/// A key combination as virtual keys: modifiers, then the main key. `None`
+/// for names we don't map (left to uiautomation's parser).
+///
+/// Sent through SendInput with scan codes and the extended-key flag where
+/// the key has one: the uiautomation crate sends a bare virtual key, which
+/// Chrome ignores for Delete (Figma never deleted the selected frame). Zoom
+/// keys go out as VK_OEM_PLUS / VK_OEM_MINUS whatever the layout: through
+/// characters they break where "=" is Shift+0 (Italian).
+fn vk_combo(keys: &[String]) -> Option<(Vec<u16>, u16)> {
     let mut mods = Vec::new();
     let mut main = None;
     for k in keys {
-        match k.as_str() {
-            "ctrl" | "control" => mods.push(0x11),
-            "alt" => mods.push(0x12),
-            "shift" => mods.push(0x10),
-            "win" | "windows" | "cmd" | "super" => mods.push(0x5B),
-            "plus" | "+" | "=" | "equal" | "equals" => main = Some(0xBB),
-            "minus" | "-" => main = Some(0xBD),
+        let k = k.to_lowercase();
+        let vk: u16 = match k.as_str() {
+            "ctrl" | "control" => {
+                mods.push(0x11);
+                continue;
+            }
+            "alt" => {
+                mods.push(0x12);
+                continue;
+            }
+            "shift" => {
+                mods.push(0x10);
+                continue;
+            }
+            "win" | "windows" | "cmd" | "super" => {
+                mods.push(0x5B);
+                continue;
+            }
+            "plus" | "+" | "=" | "equal" | "equals" => 0xBB,
+            "minus" | "-" => 0xBD,
+            "delete" | "del" => 0x2E,
+            "backspace" | "back" => 0x08,
+            "enter" | "return" => 0x0D,
+            "escape" | "esc" => 0x1B,
+            "tab" => 0x09,
+            "space" | "spacebar" => 0x20,
+            "insert" | "ins" => 0x2D,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" | "pgup" | "page_up" => 0x21,
+            "pagedown" | "pgdn" | "page_down" => 0x22,
+            "up" | "arrowup" => 0x26,
+            "down" | "arrowdown" => 0x28,
+            "left" | "arrowleft" => 0x25,
+            "right" | "arrowright" => 0x27,
+            f if f.len() >= 2 && f.starts_with('f') && f[1..].parse::<u16>().is_ok_and(|n| (1..=24).contains(&n)) => 0x70 + f[1..].parse::<u16>().ok()? - 1,
+            c if c.len() == 1 && c.chars().all(|c| c.is_ascii_alphanumeric()) => c.to_ascii_uppercase().as_bytes()[0] as u16,
             _ => return None,
+        };
+        if main.replace(vk).is_some() {
+            return None;
         }
     }
     main.map(|m| (mods, m))
 }
 
-/// Press modifiers + `vk` with SendInput (virtual keys, not characters).
+/// Keys with the extended-key flag (the navigation block and arrows; right
+/// Ctrl/Alt aren't used here).
+fn is_extended(vk: u16) -> bool {
+    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5B)
+}
+
+/// Press modifiers + `vk` with SendInput: virtual key, scan code and the
+/// extended flag, like a real keyboard.
 fn send_vk_combo(mods: &[u16], vk: u16) -> Result<()> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
-    let key = |vk: u16, up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 } },
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAP_VIRTUAL_KEY_TYPE, MapVirtualKeyW, SendInput,
+        VIRTUAL_KEY,
+    };
+    let key = |vk: u16, up: bool| {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAP_VIRTUAL_KEY_TYPE(0)) } as u16;
+        let mut flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+        if is_extended(vk) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
     };
     let mut inputs: Vec<INPUT> = mods.iter().map(|m| key(*m, false)).collect();
     inputs.push(key(vk, false));
@@ -763,7 +839,7 @@ fn build_node(
 
 #[cfg(test)]
 mod tests {
-    use super::{drop_background_pages, key_expression, oem_combo};
+    use super::{drop_background_pages, key_expression, vk_combo};
     use wingsuit_core::UiNode;
 
     fn n(id: usize, role: &str, name: &str, children: Vec<UiNode>) -> UiNode {
@@ -808,11 +884,15 @@ mod tests {
 
     #[test]
     fn zoom_keys_are_virtual_keys() {
-        let o = |s: &[&str]| oem_combo(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        let o = |s: &[&str]| vk_combo(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         assert_eq!(o(&["ctrl", "plus"]), Some((vec![0x11], 0xBB)));
         assert_eq!(o(&["ctrl", "="]), Some((vec![0x11], 0xBB)));
         assert_eq!(o(&["ctrl", "equal"]), Some((vec![0x11], 0xBB)));
         assert_eq!(o(&["ctrl", "minus"]), Some((vec![0x11], 0xBD)));
-        assert_eq!(o(&["ctrl", "s"]), None);
+        assert_eq!(o(&["ctrl", "s"]), Some((vec![0x11], b'S' as u16)));
+        assert_eq!(o(&["Delete"]), Some((vec![], 0x2E)));
+        assert_eq!(o(&["ctrl", "shift", "f5"]), Some((vec![0x11, 0x10], 0x74)));
+        assert_eq!(o(&["ctrl", "a", "b"]), None);
+        assert_eq!(o(&["volume_up"]), None);
     }
 }

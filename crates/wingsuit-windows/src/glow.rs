@@ -34,7 +34,13 @@ pub enum GlowMode {
     Working,
     /// Still listening for a follow-up: a faint, slow glow.
     Ready,
+    /// One wave in from the edges ("Hey Wingsuit" was heard), then off by
+    /// itself after [`RIPPLE`].
+    Ripple,
 }
+
+/// How long a ripple takes to travel in and fade.
+pub const RIPPLE: Duration = Duration::from_millis(950);
 
 /// Handle to the glow thread.
 pub struct Glow {
@@ -251,6 +257,7 @@ impl Painter {
         let mut prev = Instant::now();
         let mut energy = 0.0f32; // eases between listening (calm) and working (lively)
         let mut last_raise = Instant::now() - Duration::from_secs(1);
+        let mut ripple_at: Option<Instant> = None;
         loop {
             // Idle: block until something happens.
             if mode == GlowMode::Off && alpha <= 0.0 {
@@ -258,6 +265,9 @@ impl Painter {
                     Ok(Some(m)) => {
                         if m != GlowMode::Off {
                             activated_at = Instant::now();
+                        }
+                        if m == GlowMode::Ripple {
+                            ripple_at = Some(Instant::now());
                         }
                         mode = m;
                     }
@@ -271,6 +281,9 @@ impl Painter {
                         if mode == GlowMode::Off && m != GlowMode::Off {
                             activated_at = Instant::now();
                         }
+                        if m == GlowMode::Ripple {
+                            ripple_at = Some(Instant::now());
+                        }
                         mode = m;
                     }
                     Ok(None) | Err(mpsc::TryRecvError::Disconnected) => return,
@@ -280,8 +293,23 @@ impl Painter {
             let now = Instant::now();
             let dt = now.duration_since(prev).as_secs_f32().min(0.05);
             prev = now;
+            // A ripple ends by itself: hide at once (it has already faded).
+            let ripple = match (mode, ripple_at) {
+                (GlowMode::Ripple, Some(at)) if now.duration_since(at) < RIPPLE => Some(now.duration_since(at).as_secs_f32() / RIPPLE.as_secs_f32()),
+                (GlowMode::Ripple, _) => {
+                    mode = GlowMode::Off;
+                    ripple_at = None;
+                    alpha = 0.0;
+                    None
+                }
+                _ => None,
+            };
             let target_alpha = match mode {
                 GlowMode::Off => 0.0,
+                GlowMode::Ripple => {
+                    alpha = 1.0;
+                    1.0
+                }
                 GlowMode::Ready => 0.4,
                 _ => 1.0,
             };
@@ -302,7 +330,7 @@ impl Painter {
             }
             let t = start.elapsed().as_secs_f32();
             let sweep = (now.duration_since(activated_at).as_secs_f32() / 0.55).min(1.0);
-            self.paint(t, sweep, energy);
+            self.paint(t, sweep, energy, ripple);
             let raise = last_raise.elapsed() > Duration::from_millis(250);
             for s in &mut self.strips {
                 s.present(alpha);
@@ -331,7 +359,7 @@ impl Painter {
     }
 
     /// Intensity (0..1) of the glow at a screen point.
-    fn intensity(&self, gx: f32, gy: f32, t: f32, sweep: f32, energy: f32) -> (f32, f32) {
+    fn intensity(&self, gx: f32, gy: f32, t: f32, sweep: f32, energy: f32, ripple: Option<f32>) -> (f32, f32) {
         let (w, h) = (self.sw as f32, self.sh as f32);
         let (dt, db, dl, dr) = (gy, h - 1.0 - gy, gx, w - 1.0 - gx);
         let d = dt.min(db).min(dl).min(dr);
@@ -347,6 +375,16 @@ impl Painter {
             (2.0 * w + h + (h - gy)) / p
         };
         let depth = self.depth;
+        // A ripple: one bright band running in from the edge, fading as it
+        // goes, with a faint wake behind it.
+        if let Some(p) = ripple {
+            let ease = 1.0 - (1.0 - p).powi(3);
+            let r = depth * (0.06 + 0.9 * ease);
+            let fade = 1.0 - p * p;
+            let band = (-((d - r) / (depth * 0.26)).powi(2)).exp();
+            let wake = if d < r { 0.55 * (-d / (depth * 0.45)).exp() * (1.0 - p) } else { 0.0 };
+            return (((band * 1.1 + wake) * fade).min(1.0), u);
+        }
         // Sweep in from the edges: the reachable depth grows, with a brighter front.
         let reach = depth * (0.25 + 0.75 * sweep);
         let front = if sweep < 1.0 { (-((d - reach) / (depth * 0.15)).powi(2)).exp() * (1.0 - sweep) * 0.8 } else { 0.0 };
@@ -358,7 +396,7 @@ impl Painter {
         ((falloff * wave + front).min(1.0), u)
     }
 
-    fn paint(&mut self, t: f32, sweep: f32, energy: f32) {
+    fn paint(&mut self, t: f32, sweep: f32, energy: f32, ripple: Option<f32>) {
         let cell = self.cell;
         let half = cell as f32 * 0.5;
         // Dot coverage table: distance of each in-cell offset from the cell centre.
@@ -385,7 +423,7 @@ impl Painter {
                 for c in 0..cols {
                     let (gcx, gcy) = (cx0 + c as i32, cy0 + r as i32);
                     let (gx, gy) = (gcx as f32 * cell as f32 + half, gcy as f32 * cell as f32 + half);
-                    let (i, u) = self.intensity(gx, gy, t, sweep, energy);
+                    let (i, u) = self.intensity(gx, gy, t, sweep, energy, ripple);
                     // Dither: jitter each dot a little so the field shimmers like film grain.
                     let i = (i * (0.82 + 0.36 * hash(gcx, gcy + (t * 6.0) as i32))).min(1.0);
                     // Skinny dots: at most ~55% of the cell, so the grid stays airy.
