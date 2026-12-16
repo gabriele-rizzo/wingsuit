@@ -130,8 +130,13 @@ impl Watcher {
         let root = automation.get_root_element()?;
         for (event, scope_el, scope) in [
             (UIEventType::MenuOpened, window.clone(), TreeScope::Subtree),
-            (UIEventType::Window_WindowOpened, root.clone(), TreeScope::Subtree),
-            (UIEventType::Window_WindowClosed, root.clone(), TreeScope::Subtree),
+            // Top-level windows are the desktop's children: a Subtree handler on
+            // the desktop makes UI Automation hook every element of every app
+            // (seen: 20 s to register, the command waiting on it).
+            (UIEventType::Window_WindowOpened, root.clone(), TreeScope::Children),
+            // ...and an app's dialogs often sit inside its own window.
+            (UIEventType::Window_WindowOpened, window.clone(), TreeScope::Subtree),
+            (UIEventType::Window_WindowClosed, root.clone(), TreeScope::Children),
             (UIEventType::Notification, window.clone(), TreeScope::Subtree),
         ] {
             let t = tx.clone();

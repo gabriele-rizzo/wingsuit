@@ -17,6 +17,7 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
   type "Search"#7 hello world      focus the field and type at the cursor
   set "Search"#7 hello world       replace the field's whole value
                                    (one line per action: write ↵ for a new line, e.g. set "Notes"#3 milk↵eggs)
+                                   on a ComboBox (dropdown) it picks the option by name: set "Billing period"#8 Yearly (no need to open it)
   key ctrl+s                       key combination: key enter, key alt+f4, key ctrl+shift+t
   wait 300
   expand "Files"#12                show a collapsed list ("… N more") in full next time

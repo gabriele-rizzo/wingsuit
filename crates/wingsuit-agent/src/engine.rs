@@ -1663,7 +1663,9 @@ pub async fn live_until(
                         match e {
                             VoiceEvent::SpeechStart { .. } if !wake_word => send(Voice::SpeechStart),
                             VoiceEvent::Partial { text, .. } => send(Voice::Partial(text)),
-                            VoiceEvent::Final { text, .. } if wake_word => send(Voice::Final { text, speech_end: Instant::now(), addressed: true }),
+                            VoiceEvent::Final { text, .. } if wake_word && !text.trim().is_empty() => {
+                                send(Voice::Final { text, speech_end: Instant::now(), addressed: true })
+                            }
                             _ => {}
                         }
                     }
@@ -1676,7 +1678,10 @@ pub async fn live_until(
                     Some(VoiceEvent::Final { text, .. }) => text,
                     _ => String::new(),
                 };
-                send(Voice::Final { text, speech_end, addressed: true });
+                // (Nothing recognised: nothing to do.)
+                if !text.trim().is_empty() {
+                    send(Voice::Final { text, speech_end, addressed: true });
+                }
                 continue;
             }
             if !wake_word {
@@ -1731,10 +1736,15 @@ pub async fn live_until(
                         if woke_now && stripped.is_none() && awaiting_until.is_none() {
                             log!("[wake] a partial matched, the final didn't: dropped \"{text}\"");
                             emit(AgentEvent::FollowUpEnded);
+                        } else if text.trim().is_empty() {
+                            // Noise that transcribed to nothing: not a bare "Hey
+                            // Wingsuit" (that made the next sentence count as
+                            // addressed and kept the follow-up window open).
                         } else if stripped.is_some() || awaiting_until.is_some() {
-                            let addressed = stripped.is_some() || after_bare_wake || EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
+                            let woke = stripped.is_some();
+                            let addressed = woke || after_bare_wake || EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
                             let command = stripped.unwrap_or(text);
-                            if command.trim().is_empty() {
+                            if woke && command.trim().is_empty() {
                                 // "Hey Wingsuit" alone: listen for the command next.
                                 awaiting_until = Some(Instant::now() + Duration::from_secs(8));
                                 after_bare_wake = true;
