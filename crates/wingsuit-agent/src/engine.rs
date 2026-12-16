@@ -545,6 +545,9 @@ impl<'a> Engine<'a> {
         // The fast brain handed over with `escalate`: if the smart brain then
         // finishes, remember that this app needs vision.
         let mut fast_escalated = false;
+        // The smart brain needed pixel actions: the tree doesn't show this app's
+        // content, so after the fast brain had a go, remember it needs vision.
+        let mut pixels = false;
         // The last step did nothing (no action ran): the screen is as before,
         // so the next smart step reuses the last screenshot instead of sending
         // (and paying for) a new one.
@@ -793,6 +796,7 @@ impl<'a> Engine<'a> {
                         halted: &mut halted,
                         switch: &mut switch,
                         learned: &mut learned,
+                        pixels: &mut pixels,
                         summary: &mut summary,
                     });
                 }
@@ -815,6 +819,7 @@ impl<'a> Engine<'a> {
                     halted: &mut halted,
                     switch: &mut switch,
                     learned: &mut learned,
+                    pixels: &mut pixels,
                     summary: &mut summary,
                 });
             }
@@ -988,7 +993,7 @@ impl<'a> Engine<'a> {
             self.memory.record_recipe(&app, text, &history);
             log!("[end+{:>4} ms]   remembered how to do this in {app}", ms(Instant::now()));
         }
-        if self.agent.memory && finished && !self.agent.dry_run && fast_escalated && !self.memory.needs_vision(&app) {
+        if self.agent.memory && finished && !self.agent.dry_run && (fast_escalated || (fast_steps > 0 && pixels)) && !self.memory.needs_vision(&app) {
             self.memory.mark_vision(&app);
             log!("[end+{:>4} ms]   remembered: {app} needs vision (next time the smart brain starts)", ms(Instant::now()));
         }
@@ -1095,6 +1100,9 @@ impl<'a> Engine<'a> {
                 log!("[end+{:>4} ms]   > {shown}", ms(at));
                 emit(AgentEvent::Acting(shown.clone()));
                 st.step_log.push(format!("{shown} -> ok"));
+                if pixel_of(&action).is_some() {
+                    *st.pixels = true;
+                }
             }
             Ok(Outcome::Expect(t)) => *st.expectation = Some(t),
             Ok(Outcome::Read(Some(i))) => {
@@ -1162,6 +1170,8 @@ struct StepState<'s> {
     halted: &'s mut bool,
     switch: &'s mut Option<(bool, String)>,
     learned: &'s mut Vec<String>,
+    /// A pixel action (click_at, drag…) ran: the tree didn't show the target.
+    pixels: &'s mut bool,
     /// How the command ended, for the recap of recent commands.
     summary: &'s mut Option<String>,
 }

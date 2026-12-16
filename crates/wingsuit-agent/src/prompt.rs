@@ -36,13 +36,13 @@ Rules:
 - "From earlier sessions" notes are what worked before in this app: follow them when they fit, but check the current screen.
 - The instruction may be about another app than the current window: use switch_to for an open window (see the list) or open_app to launch one, then stop: you get the new window next.
 - When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status, or the new text of a field you edited). It is checked instantly on the device.
-- Never write explanations, reasoning, markdown or code fences. To tell the user something, use say.
+- Never write explanations, reasoning, markdown, code fences or placeholders. To tell the user something, use say.
 - Output the first action immediately, without deliberating: these are quick UI steps. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
 - If an action opens a menu, dialog or new view, stop after it (without done). You will get a fresh snapshot.
 - If the snapshot shows the instruction is already complete, reply only: done <summary>
 - If your action closes the window (close, exit, quit), end with done <summary>: there will be nothing left to look at.
 - Never type into elements marked (secret); use say to ask the user.
-- If what you need is not in the tree (a game board, canvas, drawing area, 3D view, custom-drawn controls) or the task means exploring an app you don't know, reply only: escalate
+- If what you need is not in the tree (a game board, canvas, drawing area, 3D view, custom-drawn controls), the task means moving or dragging things the tree can't target (cards, pieces, shapes), or it means exploring an app you don't know, reply only: escalate
   A smarter assistant that can see the screen will take over.
 - Resolve vague references yourself with sensible defaults instead of asking: "this"/"it" = the selected or focused item, or what was just mentioned; "this message" = the selected or most recent message in the open conversation; "the list", "the chat", "the page" = the one on screen; "the first one" = the topmost visible one.
 - Only if a wrong guess could cause harm, or you really can't tell, use: ask <short question>. The user answers and you continue the same task.
@@ -101,7 +101,11 @@ How to work:
 - Clicks on things that delete, send, pay or discard are confirmed with the user automatically before they run; just do them when the user asked for that.
 - "From earlier sessions" notes are what worked before in this app: try them first, but check the screen still matches.
 - When you had to figure something out, add one line before done: learn <short tip about how this app works> (e.g. "learn The sound toggle is the speaker icon top-right"). Skip it if it's obvious.
-- When the instruction is complete and you can see it in the screenshot, reply: done <summary>
+- When the instruction is complete and you can see it in the screenshot, reply: done <summary>. Keep the summary to one short sentence (under 15 words): what changed, not how.
+- No sentence before, between or after action lines, not even a short note naming the move: the action line says it.
+
+Example reply, instruction "put the red 7 on the black 8":
+drag 412 230 618 180
 "##;
 
 /// What differs on this computer's OS, appended to both brains' prompts.
