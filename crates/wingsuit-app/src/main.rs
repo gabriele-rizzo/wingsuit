@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod art;
 mod checks;
 mod service;
 mod settings;
@@ -33,6 +34,18 @@ struct Shared {
     tray: Option<tray::Tray>,
     paused: bool,
     window: Option<AnyWindowHandle>,
+    /// `--preview <page>` (development): open on this page, no service, no tray.
+    preview: Option<Page>,
+}
+
+/// `--preview home` or `--preview 0`..`6` (an onboarding step).
+fn preview_arg() -> Option<Page> {
+    let args: Vec<String> = std::env::args().collect();
+    let i = args.iter().position(|a| a == "--preview")?;
+    match args.get(i + 1).map(String::as_str) {
+        Some("home") | None => Some(Page::Home),
+        Some(n) => n.parse::<usize>().ok().map(|s| Page::Onboarding(s.min(STEPS.len() - 1))),
+    }
 }
 
 impl Global for Shared {}
@@ -42,12 +55,18 @@ fn main() {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let settings = AppSettings::load();
+        let preview = preview_arg();
+        if preview.is_some() {
+            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: true, window: None, preview });
+            open_main_window(cx);
+            return;
+        }
         let mut service = Service::new();
         if settings.onboarded {
             service.start(settings.activation.clone(), settings.agent.clone());
         }
         let onboarded = settings.onboarded;
-        cx.set_global(Shared { settings, service, tray: tray::Tray::new().ok(), paused: false, window: None });
+        cx.set_global(Shared { settings, service, tray: tray::Tray::new().ok(), paused: false, window: None, preview: None });
 
         // Tray menu clicks.
         cx.spawn(async move |cx| {
@@ -138,8 +157,9 @@ struct MainView {
 impl MainView {
     fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let onboarded = cx.global::<Shared>().settings.onboarded;
+        let preview = cx.global::<Shared>().preview;
         let view = Self {
-            page: if onboarded { Page::Home } else { Page::Onboarding(0) },
+            page: preview.unwrap_or(if onboarded { Page::Home } else { Page::Onboarding(0) }),
             claude: Arc::new(Mutex::new(Claude::Checking)),
             mic: None,
             download: Arc::new(Mutex::new(Download { finished: checks::models_installed(), ..Default::default() })),
@@ -273,6 +293,10 @@ fn key_chips(keys: &[u16]) -> Div {
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content = match self.page {
+            Page::Onboarding(0) => {
+                window.request_animation_frame();
+                self.welcome(cx).into_any_element()
+            }
             Page::Onboarding(step) => self.onboarding(step, window, cx).into_any_element(),
             Page::Home => self.home(cx).into_any_element(),
         };
@@ -281,6 +305,69 @@ impl Render for MainView {
 }
 
 impl MainView {
+    /// The first screen: the halftone aura, one line, one button.
+    fn welcome(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(0x060608))
+            .child(div().absolute().inset_0().child(art::aura()))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .pt(px(132.0))
+                    .gap_4()
+                    .child(div().text_xs().text_color(rgb(0x8a8a93)).child("WINGSUIT"))
+                    .child(div().text_size(px(40.0)).line_height(px(46.0)).font_weight(FontWeight::SEMIBOLD).child("Talk to your computer."))
+                    .child(
+                        div()
+                            .max_w(px(420.0))
+                            .text_center()
+                            .text_size(px(15.0))
+                            .line_height(px(22.0))
+                            .text_color(rgb(0xa1a1aa))
+                            .child("Say what you want done. Wingsuit sees the screen, clicks and types for you, then gets out of the way."),
+                    )
+                    .child(
+                        div()
+                            .id("start")
+                            .mt_4()
+                            .px_5()
+                            .py_2()
+                            .rounded_full()
+                            .bg(rgb(0xfafafa))
+                            .text_color(rgb(0x09090b))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xe4e4e7)))
+                            .child("Get started")
+                            .on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(1), cx))),
+                    ),
+            )
+            .child(div().absolute().top(px(28.0)).left_0().right_0().flex().justify_center().child(Self::dots(0)))
+    }
+
+    /// The onboarding steps as small dots (the current one a short bar).
+    fn dots(step: usize) -> Div {
+        let mut row = div().flex().gap_1p5().items_center();
+        for i in 0..STEPS.len() {
+            let current = i == step;
+            row = row.child(div().h(px(5.0)).w(px(if current { 18.0 } else { 5.0 })).rounded_full().bg(if current {
+                rgb(0xfafafa)
+            } else if i < step {
+                rgb(0x71717a)
+            } else {
+                rgb(0x3f3f46)
+            }));
+        }
+        row
+    }
+
     fn stepper(step: usize) -> Div {
         let mut row = div().flex().gap_2().items_center();
         for (i, name) in STEPS.iter().enumerate() {
