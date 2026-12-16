@@ -638,6 +638,9 @@ impl<'a> Engine<'a> {
         let mut blocked: Option<String> = None;
         // Did the last fast step get anything done?
         let mut fast_progress = true;
+        // The fast brain gets one retry after a garbage reply; `fast_fresh`
+        // makes the next message a first one (the session was rotated).
+        let (mut fast_retried, mut fast_fresh) = (false, false);
         loop {
             if crate::platform::stop::requested() {
                 stopped = true;
@@ -685,7 +688,10 @@ impl<'a> Engine<'a> {
             if restart {
                 log!("[end+{:>4} ms]   {brain_name} brain: fresh session ({} tokens of history)", ms(Instant::now()), self.brain(smart, heavy).context);
             }
-            let first_for_brain = own_steps == 0 || restart;
+            let first_for_brain = own_steps == 0 || restart || (!smart && fast_fresh);
+            if !smart {
+                fast_fresh = false;
+            }
             let mut frame: Option<Frame> = None;
             let mut send_image = false;
             let message = {
@@ -820,8 +826,9 @@ impl<'a> Engine<'a> {
             // (open a new app?, name or window title)
             let mut switch: Option<(bool, String)> = None;
             let mut learned: Vec<String> = Vec::new();
-            let mut ignored = 0usize;
+            let mut ignored: Vec<String> = Vec::new();
             let mut points: Vec<(f32, f32)> = Vec::new();
+            let mut typed: Vec<String> = Vec::new();
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = match voice.as_mut() {
@@ -871,8 +878,10 @@ impl<'a> Engine<'a> {
                     brain.interrupter.interrupt().await;
                 }
                 // A degenerate loop of invalid or stray lines (seen: 150 bare
-                // "click"s, 140 "<br>"s).
-                if !rambled && !interrupted && !done && step_log.iter().filter(|l| l.contains(" -> invalid (")).count() + ignored >= MAX_INVALID_LINES {
+                // "click"s, 140 "<br>"s): cut it off, at once when the same
+                // stray line repeats.
+                let repeating = ignored.len() >= 3 && ignored[ignored.len() - 3..].iter().all(|l| *l == ignored[ignored.len() - 1]);
+                if !rambled && !interrupted && !done && (repeating || step_log.iter().filter(|l| l.contains(" -> invalid (")).count() + ignored.len() >= MAX_INVALID_LINES) {
                     rambled = true;
                     log!("[end+{:>4} ms]   {brain_name} keeps writing invalid lines: cutting it off", ms(Instant::now()));
                     let brain = self.brain(smart, heavy);
@@ -885,6 +894,9 @@ impl<'a> Engine<'a> {
                 pending.push_str(&chunk);
                 while let Some(pos) = pending.find('\n') {
                     let raw: String = pending.drain(..=pos).collect();
+                    if debug_replies() {
+                        log!("      raw| {:?}", raw);
+                    }
                     let Some(line) = xml.feed(raw.trim()) else { continue };
                     self.handle_line(line.trim(), &snap, frame.as_ref(), t0, &mut StepState {
                         step_log: &mut step_log,
@@ -905,6 +917,7 @@ impl<'a> Engine<'a> {
                         pixels: &mut pixels,
                         ignored: &mut ignored,
                         points: &mut points,
+                        typed: &mut typed,
                         summary: &mut summary,
                     });
                 }
@@ -930,6 +943,7 @@ impl<'a> Engine<'a> {
                     pixels: &mut pixels,
                     ignored: &mut ignored,
                     points: &mut points,
+                    typed: &mut typed,
                     summary: &mut summary,
                 });
             }
@@ -970,6 +984,15 @@ impl<'a> Engine<'a> {
                 step_log.push("Your last reply was cut off: long prose or repeated invalid lines. Reply ONLY with valid action lines; think silently.".into());
                 if smart {
                     smart_steps = smart_steps.max(1);
+                } else if nothing_done && !fast_retried {
+                    // A garbage reply (a repetition loop) says nothing about the
+                    // task: one more try in a fresh session, without it in the
+                    // history, before handing over.
+                    fast_retried = true;
+                    fast_progress = true;
+                    fast_fresh = true;
+                    self.fast.maybe_rotate(true).await;
+                    log!("[end+{:>4} ms]   fast brain: one more try in a fresh session", ms(Instant::now()));
                 }
                 continue;
             }
@@ -1100,6 +1123,16 @@ impl<'a> Engine<'a> {
                 smart = true;
                 fast_escalated = true;
             }
+            // "set search display" + "expect Display" would find the typed text
+            // itself: such an expectation can't confirm anything.
+            let expectation = expectation.filter(|exp| {
+                let e = exp.trim().to_lowercase();
+                let own = typed.iter().any(|t| t.to_lowercase().contains(&e));
+                if own {
+                    log!("[end+{:>4} ms]   expect \"{exp}\" is just what was typed: not a check", ms(Instant::now()));
+                }
+                !own
+            });
             if let (Some(exp), false) = (expectation, self.agent.dry_run) {
                 let since = last_action.unwrap_or_else(Instant::now);
                 if let Some(how) = win::verify(&exp, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since) {
@@ -1193,7 +1226,7 @@ impl<'a> Engine<'a> {
         let action = match parsed {
             Ok(a) => a,
             Err(ParseError::Prose) => {
-                *st.ignored += 1;
+                st.ignored.push(line.to_string());
                 log!("[end+{:>4} ms]   ~ ignored: {}", ms(Instant::now()), win::short(line, 90));
                 return;
             }
@@ -1216,6 +1249,15 @@ impl<'a> Engine<'a> {
             None => None,
         };
         let shown = id.and_then(|i| snap.snapshot.find(i)).map(|n| format!("{line} -> {}", label(n))).unwrap_or_else(|| line.to_string());
+        // A disabled control does nothing: say so instead of "ok" (Haiku once
+        // "cleared" the calculator with the disabled "Clear all memory").
+        if matches!(action, Action::Click(_) | Action::DoubleClick(_) | Action::RightClick(_) | Action::Type { .. } | Action::Set { .. })
+            && id.and_then(|i| snap.snapshot.find(i)).is_some_and(|n| !n.enabled)
+        {
+            log!("[end+{:>4} ms]   x {shown} (disabled)", ms(at));
+            st.step_log.push(format!("{shown} -> FAILED: the element is disabled"));
+            return;
+        }
         if !self.agent.yes
             && !self.agent.dry_run
             && let Some(reason) = wingsuit_core::safety::needs_confirmation(&action, id.and_then(|i| snap.snapshot.find(i)))
@@ -1257,6 +1299,9 @@ impl<'a> Engine<'a> {
                 log!("[end+{:>4} ms]   > {shown}", ms(at));
                 emit(AgentEvent::Acting(shown.clone()));
                 st.step_log.push(format!("{shown} -> ok"));
+                if let Action::Type { text, .. } | Action::Set { text, .. } | Action::TypeText(text) = &action {
+                    st.typed.push(text.clone());
+                }
                 if let Some(p) = pixel_of(&action) {
                     *st.pixels = true;
                     // The agent cursor is drawn at this point (a drag's start):
@@ -1333,9 +1378,11 @@ struct StepState<'s> {
     /// A pixel action (click_at, drag…) ran: the tree didn't show the target.
     pixels: &'s mut bool,
     /// Lines that were neither actions nor errors (prose, stray markup).
-    ignored: &'s mut usize,
+    ignored: &'s mut Vec<String>,
     /// Screenshot points pixel actions hit this step (the agent cursor goes there).
     points: &'s mut Vec<(f32, f32)>,
+    /// Text typed or set this step: an `expect` that only finds it proves nothing.
+    typed: &'s mut Vec<String>,
     /// How the command ended, for the recap of recent commands.
     summary: &'s mut Option<String>,
 }
@@ -1402,6 +1449,12 @@ fn short_action(a: &Action) -> String {
         Action::Key(k) => format!("key {}", k.join("+")),
         other => format!("{other:?}"),
     }
+}
+
+/// `WINGSUIT_DEBUG_REPLIES=1`: log every raw reply line from the model.
+fn debug_replies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINGSUIT_DEBUG_REPLIES").is_some())
 }
 
 fn pixel_of(a: &Action) -> Option<(f32, f32)> {

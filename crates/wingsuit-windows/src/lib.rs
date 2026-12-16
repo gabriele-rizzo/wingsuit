@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use uiautomation::inputs::{Keyboard, Mouse};
 use uiautomation::patterns::{
-    UIExpandCollapsePattern, UIInvokePattern, UIPatternType, UISelectionItemPattern, UITogglePattern, UIValuePattern,
+    UIExpandCollapsePattern, UIInvokePattern, UIPatternType, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern,
     UIWindowPattern,
 };
 use uiautomation::types::{Handle, Point, TreeScope, UIProperty, WindowVisualState};
@@ -248,6 +248,7 @@ impl Backend {
             UIPatternType::SelectionItem,
             UIPatternType::ExpandCollapse,
             UIPatternType::Value,
+            UIPatternType::Text,
         ] {
             req.add_pattern(p)?;
         }
@@ -313,7 +314,10 @@ impl Backend {
             }
             Action::Key(keys) => {
                 let _ = snap.window.set_focus();
-                Keyboard::default().send_keys(&key_expression(keys))?;
+                match oem_combo(keys) {
+                    Some((mods, vk)) => send_vk_combo(&mods, vk)?,
+                    None => Keyboard::default().send_keys(&key_expression(keys))?,
+                }
             }
             Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
             Action::Say(text) => return Ok(Outcome::Say(text.clone())),
@@ -444,6 +448,45 @@ fn center(el: &UIElement) -> Result<Point> {
     Ok(Point::new((r.get_left() + r.get_right()) / 2, (r.get_top() + r.get_bottom()) / 2))
 }
 
+/// Ctrl+plus / Ctrl+minus (zoom) as the OEM plus/minus *keys*, whatever the
+/// layout: going through characters breaks on layouts where "=" is Shift+0
+/// (Italian), and apps listen for VK_OEM_PLUS / VK_OEM_MINUS. `None` for
+/// other combinations.
+fn oem_combo(keys: &[String]) -> Option<(Vec<u16>, u16)> {
+    let mut mods = Vec::new();
+    let mut main = None;
+    for k in keys {
+        match k.as_str() {
+            "ctrl" | "control" => mods.push(0x11),
+            "alt" => mods.push(0x12),
+            "shift" => mods.push(0x10),
+            "win" | "windows" | "cmd" | "super" => mods.push(0x5B),
+            "plus" | "+" | "=" | "equal" | "equals" => main = Some(0xBB),
+            "minus" | "-" => main = Some(0xBD),
+            _ => return None,
+        }
+    }
+    main.map(|m| (mods, m))
+}
+
+/// Press modifiers + `vk` with SendInput (virtual keys, not characters).
+fn send_vk_combo(mods: &[u16], vk: u16) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY};
+    let key = |vk: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, time: 0, dwExtraInfo: 0 } },
+    };
+    let mut inputs: Vec<INPUT> = mods.iter().map(|m| key(*m, false)).collect();
+    inputs.push(key(vk, false));
+    inputs.push(key(vk, true));
+    inputs.extend(mods.iter().rev().map(|m| key(*m, true)));
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        bail!("SendInput sent {sent} of {} key events", inputs.len());
+    }
+    Ok(())
+}
+
 /// `["ctrl","shift","s"]` -> `{ctrl}{shift}(s)` (uiautomation's send_keys syntax).
 fn key_expression(keys: &[String]) -> String {
     const MODIFIERS: &[&str] = &["ctrl", "control", "alt", "shift", "win", "windows", "cmd", "super"];
@@ -461,9 +504,6 @@ fn key_expression(keys: &[String]) -> String {
             main.push_str(k);
         } else {
             match k {
-                // The "=" and "-" keys, as on macOS (ctrl+plus zooms in).
-                "plus" => main.push('='),
-                "minus" => main.push('-'),
                 "escape" => main.push_str("{esc}"),
                 "return" => main.push_str("{enter}"),
                 other => main.push_str(&format!("{{{other}}}")),
@@ -471,6 +511,13 @@ fn key_expression(keys: &[String]) -> String {
         }
     }
     if mods.is_empty() { main } else { format!("{mods}({main})") }
+}
+
+/// A short name with no digits ("Zoom", "Status"): a label that may show a
+/// value as its text. Names that already carry a value ("0 characters") don't.
+fn is_label_like(name: &str) -> bool {
+    let n = name.trim();
+    !n.is_empty() && n.chars().count() <= 20 && n.split_whitespace().count() <= 2 && !n.chars().any(|c| c.is_ascii_digit())
 }
 
 fn cached_bool(el: &UIElement, prop: UIProperty) -> bool {
@@ -527,6 +574,20 @@ fn build_node(
         String::new()
     };
 
+    // A label whose visible text isn't its name: Notepad's status bar names
+    // its zoom indicator "Zoom" but shows " 110%". Read the text (one live
+    // call, only for short label-like names) and show both: "Zoom 110%".
+    let mut name = el.get_cached_name().unwrap_or_default();
+    if role == "Text" && is_label_like(&name)
+        && let Ok(tp) = el.get_cached_pattern::<UITextPattern>()
+        && let Ok(text) = tp.get_document_range().and_then(|r| r.get_text(64))
+    {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() && !name.to_lowercase().contains(&text.to_lowercase()) && !text.to_lowercase().contains(&name.trim().to_lowercase()) {
+            name = format!("{} {text}", name.trim());
+        }
+    }
+
     let children = el
         .get_cached_children()
         .unwrap_or_default()
@@ -537,7 +598,7 @@ fn build_node(
     Some(UiNode {
         id,
         role,
-        name: el.get_cached_name().unwrap_or_default(),
+        name,
         rect,
         enabled: el.get_cached_property_value(UIProperty::IsEnabled).ok().and_then(|v| v.try_into().ok()).unwrap_or(true),
         focused: cached_bool(el, UIProperty::HasKeyboardFocus),
@@ -551,7 +612,7 @@ fn build_node(
 
 #[cfg(test)]
 mod tests {
-    use super::key_expression;
+    use super::{key_expression, oem_combo};
 
     #[test]
     fn builds_key_expressions() {
@@ -560,7 +621,15 @@ mod tests {
         assert_eq!(k(&["ctrl", "shift", "esc"]), "{ctrl}{shift}({esc})");
         assert_eq!(k(&["enter"]), "{enter}");
         assert_eq!(k(&["cmd", "a"]), "{win}(a)");
-        assert_eq!(k(&["ctrl", "plus"]), "{ctrl}(=)");
-        assert_eq!(k(&["ctrl", "minus"]), "{ctrl}(-)");
+    }
+
+    #[test]
+    fn zoom_keys_are_virtual_keys() {
+        let o = |s: &[&str]| oem_combo(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(o(&["ctrl", "plus"]), Some((vec![0x11], 0xBB)));
+        assert_eq!(o(&["ctrl", "="]), Some((vec![0x11], 0xBB)));
+        assert_eq!(o(&["ctrl", "equal"]), Some((vec![0x11], 0xBB)));
+        assert_eq!(o(&["ctrl", "minus"]), Some((vec![0x11], 0xBD)));
+        assert_eq!(o(&["ctrl", "s"]), None);
     }
 }

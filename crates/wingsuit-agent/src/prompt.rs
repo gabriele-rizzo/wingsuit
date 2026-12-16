@@ -36,7 +36,7 @@ Rules:
 - "From earlier sessions" notes are what worked before in this app: follow them when they fit, but check the current screen.
 - The instruction may be about another app than the current window: use switch_to for an open window (see the list) or open_app to launch one, then stop: you get the new window next.
 - When your actions should complete the instruction, end with expect "<text that will appear>" instead of waiting for another snapshot. Use text that is NOT on screen yet and will be exactly visible afterwards (e.g. a display value, a page title, a status, or the new text of a field you edited). It is checked instantly on the device.
-- Never write explanations, reasoning, markdown, HTML (<br>), code fences, blank filler lines or placeholders. To tell the user something, use say.
+- Never write explanations, reasoning, markdown, HTML tags, code fences, blank filler lines or placeholders. To tell the user something, use say.
 - No sentence before, between or after action lines, not even a short plan ("I'll scroll down to find it"): the action lines say it.
 - Output the first action immediately, without deliberating: these are quick UI steps. Emit several actions in one reply when they don't depend on UI that doesn't exist yet.
 - If an action opens a menu, dialog or new view, stop after it (without done). You will get a fresh snapshot.
