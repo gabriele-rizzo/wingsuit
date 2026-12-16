@@ -46,11 +46,6 @@ pub struct AgentConfig {
     pub pace: u64,
     /// Remember tips and recipes per app (%APPDATA%\wingsuit\memory).
     pub memory: bool,
-    /// Decision model (Laya) between app memory and the brains; `None` = off.
-    pub route: Option<crate::route::RouteConfig>,
-    /// Append finished LLM-run commands to %APPDATA%\wingsuit\route-log.jsonl
-    /// (instruction, control names, steps) to retrain the decision model.
-    pub route_log: bool,
     /// Speech language (BCP 47 or bare language, e.g. "it-IT", "it"). `None`:
     /// Parakeet detects it (Windows); macOS uses the system language.
     pub language: Option<String>,
@@ -74,8 +69,6 @@ impl Default for AgentConfig {
             yes: false,
             pace: 0,
             memory: true,
-            route: None,
-            route_log: false,
             language: None,
             field_text: FieldTextMode::Auto,
         }

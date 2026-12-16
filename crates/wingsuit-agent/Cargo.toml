@@ -5,10 +5,6 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-# Run the decision model (Laya) in-process. Heavy: builds against ONNX Runtime.
-laya = ["dep:laya-onnx"]
-
 [dependencies]
 wingsuit-core = { path = "../wingsuit-core" }
 wingsuit-providers = { path = "../wingsuit-providers" }
@@ -20,8 +16,6 @@ toml = { workspace = true }
 reqwest = { workspace = true }
 wingsuit-voice = { path = "../wingsuit-voice" }
 hound = "3"
-# In-process Laya (ONNX Runtime). Not on crates.io yet; pinned to a reviewed commit.
-laya-onnx = { git = "https://github.com/NandhaKishorM/laya", rev = "4f71f1ce525413573d9e3e83bbe7de76a05ae102", default-features = false, features = ["download-binaries"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wingsuit-macos = { path = "../wingsuit-macos" }

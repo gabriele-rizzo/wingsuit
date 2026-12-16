@@ -260,22 +260,6 @@ struct AgentArgs {
     /// Maximum steps for the smart model on one instruction.
     #[arg(long, default_value_t = 25)]
     max_smart_steps: usize,
-    /// Decision model (Laya, or any Jev-compatible /v1/systemone server) to
-    /// route commands before the LLM, e.g. http://127.0.0.1:8000. Off when unset.
-    /// Control names and the instruction are sent there: keep it local unless you mean it.
-    #[arg(long, env = "WINGSUIT_LAYA_URL")]
-    laya_url: Option<String>,
-    /// Bearer key for the decision model server.
-    #[arg(long, env = "LAYA_API_KEY", hide_env_values = true)]
-    laya_key: Option<String>,
-    /// Exported (fine-tuned) Laya ONNX checkpoint to run in-process instead of
-    /// a server. Needs a build with --features laya.
-    #[arg(long, env = "WINGSUIT_LAYA_MODEL")]
-    laya_model: Option<std::path::PathBuf>,
-    /// Log finished LLM-run commands (instruction, control names, steps) to
-    /// %APPDATA%\wingsuit\route-log.jsonl, to retrain the decision model.
-    #[arg(long)]
-    route_log: bool,
     /// Speech language, e.g. "it-IT" or "it". Windows detects it on its own;
     /// macOS defaults to the system language.
     #[arg(long)]
@@ -285,9 +269,6 @@ struct AgentArgs {
     /// can ask to read more either way. Password fields are never sent.
     #[arg(long, value_enum, default_value_t = FieldTextArg::Auto)]
     field_text: FieldTextArg,
-    /// Act without the LLM only above this Laya confidence.
-    #[arg(long, default_value_t = 0.9)]
-    laya_act_at: f64,
 }
 
 impl Target {
@@ -311,17 +292,6 @@ impl AgentArgs {
             yes: self.yes,
             pace: self.pace,
             memory: !self.no_memory,
-            route: (self.laya_url.is_some() || self.laya_model.is_some()).then(|| wingsuit_agent::route::RouteConfig {
-                model_dir: self.laya_model.clone(),
-                decider: wingsuit_agent::route::DeciderConfig {
-                    url: self.laya_url.clone().unwrap_or_else(|| wingsuit_agent::route::DeciderConfig::default().url),
-                    api_key: self.laya_key.clone(),
-                    ..Default::default()
-                },
-                act_at: self.laya_act_at,
-                ..Default::default()
-            }),
-            route_log: self.route_log,
             language: self.language.clone(),
             field_text: match self.field_text {
                 FieldTextArg::Auto => wingsuit_agent::config::FieldTextMode::Auto,

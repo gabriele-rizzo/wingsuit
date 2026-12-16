@@ -11,9 +11,7 @@ license = "MIT OR Apache-2.0"
 anyhow = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
-# preserve_order: option order is part of a decision-model question (and the
-# laya feature turns it on anyway, so builds must agree).
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = "1"
 toml = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
