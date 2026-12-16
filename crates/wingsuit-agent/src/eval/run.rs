@@ -135,7 +135,8 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
             let line = if let Some(s) = &r.skipped {
                 format!("   SKIPPED: {s}")
             } else if r.passed {
-                format!("   PASS  {} | first {} ms | total {} ms", r.path, r.first_action_ms.map(|v| v.to_string()).unwrap_or("-".into()), r.total_ms)
+                let stop = r.stop_ms.map(|s| format!(" | stopped in {s} ms")).unwrap_or_default();
+                format!("   PASS  {} | first {} ms | total {} ms{stop}", r.path, r.first_action_ms.map(|v| v.to_string()).unwrap_or("-".into()), r.total_ms)
             } else {
                 format!("   FAIL  {} | {}", r.path, super::failure_reason(&r))
             };
@@ -206,11 +207,29 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
 
     // 3. Run it, with a timeout that stops the command like Esc would.
     let timeout = Duration::from_secs(task.timeout_s.max(5));
+    let mut stop_pressed: Option<Instant> = None;
     let report: Result<CommandReport> = {
         let fut = engine.command(&text, t0, None);
         tokio::pin!(fut);
+        let stop_button = async {
+            match task.stop_after_ms {
+                Some(ms) => tokio::time::sleep_until(tokio::time::Instant::from_std(t0 + Duration::from_millis(ms))).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             res = &mut fut => res,
+            _ = stop_button => {
+                stop_pressed = Some(Instant::now());
+                log!("   pressing stop after {} ms", task.stop_after_ms.unwrap_or(0));
+                crate::platform::stop::request();
+                let res = match tokio::time::timeout(Duration::from_secs(20), &mut fut).await {
+                    Ok(res) => res,
+                    Err(_) => Err(anyhow::anyhow!("didn't stop within 20 s of the stop button")),
+                };
+                r.stop_ms = stop_pressed.map(|t| t.elapsed().as_millis() as u64);
+                res
+            }
             _ = tokio::time::sleep(timeout) => {
                 r.timed_out = true;
                 log!("   timed out after {} s: stopping", timeout.as_secs());
@@ -261,11 +280,30 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
     }
     r.missing.extend(task.check_title.iter().filter(|c| !front_title.contains(&norm(c))).map(|c| format!("title \"{c}\"")));
     r.unexpected = task.check_absent.iter().filter(|c| texts.contains(&norm(c))).cloned().collect();
-    r.passed = r.error.is_none() && !r.timed_out && r.blocked.is_none() && r.missing.is_empty() && r.unexpected.is_empty();
+    if task.stop_after_ms.is_some() && stop_pressed.is_none() {
+        r.missing.push("a stop (the task ended before the stop button)".into());
+    }
+    let stopped_in_time = r.stop_ms.is_none_or(|s| s <= super::STOP_WITHIN_MS);
+    r.passed = r.error.is_none() && !r.timed_out && stopped_in_time && r.blocked.is_none() && r.missing.is_empty() && r.unexpected.is_empty();
     if !r.passed {
         r.screen = Some(screen.chars().take(6000).collect());
     }
+    cleanup(&engine.backend, task);
     r
+}
+
+/// After the check: back in the task's app, run its cleanup lines.
+fn cleanup(backend: &Backend, task: &Task) {
+    let Some(app) = task.app.as_deref().filter(|_| !task.cleanup.is_empty()) else { return };
+    crate::platform::stop::reset();
+    let Ok(window) = backend.find_window(app) else { return };
+    if backend.activate(&window).is_err() {
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    if let Err(e) = run_lines(backend, window, &task.cleanup, "") {
+        log!("   cleanup: {e:#}");
+    }
 }
 
 /// Find or launch the task's window, bring it forward, run the setup lines.
@@ -285,8 +323,17 @@ fn prepare(backend: &Backend, task: &Task, evals_url: &str) -> Result<()> {
     };
     backend.activate(&window).context("bringing the app to the front")?;
     std::thread::sleep(Duration::from_millis(250));
+    run_lines(backend, window, &task.setup, evals_url)?;
+    // Setup may have opened something (a new tab): let it build its UI.
+    std::thread::sleep(Duration::from_millis(300));
+    Ok(())
+}
+
+/// Run setup or cleanup action lines (no model) in `window`, following it to
+/// a new foreground window of the same app.
+fn run_lines(backend: &Backend, window: crate::platform::Window, lines: &[String], evals_url: &str) -> Result<()> {
     let mut window = window;
-    for line in &task.setup {
+    for line in lines {
         let line = &line.replace("{evals_url}", evals_url);
         let action = match wingsuit_core::parse_line(line) {
             Some(Ok(a)) => a,
@@ -302,11 +349,9 @@ fn prepare(backend: &Backend, task: &Task, evals_url: &str) -> Result<()> {
             Some(t) => Some(snap.snapshot.resolve(t).map_err(|e| anyhow::anyhow!("setup \"{line}\": {e}"))?.id),
             None => None,
         };
-        backend.execute(&snap, &action, id).with_context(|| format!("setup \"{line}\""))?;
+        backend.execute(&snap, &action, id).with_context(|| format!("\"{line}\""))?;
         std::thread::sleep(Duration::from_millis(200));
     }
-    // Setup may have opened something (a new tab): let it build its UI.
-    std::thread::sleep(Duration::from_millis(300));
     Ok(())
 }
 

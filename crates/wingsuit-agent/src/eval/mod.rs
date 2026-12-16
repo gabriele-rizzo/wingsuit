@@ -48,6 +48,10 @@ pub struct Task {
     /// `{evals_url}` is the file URL of the evals folder (for local pages).
     #[serde(default)]
     pub setup: Vec<String>,
+    /// Action lines run in the task's app after the check (not timed): close
+    /// what setup opened, e.g. the new Chrome tab.
+    #[serde(default)]
+    pub cleanup: Vec<String>,
     /// All of these must be visible afterwards: element names, field values
     /// or window titles (case-insensitive substring).
     #[serde(default)]
@@ -78,7 +82,14 @@ pub struct Task {
     pub wav: Option<String>,
     #[serde(default = "default_timeout")]
     pub timeout_s: u64,
+    /// Press the stop button this long after the instruction. The task then
+    /// passes only if the engine stops within [`STOP_WITHIN_MS`].
+    #[serde(default)]
+    pub stop_after_ms: Option<u64>,
 }
+
+/// How quickly a command must stop after the stop button (Esc).
+pub const STOP_WITHIN_MS: u64 = 2000;
 
 fn default_timeout() -> u64 {
     90
@@ -95,10 +106,10 @@ impl Suite {
             if t.check.is_empty() && t.check_absent.is_empty() && t.check_exact.is_empty() && t.check_title.is_empty() && t.check_field.is_empty() {
                 bail!("task \"{}\" has no check: nothing would tell whether it worked", t.id);
             }
-            for line in &t.setup {
+            for line in t.setup.iter().chain(&t.cleanup) {
                 match wingsuit_core::parse_line(line) {
                     Some(Ok(_)) => {}
-                    _ => bail!("task \"{}\": setup line \"{line}\" is not a valid action", t.id),
+                    _ => bail!("task \"{}\": setup/cleanup line \"{line}\" is not a valid action", t.id),
                 }
             }
         }
@@ -146,6 +157,8 @@ pub struct RunResult {
     pub output_tokens: u64,
     pub thinking_tokens: u64,
     pub cost_usd: Option<f64>,
+    /// Stop tasks: from the stop button to the command returning.
+    pub stop_ms: Option<u64>,
     pub outcome: String,
     pub steps: Vec<String>,
     /// What the checked window showed, when the task failed (truncated).
@@ -344,6 +357,9 @@ pub fn failure_reason(r: &RunResult) -> String {
     if r.timed_out {
         why.push("timed out".to_string());
     }
+    if let Some(s) = r.stop_ms.filter(|s| *s > STOP_WITHIN_MS) {
+        why.push(format!("took {s} ms to stop"));
+    }
     if let Some(b) = &r.blocked {
         why.push(format!("waited for the user ({})", short(b, 50)));
     }
@@ -463,6 +479,12 @@ mod tests {
             let suite = Suite::parse(text).unwrap();
             assert!(suite.tasks.len() >= 20, "the spike needs 20 tasks, got {}", suite.tasks.len());
         }
+    }
+
+    #[test]
+    fn hard_suite_is_valid() {
+        let suite = Suite::parse(include_str!("../../../../evals/tasks-hard.toml")).unwrap();
+        assert!(suite.tasks.iter().any(|t| t.stop_after_ms.is_some()));
     }
 
     #[test]

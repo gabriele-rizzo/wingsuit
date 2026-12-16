@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Board</title>
+<style>
+  body { font: 15px -apple-system, "Segoe UI", sans-serif; margin: 30px; background: #f4f4f6; }
+  .cols { display: flex; gap: 16px; }
+  .col { background: #e8e8ee; border-radius: 8px; padding: 10px; width: 220px; min-height: 260px; }
+  .card { background: #fff; border-radius: 6px; padding: 8px 10px; margin: 8px 0; display: flex; justify-content: space-between; }
+  .card button { border: 0; background: none; cursor: pointer; font-size: 18px; line-height: 1; }
+  .menu { position: absolute; background: #fff; border: 1px solid #ccc; border-radius: 6px; padding: 4px 0; box-shadow: 0 4px 16px #0002; }
+  .menu [role=menuitem] { padding: 6px 14px; cursor: pointer; } .menu [role=menuitem]:hover { background: #eef; }
+  dialog { border: 0; border-radius: 10px; box-shadow: 0 10px 40px #0004; }
+</style>
+</head>
+<body>
+<!-- Eval page: a small task board that only moves cards through its own
+     menus (card "More" button -> Relocate… -> dialog). Result in the title. -->
+<h1>Sprint board</h1>
+<div class="cols" id="cols"></div>
+<div class="menu" id="menu" role="menu" hidden></div>
+<dialog id="dlg" aria-label="Relocate card">
+  <form method="dialog">
+    <p id="dlgtitle"></p>
+    <label for="dest">Destination list</label>
+    <select id="dest"></select>
+    <p><button value="cancel">Cancel</button> <button value="ok" id="okbtn">Relocate</button></p>
+  </form>
+</dialog>
+<script>
+  const lists = { 'Backlog': ['Fix login bug', 'Update logo'], 'In progress': ['Write docs', 'Refactor parser'], 'Shipped': ['Release 1.2'] };
+  let current = null;
+  function render() {
+    const cols = document.getElementById('cols');
+    cols.innerHTML = '';
+    for (const [name, cards] of Object.entries(lists)) {
+      const col = document.createElement('section');
+      col.className = 'col'; col.setAttribute('aria-label', name);
+      col.innerHTML = `<h2>${name}</h2>`;
+      for (const c of cards) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.innerHTML = `<span>${c}</span><button aria-label="More for ${c}">⋯</button>`;
+        card.querySelector('button').onclick = e => openMenu(e, c);
+        col.appendChild(card);
+      }
+      cols.appendChild(col);
+    }
+  }
+  function openMenu(e, card) {
+    current = card;
+    const m = document.getElementById('menu');
+    m.innerHTML = '';
+    for (const [label, fn] of [['Rename…', () => {}], ['Relocate…', relocate], ['Archive', () => {}]]) {
+      const it = document.createElement('div');
+      it.setAttribute('role', 'menuitem'); it.tabIndex = 0; it.textContent = label;
+      it.onclick = () => { m.hidden = true; fn(); };
+      m.appendChild(it);
+    }
+    const r = e.target.getBoundingClientRect();
+    m.style.left = r.left + 'px'; m.style.top = r.bottom + 4 + 'px';
+    m.hidden = false;
+    e.stopPropagation();
+  }
+  document.addEventListener('click', () => { document.getElementById('menu').hidden = true; });
+  function relocate() {
+    document.getElementById('dlgtitle').textContent = `Relocate "${current}"`;
+    const sel = document.getElementById('dest');
+    sel.innerHTML = Object.keys(lists).map(n => `<option>${n}</option>`).join('');
+    sel.value = Object.keys(lists).find(n => lists[n].includes(current));
+    const d = document.getElementById('dlg');
+    d.onclose = () => {
+      if (d.returnValue !== 'ok') return;
+      for (const n in lists) lists[n] = lists[n].filter(c => c !== current);
+      lists[sel.value].push(current);
+      document.title = `Board: ${current} in ${sel.value}`;
+      render();
+    };
+    d.showModal();
+  }
+  render();
+</script>
+</body>
+</html>

@@ -1,0 +1,112 @@
+# Wingsuit hard eval suite: longer, multi-app and unfamiliar-UI tasks.
+# Run: wingsuit eval --tasks evals/tasks-hard.toml
+# Same fields as evals/tasks.toml, plus:
+#   stop_after_ms  press the stop button this long after the instruction; the
+#                  task passes only if the engine stops within 2 s of it (and
+#                  the checks hold)
+#
+# Pages live in evals/fixtures (local, nothing is sent). Nothing is saved,
+# deleted or changed in system settings.
+
+# ── Long tasks on one page ──────────────────────────────────────────────────
+
+[[task]]
+id = "hard-wizard"
+instruction = "sign up as Grace Hopper with grace@example.com on the Team plan billed yearly, and accept the terms"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/wizard.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Wizard: done grace hopper, grace@example.com, team, yearly"]
+timeout_s = 150
+tags = ["hard", "long", "web"]
+
+[[task]]
+id = "hard-table-lookup"
+instruction = "what's the total of the order from Lisbon? type just the number into the answer box"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/orders.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Answer" = "1284.50" }
+tags = ["hard", "web", "read"]
+
+# ── An app it has never seen: card moves only through its own menus ─────────
+
+[[task]]
+id = "hard-board-move"
+instruction = "move the Write docs card to Shipped"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/board.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Board: Write docs in Shipped"]
+timeout_s = 150
+tags = ["hard", "unfamiliar", "web"]
+
+[[task]]
+id = "hard-control-panel"
+instruction = "show me the list of programs I can uninstall"
+app = "Control Panel"
+check_title = ["Programs and Features"]
+tags = ["hard", "unfamiliar"]
+
+# ── Across apps ─────────────────────────────────────────────────────────────
+
+[[task]]
+id = "hard-calc-to-notepad"
+instruction = "work out 37 times 43 and write the answer in Notepad"
+app = "Calculator"
+setup = ["key Escape"]
+check = ["1591"]
+check_window = "Notepad"
+timeout_s = 120
+tags = ["hard", "cross-app"]
+
+[[task]]
+id = "hard-web-to-notepad"
+instruction = "copy the order number of the Lisbon order into Notepad"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/orders.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check = ["ORD-3692"]
+check_window = "Notepad"
+timeout_s = 120
+tags = ["hard", "cross-app", "read"]
+
+# ── Multi-step edits and navigation ─────────────────────────────────────────
+
+[[task]]
+id = "hard-notepad-reorder"
+instruction = "swap the first and last lines, then add a line saying the end at the bottom"
+app = "Notepad"
+setup = ["key ctrl+n", "type_text alpha line↵beta line↵gamma line↵delta line"]
+check = ["delta line beta line gamma line alpha line the end"]
+tags = ["hard", "long", "notepad"]
+
+[[task]]
+id = "hard-explorer-deep"
+instruction = "open the System32 folder inside the Windows folder on the C drive"
+app = "File Explorer"
+check_title = ["System32"]
+tags = ["hard", "long", "explorer"]
+
+# ── Stopping mid-task (the stop button, as if the user pressed Esc) ─────────
+
+[[task]]
+id = "stop-between-steps"
+instruction = "sign up as Ada Lovelace with ada@example.com on the Free plan, quarterly, and accept the terms"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/wizard.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+# (Typing itself is no target on Windows: 1370 characters go out in ~50 ms.)
+stop_after_ms = 4000
+check_absent = ["Account created"]
+tags = ["hard", "stop", "web"]
+
+[[task]]
+id = "stop-while-thinking"
+instruction = "sign up as Alan Turing with alan@example.com on the Pro plan, monthly, and accept the terms"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/wizard.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+stop_after_ms = 1500
+check_absent = ["Account created"]
+tags = ["hard", "stop", "web"]

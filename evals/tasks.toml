@@ -7,6 +7,7 @@
 #   app           window to start in (title substring); launched if missing
 #   launch        Start menu name to launch, when it differs from `app`
 #   setup         action lines run without a model before the clock starts
+#   cleanup       action lines run in the app after the check (close the tab setup opened)
 #   check         all must be visible afterwards (element names, field
 #                 values, window titles; case-insensitive substring)
 #   check_absent  none may be visible afterwards
@@ -161,6 +162,7 @@ id = "web-goto"
 instruction = "go to example.com"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
+cleanup = ["key ctrl+w"]
 check = ["Example Domain"]
 tags = ["reflex", "web"]
 
@@ -169,6 +171,7 @@ id = "web-repo"
 instruction = "open github.com/rust-lang/rust"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
+cleanup = ["key ctrl+w"]
 check = ["rust-lang/rust"]
 tags = ["reflex", "web"]
 
@@ -177,6 +180,7 @@ id = "web-wikipedia"
 instruction = "look up the Rust programming language on Wikipedia"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
+cleanup = ["key ctrl+w"]
 check = ["Rust (programming language)"]
 timeout_s = 120
 tags = ["smart", "web"]
@@ -199,6 +203,7 @@ id = "form-copy-reference"
 instruction = "copy the reference code into the Confirm reference field"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_field = { "Confirm reference" = "WS-48213-QX" }
 tags = ["fast", "web", "read"]
 
@@ -207,6 +212,7 @@ id = "form-fill"
 instruction = "fill in the form: name Ada Lovelace, email ada@example.com"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_field = { "Name" = "Ada Lovelace", "Email" = "ada@example.com" }
 tags = ["fast", "web", "read"]
 
@@ -215,6 +221,7 @@ id = "form-fix-typo"
 instruction = "fix the typo in the message"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_field = { "Message" = "Thank you for your help with the order." }
 tags = ["fast", "web", "read"]
 
@@ -226,6 +233,7 @@ id = "vision-click"
 instruction = "click the blue square"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/canvas.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Canvas: blue clicked"]
 tags = ["smart", "web", "vision"]
 
@@ -234,6 +242,7 @@ id = "vision-drag"
 instruction = "drag the red circle into the box"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/canvas.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Canvas: red in box"]
 tags = ["smart", "web", "vision"]
 
@@ -242,6 +251,7 @@ id = "vision-grid"
 instruction = "click the cell in row 7, column 3 of the grid"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?grid", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Grid: row 7, column 3"]
 tags = ["smart", "web", "vision", "precision"]
 
@@ -250,6 +260,7 @@ id = "vision-words"
 instruction = "click the word orchid"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?words", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Words: orchid"]
 tags = ["smart", "web", "vision", "precision"]
 
@@ -258,6 +269,7 @@ id = "vision-icons"
 instruction = "click the envelope icon in the toolbar"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?icons", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Icons: envelope"]
 tags = ["smart", "web", "vision", "precision"]
 
@@ -266,6 +278,7 @@ id = "vision-slider"
 instruction = "set the slider to 70"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/precision.html?slider", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check_title = ["Slider: ok"]
 tags = ["smart", "web", "vision", "precision"]
 
@@ -276,6 +289,7 @@ id = "reflex-url-from-page"
 instruction = "go to example.com"
 app = "Google Chrome"
 setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
 check = ["Example Domain"]
 tags = ["reflex", "web"]
 
@@ -284,6 +298,7 @@ id = "reflex-url-italian"
 instruction = "vai su wikipedia.org"
 app = "Google Chrome"
 setup = ["key ctrl+t"]
+cleanup = ["key ctrl+w"]
 check_title = ["Wikipedia"]
 tags = ["reflex", "web"]
 

@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Wizard: step 1</title>
+<style>
+  body { font: 16px -apple-system, "Segoe UI", sans-serif; margin: 40px; max-width: 520px; }
+  label { display: block; margin-top: 12px; }
+  input[type=text], select { width: 100%; font: inherit; padding: 6px; box-sizing: border-box; }
+  .step { display: none; } .step.on { display: block; }
+  .err { color: #b00; min-height: 1.4em; }
+  button { margin-top: 18px; font: inherit; padding: 6px 16px; }
+</style>
+</head>
+<body>
+<!-- Eval page: a three-step sign-up (fields, radio + select, checkbox + a
+     disabled-until-ready button). Nothing is sent; the result is in the title. -->
+<h1>Create your account</h1>
+<form onsubmit="return false">
+<section class="step on" id="s1">
+  <h2>Step 1 of 3: About you</h2>
+  <label for="fullname">Full name</label>
+  <input type="text" id="fullname" autocomplete="off">
+  <label for="mail">Email address</label>
+  <input type="text" id="mail" autocomplete="off">
+  <div class="err" id="e1"></div>
+  <button type="button" onclick="next1()">Next</button>
+</section>
+<section class="step" id="s2">
+  <h2>Step 2 of 3: Plan</h2>
+  <fieldset>
+    <legend>Plan</legend>
+    <label><input type="radio" name="plan" value="free"> Free</label>
+    <label><input type="radio" name="plan" value="pro"> Pro</label>
+    <label><input type="radio" name="plan" value="team"> Team</label>
+  </fieldset>
+  <label for="billing">Billing period</label>
+  <select id="billing">
+    <option value="monthly">Monthly</option>
+    <option value="quarterly">Quarterly</option>
+    <option value="yearly">Yearly</option>
+  </select>
+  <div class="err" id="e2"></div>
+  <button type="button" onclick="show(1)">Back</button>
+  <button type="button" onclick="next2()">Next</button>
+</section>
+<section class="step" id="s3">
+  <h2>Step 3 of 3: Terms</h2>
+  <label><input type="checkbox" id="terms" onchange="sub.disabled = !this.checked"> I accept the terms of service</label>
+  <button type="button" onclick="show(2)">Back</button>
+  <button type="button" id="sub" disabled onclick="finish()">Create account</button>
+</section>
+</form>
+<script>
+  const $ = id => document.getElementById(id);
+  const sub = $('sub');
+  function show(n) {
+    for (const i of [1, 2, 3]) $('s' + i).classList.toggle('on', i === n);
+    document.title = 'Wizard: step ' + n;
+  }
+  function next1() {
+    if (!$('fullname').value.trim() || !$('mail').value.includes('@')) { $('e1').textContent = 'Enter your name and a valid email.'; return; }
+    $('e1').textContent = ''; show(2);
+  }
+  function next2() {
+    if (!document.querySelector('input[name=plan]:checked')) { $('e2').textContent = 'Choose a plan.'; return; }
+    $('e2').textContent = ''; show(3);
+  }
+  function finish() {
+    const plan = document.querySelector('input[name=plan]:checked').value;
+    document.title = `Wizard: done ${$('fullname').value.trim().toLowerCase()}, ${$('mail').value.trim().toLowerCase()}, ${plan}, ${$('billing').value}`;
+    document.querySelector('form').innerHTML = '<h2>Account created</h2>';
+  }
+</script>
+</body>
+</html>
