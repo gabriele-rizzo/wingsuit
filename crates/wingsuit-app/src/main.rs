@@ -79,6 +79,17 @@ fn preview_arg() -> Option<Page> {
 
 impl Global for Shared {}
 
+actions!(wingsuit, [
+    /// Quit Wingsuit (macOS: Cmd+Q and the app menu), like the tray's Quit.
+    Quit
+]);
+
+/// Stop listening, then end the app: the tray's "Quit Wingsuit" and Cmd+Q.
+fn quit_app(cx: &mut App) {
+    cx.global_mut::<Shared>().service.stop();
+    cx.quit();
+}
+
 fn main() {
     // Packaging: write the app icon's PNGs and exit (no window).
     let args: Vec<String> = std::env::args().collect();
@@ -112,6 +123,9 @@ fn main() {
     app.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        // macOS: Cmd+Q (and the app menu's Quit) while the window is in front.
+        cx.on_action(|_: &Quit, cx| quit_app(cx));
+        platform::bind_quit(cx, Quit);
         let settings = AppSettings::load();
         let preview = preview_arg();
         if preview.is_some() {
@@ -164,10 +178,7 @@ fn main() {
                         quit
                     });
                 if quit {
-                    cx.update(|cx| {
-                        cx.global_mut::<Shared>().service.stop();
-                        cx.quit();
-                    });
+                    cx.update(quit_app);
                     break;
                 }
             }
