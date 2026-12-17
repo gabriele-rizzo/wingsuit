@@ -414,6 +414,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Tree { target } => mac::tree(&target),
         Command::Act { line, target } => mac::act(&line, &target),
+        Command::Watch { target, seconds, acts } => mac::watch(&target, seconds, &acts),
         Command::Bench { runs } => mac::bench(runs),
         Command::Listen { file, ptt, ptt_key, partial_ms, silence_ms, seconds, language } => {
             let keys = (ptt || ptt_key.is_some()).then(|| ptt_keys(ptt_key.as_deref())).transpose()?;
@@ -477,7 +478,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::RestoreCursor => Ok(()),
-        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, demo, glow-demo, caption-demo, ask, live, eval, listen or voice"),
+        _ => anyhow::bail!("not available on macOS yet: try tree, act, watch, bench, demo, glow-demo, caption-demo, ask, live, eval, listen or voice"),
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -661,16 +662,15 @@ mod mac {
         Ok(())
     }
 
-    pub fn act(line: &str, target: &Target) -> Result<()> {
-        let backend = Backend::new()?;
-        let window = pick_window(&backend, target)?;
+    /// Snapshot, resolve and run one action line. Returns when it ran and
+    /// what it targeted.
+    fn act_once(backend: &Backend, window: &Window, line: &str) -> Result<(Instant, String)> {
         let action = match parse_line(line) {
             Some(Ok(a)) => a,
             Some(Err(e)) => anyhow::bail!("{e}"),
             None => anyhow::bail!("empty action"),
         };
-        let t = Instant::now();
-        let snap = backend.snapshot(&window)?;
+        let snap = backend.snapshot(window)?;
         let id = match action.target() {
             Some(t) => Some(snap.snapshot.resolve(t).map_err(anyhow::Error::msg)?.id),
             None => None,
@@ -678,7 +678,67 @@ mod mac {
         let shown = id.and_then(|i| snap.snapshot.find(i)).map(wingsuit_core::ui::label).unwrap_or_default();
         let at = Instant::now();
         backend.execute(&snap, &action, id)?;
+        Ok((at, shown))
+    }
+
+    pub fn act(line: &str, target: &Target) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let t = Instant::now();
+        let (at, shown) = act_once(&backend, &window, line)?;
         eprintln!("{line} -> {shown}: snapshot+resolve {} ms, action {} ms", at.duration_since(t).as_millis(), at.elapsed().as_millis());
+        Ok(())
+    }
+
+    /// Print the window's live UI events (and the subscribe cost); with
+    /// `--act`, run action lines meanwhile and measure action -> first event.
+    pub fn watch(target: &Target, seconds: u64, acts: &[String]) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let t = Instant::now();
+        let watcher = wingsuit_macos::events::Watcher::start(&window)?;
+        eprintln!("subscribed in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        // A second subscription to the same app (what a command after a
+        // window switch pays when nothing is kept).
+        let t = Instant::now();
+        drop(wingsuit_macos::events::Watcher::start(&window)?);
+        eprintln!("again: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        let origin = Instant::now();
+        eprintln!("watching {} for {seconds}s…", window.title());
+        let mut pending = acts.iter();
+        let mut next_act = origin + std::time::Duration::from_millis(500);
+        let mut last_act: Option<Instant> = None;
+        let mut first_after_act = true;
+        let mut latencies = Vec::new();
+        while origin.elapsed() < std::time::Duration::from_secs(seconds) {
+            if Instant::now() >= next_act
+                && let Some(line) = pending.next()
+            {
+                let (at, shown) = act_once(&backend, &window, line)?;
+                eprintln!("[{:>5} ms] ACT {line} -> {shown}", at.duration_since(origin).as_millis());
+                last_act = Some(at);
+                first_after_act = true;
+                next_act = Instant::now() + std::time::Duration::from_millis(800);
+            }
+            while let Ok(ev) = watcher.rx.try_recv() {
+                let since = match last_act {
+                    Some(a) if ev.at >= a => {
+                        let d = ev.at.duration_since(a).as_millis();
+                        if first_after_act {
+                            latencies.push(d);
+                            first_after_act = false;
+                        }
+                        format!("  (act+{d} ms)")
+                    }
+                    _ => String::new(),
+                };
+                eprintln!("[{:>5} ms] {}{since}", ev.at.duration_since(origin).as_millis(), ev.text);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if !latencies.is_empty() {
+            eprintln!("\naction -> first event: {latencies:?} ms");
+        }
         Ok(())
     }
 
