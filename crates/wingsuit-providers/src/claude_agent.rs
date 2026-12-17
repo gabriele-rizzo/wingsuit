@@ -82,7 +82,7 @@ impl ClaudeAgent {
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .with_context(|| format!("starting {} (is Claude Code installed and on PATH?)", self.binary.display()))
+            .with_context(|| format!("starting {} (is the claude CLI installed and on PATH?)", self.binary.display()))
     }
 
     /// Make sure a started process is waiting.
@@ -126,7 +126,7 @@ impl ClaudeAgent {
                 Some("rate_limit_event") => usage.plan = describe_plan(&ev["rate_limit_info"]),
                 Some("result") => {
                     if ev["is_error"].as_bool() == Some(true) {
-                        bail!("Claude Code error: {}", ev["result"].as_str().unwrap_or("unknown"));
+                        bail!("Claude Agent error: {}", ev["result"].as_str().unwrap_or("unknown"));
                     }
                     let u = &ev["usage"];
                     let n = |v: &Value| v.as_u64().unwrap_or(0);
@@ -148,7 +148,7 @@ impl ClaudeAgent {
                 use tokio::io::AsyncReadExt;
                 let _ = stderr.read_to_string(&mut err).await;
             }
-            bail!("Claude Code exited without a result. Signed in? Try `claude auth login`. {}", err.trim());
+            bail!("Claude Agent exited without a result. Signed in? Try `claude auth login`. {}", err.trim());
         }
         Ok(usage)
     }
