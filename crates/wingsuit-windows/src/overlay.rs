@@ -10,8 +10,8 @@
 //! `wingsuit restore-cursor` (or sign out) to get the cursor back.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -48,6 +48,9 @@ const IDLE_AFTER: Duration = Duration::from_millis(1600);
 const FRAME: Duration = Duration::from_millis(8);
 /// Spring stiffness (rad/s) of the glide; critically damped, settles in ~250 ms.
 const OMEGA: f32 = 18.0;
+/// While hidden the loop sleeps on the command channel, waking this often only
+/// to drain the window messages (broadcasts like WM_SETTINGCHANGE wait on us).
+const IDLE_PUMP: Duration = Duration::from_millis(500);
 
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
@@ -211,6 +214,9 @@ impl Drop for Surface {
     }
 }
 
+/// Top-left to capture (None = sleep), and the condvar that wakes the grabber.
+type Want = (Mutex<Option<(i32, i32)>>, Condvar);
+
 /// Latest patch, capture counter, and where it was captured.
 type Patch = (Vec<u32>, u64, (i32, i32));
 
@@ -218,8 +224,9 @@ type Patch = (Vec<u32>, u64, (i32, i32));
 /// A screen BitBlt costs ~7 ms (GPU readback), so doing it in the render loop
 /// would drop frames; the render loop just uses the latest patch.
 struct Grabber {
-    /// Top-left of the patch to capture, or None when idle.
-    want: Arc<Mutex<Option<(i32, i32)>>>,
+    /// Top-left of the patch to capture, or None when idle. The thread sleeps
+    /// on the condvar while it's None instead of polling.
+    want: Arc<Want>,
     /// Latest captured patch (BGRA, top-down), a counter bumped per capture,
     /// and the top-left it was captured at.
     latest: Arc<Mutex<Patch>>,
@@ -228,7 +235,7 @@ struct Grabber {
 
 impl Grabber {
     fn start(size: i32) -> Self {
-        let want = Arc::new(Mutex::new(None::<(i32, i32)>));
+        let want = Arc::new((Mutex::new(None::<(i32, i32)>), Condvar::new()));
         let latest: Arc<Mutex<Patch>> = Arc::new(Mutex::new((vec![0u32; (size * size) as usize], 0, (i32::MIN, i32::MIN))));
         let stop = Arc::new(AtomicBool::new(false));
         let (w, l, s) = (want.clone(), latest.clone(), stop.clone());
@@ -238,11 +245,18 @@ impl Grabber {
             }
             let Ok(surface) = Surface::new(size) else { return };
             let n = (size * size) as usize;
-            while !s.load(Ordering::Relaxed) {
-                let at = *w.lock().unwrap();
-                let Some((x, y)) = at else {
-                    std::thread::sleep(Duration::from_millis(4));
-                    continue;
+            loop {
+                let (x, y) = {
+                    let mut at = w.0.lock().unwrap();
+                    loop {
+                        if s.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(p) = *at {
+                            break p;
+                        }
+                        at = w.1.wait(at).unwrap();
+                    }
                 };
                 let started = Instant::now();
                 let ok = unsafe {
@@ -267,11 +281,26 @@ impl Grabber {
         });
         Self { want, latest, stop }
     }
+
+    /// Point the grabber at a patch (or None to let it sleep).
+    fn set_want(&self, at: Option<(i32, i32)>) {
+        let mut w = self.want.0.lock().unwrap();
+        if *w != at {
+            let wake = w.is_none();
+            *w = at;
+            if wake {
+                self.want.1.notify_one();
+            }
+        }
+    }
 }
 
 impl Drop for Grabber {
     fn drop(&mut self) {
+        // Under the lock, so the thread can't miss it between its check and its wait.
+        let _g = self.want.0.lock().unwrap();
         self.stop.store(true, Ordering::Relaxed);
+        self.want.1.notify_one();
     }
 }
 
@@ -412,7 +441,7 @@ impl RippleLayer {
     fn update_background(&mut self) -> bool {
         let active = self.state != Ripple::Idle;
         let at = self.top_left();
-        *self.grabber.want.lock().unwrap() = active.then_some(at);
+        self.grabber.set_want(active.then_some(at));
         if !active {
             return false;
         }
@@ -442,7 +471,7 @@ impl RippleLayer {
         if p >= 1.0 || !have_bg {
             if p >= 1.0 {
                 self.state = Ripple::Idle;
-                *self.grabber.want.lock().unwrap() = None;
+                self.grabber.set_want(None);
             }
             self.layer.hide();
             return None;
@@ -607,13 +636,40 @@ impl Painter {
         let mut quitting = false;
         let mut last_raise = Instant::now() - Duration::from_secs(1);
         let mut frame_no = 0u32;
+        let mut pending: Vec<Cmd> = Vec::new();
         // WINGSUIT_OVERLAY_STATS=1 prints frame pacing and paint cost on exit.
         let stats = std::env::var_os("WINGSUIT_OVERLAY_STATS").is_some();
         let (mut frames, mut paint_total, mut max_gap, mut first_frame) = (0u32, Duration::ZERO, Duration::ZERO, None::<Instant>);
         let (mut ripple_frames, mut ripple_time) = (0u32, 0.0f32);
 
         loop {
-            for cmd in rx.try_iter() {
+            // Fully hidden and nothing playing: sleep until a command arrives
+            // instead of spinning at the refresh rate.
+            let any_ripple = self.ripples.iter().any(|r| r.state != Ripple::Idle);
+            if alpha <= 0.0 && !want_visible && !any_ripple && !quitting && !self.dot.shown {
+                // Never sleep with the user's pointer hidden (a Look cancelled
+                // before the dot ever showed).
+                if CURSOR_HIDDEN.load(Ordering::SeqCst) {
+                    restore_system_cursor();
+                }
+                let first = loop {
+                    match rx.recv_timeout(IDLE_PUMP) {
+                        Ok(cmd) => break Some(cmd),
+                        Err(RecvTimeoutError::Timeout) => pump_messages(),
+                        Err(RecvTimeoutError::Disconnected) => break None,
+                    }
+                };
+                // Resume as if the last frame were just now: no stale cursor
+                // (would read as the user grabbing the mouse) or time jump.
+                last_cursor = cursor_pos();
+                prev = Instant::now();
+                match first {
+                    Some(cmd) => pending.push(cmd),
+                    None => quitting = true,
+                }
+            }
+            pending.extend(rx.try_iter());
+            for cmd in pending.drain(..) {
                 match cmd {
                     Cmd::Look(x, y) => {
                         if alpha < 0.05 {
@@ -711,7 +767,7 @@ impl Painter {
             }
             // The dot.
             if alpha <= 0.0 {
-                *self.dot_grab.want.lock().unwrap() = None;
+                self.dot_grab.set_want(None);
                 if self.dot.shown {
                     self.dot.hide();
                     restore_system_cursor();
@@ -725,7 +781,7 @@ impl Painter {
                 // Capture under where the dot is now; paint with the newest capture.
                 let half = self.dot.size / 2;
                 let top_left = (center.0 as i32 - half, center.1 as i32 - half);
-                *self.dot_grab.want.lock().unwrap() = Some(top_left);
+                self.dot_grab.set_want(Some(top_left));
                 {
                     let g = self.dot_grab.latest.lock().unwrap();
                     if g.1 != self.dot_bg_seq {
@@ -760,13 +816,7 @@ impl Painter {
                 }
             }
 
-            unsafe {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
+            pump_messages();
             // Wait for the next compositor frame: smooth at the monitor's refresh
             // rate (Windows' default sleep granularity is ~15.6 ms, which stutters).
             if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() {
@@ -824,6 +874,16 @@ impl Painter {
             }
         }
         self.dot_bg = bg;
+    }
+}
+
+fn pump_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
