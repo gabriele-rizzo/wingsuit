@@ -334,3 +334,51 @@ instruction = "open my Pictures folder"
 app = "File Explorer"
 check = ["Pictures - File Explorer"]
 tags = ["reflex", "explorer"]
+
+# Set a field by name (reflex: no model). Field names as the other form tasks
+# check them; "Answer" is the orders page's labelled input.
+
+[[task]]
+id = "reflex-set-email"
+instruction = "set the email to ada@example.com"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Email" = "ada@example.com" }
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-fill-name"
+instruction = "fill in the name with Ada Lovelace"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Name" = "Ada Lovelace" }
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-set-confirm-reference"
+instruction = "set confirm reference to WS-48213-QX"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Confirm reference" = "WS-48213-QX" }
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-imposta-messaggio"
+instruction = "imposta il messaggio a Ciao a tutti"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Message" = "Ciao a tutti" }
+tags = ["reflex", "web"]
+
+[[task]]
+id = "reflex-set-answer"
+instruction = "set the answer to 42"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/orders.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Answer" = "42" }
+tags = ["reflex", "web"]
