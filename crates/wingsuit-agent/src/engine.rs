@@ -130,17 +130,49 @@ fn conversation_open() -> bool {
 }
 
 /// "stop", "cancel", "fermati"…: interrupt instead of queueing.
+///
+/// The whole utterance must be a stop: stop words plus fillers ("no no stop",
+/// "wait, stop", "cancel that", "stop it please"). Anything else is an
+/// instruction and queues: "stop the music", and "Can you cancel?", which was
+/// "Can you castle?" misheard and cut a chess move short. A polite request
+/// ("can you stop?") only stops with the unmistakable words, not "cancel"
+/// or "wait", which sound like (or are) parts of instructions.
 fn is_stop(text: &str) -> bool {
+    const STOPS: &[&str] = &["stop", "cancel", "wait", "hold on", "never mind", "nevermind", "fermati", "ferma", "basta", "aspetta", "annulla"];
+    // Unmistakable even after "can you" / "please".
+    const FIRM: &[&str] = &["stop", "fermati", "ferma", "basta"];
+    const FILLERS: &[&str] = &["no", "please", "ok", "okay", "oh", "hey", "wingsuit", "now", "just", "it", "that", "this", "everything", "all", "right", "per", "favore", "dai", "tutto"];
+    const POLITE: &[&[&str]] = &[&["can", "you"], &["could", "you"], &["would", "you"], &["puoi"]];
     let t: String = text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().to_lowercase();
-    let t = t.trim();
-    // Only a short utterance is a stop ("stop", "no no stop", "wait, stop");
-    // "stop the music and open Spotify" is an instruction.
-    if t.split_whitespace().count() > 3 {
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 5 {
         return false;
     }
-    ["stop", "cancel", "wait", "hold on", "never mind", "nevermind", "fermati", "ferma", "basta", "aspetta", "annulla"]
-        .iter()
-        .any(|s| t == *s || t.starts_with(&format!("{s} ")) || t.ends_with(&format!(" {s}")) || t.contains(&format!(" {s} ")))
+    let mut polite = false;
+    for p in POLITE {
+        if words.starts_with(p) {
+            words.drain(..p.len());
+            polite = true;
+            break;
+        }
+    }
+    let (mut hits, mut firm) = (0, true);
+    let mut i = 0;
+    while i < words.len() {
+        if let Some(s) = STOPS.iter().find(|s| {
+            let n = s.split(' ').count();
+            words.len() >= i + n && words[i..i + n].join(" ") == **s
+        }) {
+            hits += 1;
+            firm &= FIRM.contains(s);
+            i += s.split(' ').count();
+        } else if FILLERS.contains(&words[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    hits > 0 && (!polite || firm)
 }
 
 /// Turns multi-line tool-call XML into one action line:
@@ -2612,6 +2644,17 @@ mod tests {
         assert!(is_stop("no no stop"));
         assert!(!is_stop("open a new tab"));
         assert!(!is_stop("stop the music player app and open spotify"));
+        assert!(is_stop("Wait, stop!"));
+        assert!(is_stop("Cancel that."));
+        assert!(is_stop("Stop it, please"));
+        assert!(is_stop("never mind"));
+        assert!(is_stop("Can you stop?"));
+        // Instructions that contain a stop word queue.
+        assert!(!is_stop("Can you cancel?"));
+        assert!(!is_stop("Can you cancel with the king and Rook?"));
+        assert!(!is_stop("stop the music"));
+        assert!(!is_stop("wait for the page"));
+        assert!(!is_stop(""));
     }
 
     #[test]
