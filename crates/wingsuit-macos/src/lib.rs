@@ -15,6 +15,7 @@ pub mod glow;
 pub mod input;
 pub mod speech;
 pub mod overlay;
+pub mod permissions;
 pub mod stop;
 pub mod vision;
 

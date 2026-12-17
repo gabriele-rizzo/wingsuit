@@ -20,6 +20,12 @@ fn dirs() -> Vec<PathBuf> {
     d
 }
 
+/// Warm the app folders (a background thread at startup), so the first
+/// "open <app>" is instant. Same name as on Windows.
+pub fn refresh() {
+    let _ = list();
+}
+
 /// Every .app in the usual folders.
 pub fn list() -> Vec<App> {
     let mut out = Vec::new();

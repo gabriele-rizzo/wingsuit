@@ -93,6 +93,11 @@ pub fn become_responsible() {
     }
 }
 
+/// Whether the speech recognition permission was never answered.
+pub fn undecided() -> bool {
+    unsafe { SFSpeechRecognizer::authorizationStatus() == SFSpeechRecognizerAuthorizationStatus::NotDetermined }
+}
+
 /// Whether the speech recognition permission has been granted.
 pub fn authorized() -> bool {
     unsafe { SFSpeechRecognizer::authorizationStatus() == SFSpeechRecognizerAuthorizationStatus::Authorized }
