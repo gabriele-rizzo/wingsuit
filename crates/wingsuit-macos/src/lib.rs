@@ -349,9 +349,14 @@ impl Backend {
         match action {
             Action::Click(_) => {
                 let e = el()?;
+                // Rows have no AXPress. Setting AXSelected "succeeds" but apps
+                // don't act on it (Finder's sidebar doesn't navigate), so a row
+                // on screen gets a real click, like on Windows; AXSelected is
+                // only the fallback for rows scrolled out of view.
+                let row = matches!(node().map(|n| n.role.as_str()), Some("ListItem" | "TreeItem"));
                 let pressed = e.perform("AXPress").is_ok()
-                    || (matches!(node().map(|n| n.role.as_str()), Some("ListItem" | "TreeItem")) && e.set_bool("AXSelected", true).is_ok())
-                    || e.perform("AXPick").is_ok();
+                    || (row && center().is_err() && e.set_bool("AXSelected", true).is_ok())
+                    || (!row && e.perform("AXPick").is_ok());
                 if !pressed {
                     let (x, y) = center()?;
                     self.ensure_front(&snap.window)?;
