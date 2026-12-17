@@ -52,7 +52,9 @@ const APP_TIMEOUT: f32 = 0.3;
 const SAME_TEXT: Duration = Duration::from_millis(150);
 /// At most this many element reads per [`BUDGET_WINDOW`] for the noisy
 /// notifications (a page load creates thousands of elements).
-const BUDGET: usize = 40;
+/// (Each read is answered on the app's main thread: a loading page
+/// shouldn't spend its time answering us.)
+const BUDGET: usize = 15;
 const BUDGET_WINDOW: Duration = Duration::from_millis(100);
 
 // ---------------------------------------------------------------------------
@@ -460,6 +462,19 @@ impl Subscription {
     }
 }
 
+/// Wingsuit itself or a process it started (the overlay host): never
+/// followed.
+fn ours(pid: i32) -> bool {
+    let me = std::process::id() as i32;
+    if pid == me {
+        return true;
+    }
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    n == size && info.pbi_ppid as i32 == me
+}
+
 struct Shared {
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -590,7 +605,7 @@ impl Loop {
         self.follow = None;
         let front = AxElement::system_wide().attr("AXFocusedApplication").and_then(Value::element).map(|a| a.pid()).unwrap_or(0);
         let watched = self.subs.iter().any(|s| s.pid == front);
-        if front <= 0 || front == std::process::id() as i32 || watched {
+        if front <= 0 || ours(front) || watched {
             // The switch may not have landed yet; a watched app in front
             // reports itself (Activated).
             if !watched && tries > 1 {
@@ -827,6 +842,12 @@ mod tests {
         // Quiet after that: the gate closes and the next change is immediate.
         assert!(g.due(ms(200)).is_empty());
         assert!(g.admit(Note::Value, 7, &el, ms(210)));
+    }
+
+    #[test]
+    fn our_own_processes_are_not_followed() {
+        assert!(ours(std::process::id() as i32));
+        assert!(!ours(1));
     }
 
     #[test]
