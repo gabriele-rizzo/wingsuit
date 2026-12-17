@@ -42,6 +42,23 @@ impl Transcriber {
     }
 }
 
+/// Live partials of a long utterance only transcribe its last this-many
+/// seconds, so their cost stays flat however long someone talks (each used
+/// to re-decode the whole utterance and fell minutes behind on a video).
+/// Shorter utterances, nearly every command, are decoded whole. The final
+/// transcript always is. (Committing words from token timestamps and decoding
+/// only the rest was tried: the cuts drifted and words came out twice or not
+/// at all.)
+const PARTIAL_SPAN: f32 = 4.5;
+
+/// The last `span` of a transcript of trailing audio: its first word may be
+/// cut in half, so it goes, and "…" says there is more before.
+fn tail_text(text: &str) -> String {
+    match text.split_once(' ') {
+        Some((_, rest)) if !rest.trim().is_empty() => format!("…{}", rest.trim()),
+        _ => text.to_string(),
+    }
+}
 
 pub struct Pipeline {
     config: PipelineConfig,
@@ -56,7 +73,17 @@ pub struct Pipeline {
     next_partial_at: usize,
     /// Partials only transcribe this much of the start (samples).
     partial_window: Option<usize>,
+    /// The speaker has been quiet for [`PAUSE`] mid-utterance (maybe the end).
+    paused: bool,
+    /// Recent loudness while talking (RMS), and quiet samples in a row.
+    loud: f32,
+    quiet: usize,
 }
+
+/// This much quiet in an utterance counts as a pause: longer than the gaps
+/// between words, shorter than the VAD's end of utterance. (Silero's own
+/// state stays "speech" until the utterance ends, so loudness decides.)
+const PAUSE: f32 = 0.3;
 
 const PREROLL: usize = (SAMPLE_RATE as usize) * 2 / 5;
 
@@ -95,6 +122,9 @@ impl Pipeline {
             in_speech: false,
             next_partial_at: 0,
             partial_window: None,
+            paused: false,
+            loud: 0.02,
+            quiet: 0,
         };
         // Warm up: the first decode is much slower (allocations, caches).
         let _ = p.transcriber.transcribe(&vec![0.0; SAMPLE_RATE as usize / 2]);
@@ -127,6 +157,22 @@ impl Pipeline {
                     self.next_partial_at = 0;
                     events.push(VoiceEvent::SpeechStart { at: Instant::now() });
                 }
+                // The speaker just went quiet: a partial right away, marked, so
+                // the agent can start on a complete-sounding instruction before
+                // the silence is long enough to end the utterance.
+                let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt();
+                if rms > (self.loud * 0.35).max(0.006) {
+                    self.loud = self.loud * 0.9 + rms * 0.1;
+                    self.quiet = 0;
+                    self.paused = false;
+                } else {
+                    self.quiet += samples.len();
+                }
+                let pause_started = self.in_speech && !self.paused && self.quiet as f32 >= PAUSE * SAMPLE_RATE as f32;
+                if pause_started {
+                    self.paused = true;
+                    self.next_partial_at = 0;
+                }
                 if self.in_speech {
                     self.utterance.extend_from_slice(samples);
                 } else {
@@ -149,29 +195,39 @@ impl Pipeline {
             }
         }
         let every = (self.config.partial_every.as_secs_f32() * SAMPLE_RATE as f32) as usize;
-        if self.in_speech && every > 0 && self.utterance.len() >= self.next_partial_at.max(every) {
+        if self.in_speech && every > 0 && (self.utterance.len() >= self.next_partial_at.max(every) || (self.paused && self.next_partial_at == 0)) {
             // Each partial re-transcribes the utterance from its start, so the
             // cost grows with its length: a video talking on without pauses
             // made decoding fall behind the microphone by minutes.
-            let audio = match self.partial_window {
-                Some(w) if self.utterance.len() > w => {
-                    // Nothing new in the window since the last partial.
-                    if self.next_partial_at > w {
+            let (text, decode) = match self.partial_window {
+                Some(w) => {
+                    // Only listening for the wake phrase: the start is enough.
+                    if self.utterance.len() > w && self.next_partial_at > w {
                         return events;
                     }
-                    &self.utterance[..w]
+                    self.transcriber.transcribe(&self.utterance[..self.utterance.len().min(w)])
                 }
-                _ => &self.utterance[..],
+                None => self.stream_partial(),
             };
-            let (text, decode) = self.transcriber.transcribe(audio);
             // Pace: wait at least twice as long as decoding took.
             let paced = (decode.as_secs_f32() * 2.0 * SAMPLE_RATE as f32) as usize;
             self.next_partial_at = self.utterance.len() + every.max(paced);
             if !text.is_empty() {
-                events.push(VoiceEvent::Partial { text, at: Instant::now(), decode });
+                events.push(VoiceEvent::Partial { text, at: Instant::now(), decode, pausing: self.paused });
             }
         }
         events
+    }
+
+    /// Live partial: the whole utterance while it's short, else its last
+    /// [`PARTIAL_SPAN`] seconds.
+    fn stream_partial(&mut self) -> (String, Duration) {
+        let span = (PARTIAL_SPAN * SAMPLE_RATE as f32) as usize;
+        if self.utterance.len() <= span {
+            return self.transcriber.transcribe(&self.utterance);
+        }
+        let (text, d) = self.transcriber.transcribe(&self.utterance[self.utterance.len() - span..]);
+        (tail_text(&text), d)
     }
 
     /// Partials transcribe only the first `window` of an utterance (`None`:
@@ -213,5 +269,17 @@ impl Pipeline {
             decode,
             audio: Duration::from_secs_f32(audio.len() as f32 / SAMPLE_RATE as f32),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tail_drops_its_cut_first_word() {
+        assert_eq!(tail_text("ect the square above it"), "…the square above it");
+        assert_eq!(tail_text("above"), "above");
+        assert_eq!(tail_text("word "), "word ");
     }
 }

@@ -100,7 +100,7 @@ impl Pipeline {
             && let Some(text) = self.session.as_mut().and_then(Session::partial)
         {
             self.last_partial = Instant::now();
-            events.push(VoiceEvent::Partial { text, at: self.last_partial, decode: Duration::ZERO });
+            events.push(VoiceEvent::Partial { text, at: self.last_partial, decode: Duration::ZERO, pausing: false });
         }
         events
     }

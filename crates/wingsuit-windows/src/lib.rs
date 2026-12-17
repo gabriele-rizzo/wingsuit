@@ -60,38 +60,23 @@ impl Backend {
     /// Top-level window whose title contains `needle` (case-insensitive).
     pub fn find_window(&self, needle: &str) -> Result<UIElement> {
         let needle = needle.to_lowercase();
-        let root = self.automation.get_root_element()?;
-        let walker = self.automation.get_control_view_walker()?;
-        let mut child = walker.get_first_child(&root).ok();
-        while let Some(el) = child {
-            if el.get_name().unwrap_or_default().to_lowercase().contains(&needle) {
+        for (hwnd, title) in desktop_windows(true) {
+            if title.to_lowercase().contains(&needle)
+                && let Ok(el) = self.automation.element_from_handle(Handle::from(hwnd))
+            {
                 return Ok(el);
             }
-            if is_desktop(&el) {
-                break;
-            }
-            child = walker.get_next_sibling(&el).ok();
         }
         bail!("no top-level window title contains \"{needle}\"")
     }
 
-    /// Visible, named top-level windows with their titles.
+    /// Visible, named top-level windows with their titles, front to back
+    /// (not minimized, not Wingsuit's own).
     pub fn top_level_windows(&self) -> Result<Vec<(String, UIElement)>> {
-        let root = self.automation.get_root_element()?;
-        let walker = self.automation.get_control_view_walker()?;
-        let mut out = Vec::new();
-        let mut child = walker.get_first_child(&root).ok();
-        while let Some(el) = child {
-            let name = el.get_name().unwrap_or_default();
-            if !name.trim().is_empty() && !el.is_offscreen().unwrap_or(true) {
-                out.push((name, el.clone()));
-            }
-            if is_desktop(&el) {
-                break;
-            }
-            child = walker.get_next_sibling(&el).ok();
-        }
-        Ok(out)
+        Ok(desktop_windows(false)
+            .into_iter()
+            .filter_map(|(hwnd, title)| self.automation.element_from_handle(Handle::from(hwnd)).ok().map(|el| (title, el)))
+            .collect())
     }
 
     /// The window to act on: the foreground one, unless that's Wingsuit's own
@@ -516,12 +501,54 @@ fn bring_forward(window: &UIElement) {
     }
 }
 
-/// The desktop ("Program Manager"): the bottom of the window order. Walking
-/// past it reaches hidden windows, and one that doesn't answer UI Automation
-/// cost every window scan its 2 s timeout (seen during evals: every command
-/// took 2 s before the first action).
-fn is_desktop(el: &UIElement) -> bool {
-    el.get_classname().is_ok_and(|c| c == "Progman")
+/// Top-level windows front to back, with their titles: visible, titled,
+/// not cloaked (suspended Store apps), not Wingsuit's own; minimized ones
+/// only if `include_minimized`.
+///
+/// Plain Win32, no UI Automation: walking the desktop through UIA asked
+/// every window (Wingsuit's own overlays included, whose threads are often
+/// busy) and cost 230-480 ms per command in the app.
+fn desktop_windows(include_minimized: bool) -> Vec<(windows::Win32::Foundation::HWND, String)> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+    unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> windows::core::BOOL {
+        unsafe { (*(lp.0 as *mut Vec<HWND>)).push(hwnd) };
+        true.into()
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut Vec<HWND> as isize));
+    }
+    let me = std::process::id();
+    let mut out = Vec::new();
+    for hwnd in all {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || (!include_minimized && IsIconic(hwnd).as_bool()) {
+                continue;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == me {
+                continue;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
+                continue;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+            if !title.trim().is_empty() {
+                out.push((hwnd, title));
+            }
+        }
+    }
+    out
 }
 
 /// A window title that names the app: "Calculator", "Control Panel",

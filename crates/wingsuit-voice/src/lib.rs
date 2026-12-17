@@ -73,12 +73,14 @@ impl Default for PipelineConfig {
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
     SpeechStart { at: Instant },
-    Partial { text: String, at: Instant, decode: Duration },
+    /// `pausing`: the speaker just went quiet (the utterance may be over;
+    /// the final transcript follows if the silence lasts).
+    Partial { text: String, at: Instant, decode: Duration, pausing: bool },
     Final { text: String, at: Instant, decode: Duration, audio: Duration },
 }
 
 /// Longest utterance in VAD mode before it's cut and transcribed.
-pub(crate) const MAX_SPEECH: Duration = Duration::from_secs(20);
+pub(crate) const MAX_SPEECH: Duration = Duration::from_secs(45);
 
 /// Whether speech-to-text can run without setup: models downloaded
 /// (Windows/Linux) or the speech recognition permission granted (macOS).

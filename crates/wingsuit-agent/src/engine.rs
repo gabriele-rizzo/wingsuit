@@ -75,8 +75,38 @@ static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static FOLLOW_UP_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A command is running (speech meanwhile is queued, not dropped).
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// How long after a command you can keep talking without "Hey Wingsuit".
-const FOLLOW_UP: Duration = Duration::from_secs(10);
+/// How long after a command you can keep talking without "Hey Wingsuit"
+/// (renewed whenever you start talking again).
+const FOLLOW_UP: Duration = Duration::from_secs(30);
+
+/// A sentence that sounds unfinished when the silence starts ("select the
+/// square above", "open Chrome and") waits this long for the rest...
+const HOLD_CONNECTOR: Duration = Duration::from_millis(1300);
+/// ...and this long if it just has no closing punctuation.
+const HOLD_UNPUNCTUATED: Duration = Duration::from_millis(700);
+
+/// Whether a transcript sounds cut off mid-thought, and how long to wait for
+/// the rest. People pause to think while describing something complex; a
+/// fixed 0.5 s of silence cut them off and ran half an instruction.
+fn unfinished(text: &str) -> Option<Duration> {
+    const CONNECTORS: &[&str] = &[
+        "and", "or", "but", "then", "so", "because", "the", "a", "an", "to", "of", "in", "on", "at", "with", "from", "for", "into", "onto", "by",
+        "that", "which", "is", "my", "your", "this", "these", "those", "uh", "um", "er", "e", "o", "ma", "poi", "quindi", "il", "lo", "la", "gli",
+        "le", "un", "una", "di", "da", "con", "su", "per", "tra", "fra", "che", "sopra", "sotto", "ehm",
+    ];
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let last = t.split_whitespace().last().unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    if CONNECTORS.contains(&last.as_str()) || t.ends_with(',') || t.ends_with("...") || t.ends_with('…') {
+        return Some(HOLD_CONNECTOR);
+    }
+    if !t.ends_with(['.', '?', '!']) {
+        return Some(HOLD_UNPUNCTUATED);
+    }
+    None
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -156,13 +186,30 @@ const TICK: &str = "\u{0}";
 
 pub(crate) enum Voice {
     SpeechStart,
-    Partial(String),
+    /// A live transcript, and whether the speaker just went quiet.
+    Partial(String, bool),
     /// `addressed`: push-to-talk, the wake phrase, an answer to a question,
     /// or what follows a bare "Hey Wingsuit". Otherwise it was only heard
     /// while the follow-up window was open (or a command ran) and may be a
     /// video or someone else talking.
     Final { text: String, speech_end: Instant, addressed: bool },
     End,
+}
+
+/// The fast brain's first step, started on a complete-sounding live
+/// transcript while the user may still be talking. Its reply is buffered, not
+/// executed, until the final transcript confirms the text.
+struct Speculation {
+    text: String,
+    rx: mpsc::UnboundedReceiver<String>,
+    done: oneshot::Receiver<Result<TurnResult>>,
+    started: Instant,
+}
+
+/// Same words, case and punctuation aside.
+fn same_words(a: &str, b: &str) -> bool {
+    let n = |s: &str| s.split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>()).filter(|w| !w.is_empty()).collect::<Vec<_>>();
+    n(a) == n(b)
 }
 
 /// Speech heard without the wake phrase longer than this is narration (a
@@ -184,7 +231,7 @@ const FAST_THINKING_CAP: u64 = 500;
 const SMART_THINKING_CAP: u64 = 1500;
 /// The vision brain (fast model with screenshots) thinks a little more than
 /// the fast one: it reads an image.
-const VISION_THINKING_CAP: u64 = 800;
+const VISION_THINKING_CAP: u64 = 400;
 /// The agent cursor dot (18 px) around a pixel action, in screen pixels: left
 /// out when comparing screenshots. Only the dot: what a click highlights next
 /// to it (a selected cell) must count.
@@ -320,6 +367,18 @@ pub(crate) struct Engine<'a> {
     recent: VecDeque<String>,
     /// The command being run was heard without the wake phrase (see Voice::Final).
     pub(crate) heard_unaddressed: bool,
+    /// Where (screen px) the last action in this conversation landed: what
+    /// "it" / "above it" / "there" refer to in the next instruction.
+    last_point: std::cell::Cell<Option<(i32, i32)>>,
+    /// A first fast step started on the live transcript before the user
+    /// finished (see [`Engine::speculate`]).
+    spec: Option<Speculation>,
+    /// A speculation was thrown away: tell the fast brain its instruction
+    /// was never carried out.
+    spec_discarded: bool,
+    /// When the last command ended: within the follow-up window the vision
+    /// brain keeps its session (it remembers what it just did and saw).
+    last_command_end: Option<Instant>,
     /// Someone can answer confirmations and questions (false in the eval:
     /// the command stops instead of waiting).
     interactive: bool,
@@ -349,7 +408,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -378,6 +437,7 @@ impl<'a> Engine<'a> {
     /// of earlier commands (so eval tasks don't influence each other).
     pub(crate) async fn reset_conversation(&mut self) {
         self.recent.clear();
+        self.last_point.set(None);
         self.fast.maybe_rotate(true).await;
         self.smart.maybe_rotate(true).await;
         if let Some(v) = &mut self.vision {
@@ -480,6 +540,99 @@ impl<'a> Engine<'a> {
         (first, ok)
     }
 
+    /// The start of a brain's first message for an instruction: what to do,
+    /// notes from memory, and which windows are open.
+    fn intro(&mut self, text: &str, snap: &Snapshot, open_windows: &[(String, crate::platform::Window)], app: &str) -> String {
+        let mut m = String::new();
+        if std::mem::take(&mut self.spec_discarded) {
+            m.push_str("(Your previous Instruction was an unfinished live transcript: it was NOT carried out. Ignore it; this is the real one.)\n");
+        }
+        m.push_str(&format!("Instruction: {text}\n"));
+        if self.heard_unaddressed {
+            m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
+        }
+        let me = std::process::id();
+        let others: Vec<String> = open_windows
+            .iter()
+            .filter(|(t, el)| t != &snap.window_title && el.get_process_id().unwrap_or(me) != me && !t.is_empty())
+            .map(|(t, _)| t.clone())
+            .take(15)
+            .collect();
+        if self.agent.memory
+            && let Some(recall) = self.memory.recall(app, text)
+        {
+            m.push_str(&recall);
+            m.push('\n');
+        }
+        m.push_str(&format!(
+            "You are in the window \"{}\". Other open windows: {}. To use another app: switch_to \"<window title>\" or open_app <app name>.\n",
+            snap.window_title,
+            if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
+        ));
+        m
+    }
+
+    /// Whether every field's text is shown for this instruction.
+    fn reads_all(&self, text: &str) -> bool {
+        match self.agent.field_text {
+            crate::config::FieldTextMode::All => true,
+            crate::config::FieldTextMode::Focused => false,
+            crate::config::FieldTextMode::Auto => wingsuit_core::ui::task_reads_text(text),
+        }
+    }
+
+    /// Start the fast brain's first step on a live transcript that sounds
+    /// complete, before the user has finished (the final transcript is ~0.5-
+    /// 1.5 s away). The reply is buffered; [`Engine::command`] uses it if the
+    /// final words match, else it's thrown away. Not for what a reflex, a
+    /// launch or app memory does without a model, nor for vision apps.
+    async fn speculate(&mut self, text: &str) {
+        self.drop_speculation().await;
+        let Ok(window) = win::pick_window(&self.backend, &self.target) else { return };
+        let Ok(snap) = self.backend.snapshot(&window) else { return };
+        if (!self.agent.no_reflex && (wingsuit_core::reflex::plan(text, &snap.snapshot).is_some() || win::app_launch_target(text).is_some()))
+            || blank_main_area(&snap.snapshot)
+        {
+            log!("[plan ahead] not needed: no model for this (reflex, launch) or a canvas app");
+            return;
+        }
+        let app = self.app_key(&window, &snap);
+        if self.agent.memory && (self.memory.needs_vision(&app) || self.memory.replayable(&app, text).is_some()) {
+            log!("[plan ahead] not needed: {app} uses vision, or this is replayed from memory");
+            return;
+        }
+        let open_windows = self.backend.top_level_windows().unwrap_or_default();
+        let read_all = self.reads_all(text);
+        let mut m = self.intro(text, &snap.snapshot, &open_windows, &app);
+        let opts = RenderOptions { field_text: if read_all { wingsuit_core::FieldText::All } else { wingsuit_core::FieldText::Focused }, ..Default::default() };
+        self.fast.maybe_rotate(false).await;
+        let fields_key = (Vec::new(), read_all);
+        let screen = if self.fast.fields != fields_key {
+            self.fast.fields = fields_key;
+            self.fast.screen = Some(snap.snapshot.clone());
+            format!("Current snapshot:\n{}", snap.snapshot.render(opts))
+        } else {
+            self.fast.screen_message(&snap.snapshot, &opts).unwrap_or_else(|| "(The screen is unchanged since the last snapshot.)".into())
+        };
+        m.push_str(&screen);
+        let (rx, done) = self.fast.send(m, None);
+        log!("[plan ahead] on \"{text}\"");
+        self.spec = Some(Speculation { text: text.to_string(), rx, done, started: Instant::now() });
+    }
+
+    /// Throw away an unused speculation: stop its turn, count its tokens, and
+    /// tell the fast brain next time that it was never carried out.
+    async fn drop_speculation(&mut self) {
+        let Some(s) = self.spec.take() else { return };
+        self.fast.interrupter.interrupt().await;
+        if let Ok(Ok(r)) = s.done.await {
+            self.total.add(&r.usage);
+            self.fast.record(&r.usage);
+        }
+        self.spec_discarded = true;
+        log!("[plan ahead] dropped (\"{}\" wasn't the final instruction)", s.text);
+    }
+
     /// Whether `window` is the app called `name` ("chrome", "calculator"):
     /// its title or its executable says so.
     fn window_is_app(&self, window: &crate::platform::Window, name: &str) -> bool {
@@ -510,6 +663,9 @@ impl<'a> Engine<'a> {
     pub(crate) async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<CommandReport> {
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = self.command_inner(text, t0, voice).await;
+        // Planned ahead but not used (a reflex did it, or it didn't match).
+        self.drop_speculation().await;
+        self.last_command_end = Some(Instant::now());
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         // Keep the conversation open for a follow-up without the wake phrase,
         // unless what we heard wasn't for us: then a video talking on can't
@@ -683,11 +839,7 @@ impl<'a> Engine<'a> {
         // Text fields shown in full (`read`), and whether every field's text is
         // shown: from the start for instructions about text, or when asked.
         let mut read: HashSet<usize> = HashSet::new();
-        let mut read_all = match self.agent.field_text {
-            crate::config::FieldTextMode::All => true,
-            crate::config::FieldTextMode::Focused => false,
-            crate::config::FieldTextMode::Auto => wingsuit_core::ui::task_reads_text(text),
-        };
+        let mut read_all = self.reads_all(text);
         if read_all && self.agent.field_text == crate::config::FieldTextMode::Auto {
             log!("[end+{:>4} ms]   the instruction is about text: showing every field's text", ms(Instant::now()));
         }
@@ -761,11 +913,33 @@ impl<'a> Engine<'a> {
             }
             let mut frame: Option<Frame> = None;
             let mut send_image = false;
-            let message = {
-                let brain = self.brain_mut(smart, heavy);
-                if first_for_brain {
-                    brain.maybe_rotate(smart).await;
+            // The fast brain's first step may already be under way: started on
+            // the live transcript before the user finished (same words) .
+            let planned = if !smart && fast_steps == 0 {
+                match self.spec.take() {
+                    Some(s) if same_words(&s.text, text) && !self.heard_unaddressed => Some(s),
+                    Some(s) => {
+                        self.spec = Some(s);
+                        self.drop_speculation().await;
+                        None
+                    }
+                    None => None,
                 }
+            } else {
+                None
+            };
+            // Within a conversation the smart/vision brain keeps its session: it
+            // remembers what it just did and saw ("now the one above it").
+            let keep_session = self.last_command_end.is_some_and(|t| t.elapsed() < FOLLOW_UP) && !self.recent.is_empty();
+            if first_for_brain && planned.is_none() {
+                self.brain_mut(smart, heavy).maybe_rotate(smart && !keep_session).await;
+            }
+            let fresh_session = self.brain(smart, heavy).last_turn.is_none();
+            let intro = if first_for_brain && planned.is_none() { self.intro(text, &snap.snapshot, &open_windows, &app) } else { String::new() };
+            let message = if planned.is_some() {
+                String::new()
+            } else {
+                let brain = self.brain_mut(smart, heavy);
                 let fields_changed = brain.fields != fields_key;
                 brain.fields = fields_key.clone();
                 let screen = if expanded.is_empty() && !fields_changed {
@@ -776,30 +950,8 @@ impl<'a> Engine<'a> {
                 };
                 let mut m = String::new();
                 if first_for_brain {
-                    m.push_str(&format!("Instruction: {text}\n"));
-                    if self.heard_unaddressed {
-                        m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
-                    }
-                    let me = std::process::id();
-                    let others: Vec<String> = open_windows
-                        .iter()
-                        .filter(|(t, el)| t != &snap.snapshot.window_title && el.get_process_id().unwrap_or(me) != me && !t.is_empty())
-                        .map(|(t, _)| t.clone())
-                        .take(15)
-                        .collect();
-                    if self.agent.memory
-                        && let Some(recall) = self.memory.recall(&app, text)
-                    {
-                        log!("[end+{:>4} ms]   using memory for {app} ({} notes)", ms(Instant::now()), recall.lines().filter(|l| l.starts_with("- ")).count());
-                        m.push_str(&recall);
-                        m.push('\n');
-                    }
-                    m.push_str(&format!(
-                        "You are in the window \"{}\". Other open windows: {}. To use another app: switch_to \"<window title>\" or open_app <app name>.\n",
-                        snap.snapshot.window_title,
-                        if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
-                    ));
-                    if smart && !restart && !self.recent.is_empty() {
+                    m.push_str(&intro);
+                    if smart && !restart && fresh_session && !self.recent.is_empty() {
                         m.push_str(&format!(
                             "Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{}\n",
                             self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
@@ -843,6 +995,19 @@ impl<'a> Engine<'a> {
                             }
                             last_points.clear();
                             m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
+                            // A fresh session doesn't know where "it" is: say where
+                            // the last action landed, in this screenshot's pixels.
+                            if first_for_brain
+                                && let Some((sx, sy)) = self.last_point.get()
+                            {
+                                let (sw, sh) = ((f.screen.right - f.screen.left).max(1) as f32, (f.screen.bottom - f.screen.top).max(1) as f32);
+                                let (x, y) = ((sx - f.screen.left) as f32 * f.width as f32 / sw, (sy - f.screen.top) as f32 * f.height as f32 / sh);
+                                if (0.0..f.width as f32).contains(&x) && (0.0..f.height as f32).contains(&y) {
+                                    m.push_str(&format!(
+                                        "\nThe last thing you acted on in this conversation is at ({x:.0}, {y:.0}) in this screenshot: that's what \"it\", \"there\" or \"above/below/next to it\" refer to. y grows downwards (above = smaller y)."
+                                    ));
+                                }
+                            }
                             frame = Some(f);
                             last_frame = frame.clone();
                             send_image = true;
@@ -864,8 +1029,12 @@ impl<'a> Engine<'a> {
             want_look = false;
             step_log.clear();
 
-            let (mut rx, done_rx) = {
-                self.brain(smart, heavy).send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))
+            let (mut rx, done_rx) = match planned {
+                Some(p) => {
+                    log!("[end+{:>4} ms]   using the first step planned ahead (started {} ms ago, before you finished)", ms(Instant::now()), p.started.elapsed().as_millis());
+                    (p.rx, p.done)
+                }
+                None => self.brain(smart, heavy).send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone())),
             };
             if smart {
                 smart_steps += 1;
@@ -1341,11 +1510,16 @@ impl<'a> Engine<'a> {
             *st.halted = true;
             return;
         }
-        // Move the agent cursor to what's being acted on.
+        // Move the agent cursor to what's being acted on (and remember it).
         if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
             self.look(n.rect);
+            if !n.rect.is_empty() {
+                self.last_point.set(Some(n.rect.center()));
+            }
         } else if let (Some(f), Some((x, y))) = (frame, pixel_of(&action)) {
-            self.look_point(f.to_screen(x, y));
+            let p = f.to_screen(x, y);
+            self.look_point(p);
+            self.last_point.set(Some(p));
         }
         let result = if self.agent.dry_run {
             Ok(match &action {
@@ -1577,14 +1751,16 @@ pub async fn live_until(
     // 500 ms of silence ends a sentence.
     let language = agent.language.as_deref();
     let mut pipeline =
-        if wake_word { voice::pipeline(Mode::Vad, 250, 500, language)? } else { voice::pipeline(Mode::PushToTalk, 400, 300, language)? };
+        // (Recordings go through voice activity detection too, like the mic
+        // with the wake word: same partials and endpointing to test.)
+        if wake_word || !files.is_empty() { voice::pipeline(Mode::Vad, 250, 500, language)? } else { voice::pipeline(Mode::PushToTalk, 400, 300, language)? };
     std::thread::Builder::new().name("wingsuit-voice".into()).spawn(move || {
         let send = |v: Voice| {
             let _ = voice_tx.send(v);
         };
         let forward = |e: VoiceEvent, send: &dyn Fn(Voice)| match e {
             VoiceEvent::SpeechStart { .. } => send(Voice::SpeechStart),
-            VoiceEvent::Partial { text, .. } => send(Voice::Partial(text)),
+            VoiceEvent::Partial { text, pausing, .. } => send(Voice::Partial(text, pausing)),
             VoiceEvent::Final { .. } => {}
         };
         if !files.is_empty() {
@@ -1616,12 +1792,17 @@ pub async fn live_until(
         } else {
             log!("mic: {}. Hold the push-to-talk keys and talk; release to send. Ctrl+C to quit.", mic.device);
         }
-        let mut held = false;
+        let mut ptt_held = false;
         // Wake word state: heard in the current utterance, or "Hey Wingsuit"
         // said alone and we're waiting for the command.
         let mut woke_now = false;
         // The utterance after a bare "Hey Wingsuit" is addressed to us.
         let mut after_bare_wake = false;
+        // A sentence that sounded unfinished, waiting for the rest:
+        // (text so far, when it ended, addressed, send it at).
+        let mut held: Option<(String, Instant, bool, Instant)> = None;
+        // Speech is under way (between the VAD's start and its final).
+        let mut speaking = false;
         let mut awaiting_until: Option<Instant> = None;
         loop {
             if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1648,10 +1829,18 @@ pub async fn live_until(
                 chunk.extend(more);
             }
             let ptt = crate::platform::keys_down(&ptt_keys);
-            if ptt || held {
+            // The rest of an unfinished sentence didn't come (or push-to-talk
+            // took over): send what we have.
+            if let Some((_, _, _, at)) = &held
+                && ((Instant::now() >= *at && !speaking) || ptt)
+            {
+                let (text, speech_end, addressed, _) = held.take().unwrap();
+                send(Voice::Final { text, speech_end, addressed });
+            }
+            if ptt || ptt_held {
                 if ptt {
-                    if !held {
-                        held = true;
+                    if !ptt_held {
+                        ptt_held = true;
                         woke_now = false;
                         if wake_word {
                             // Start a fresh utterance for the push-to-talk turn.
@@ -1662,7 +1851,7 @@ pub async fn live_until(
                     for e in pipeline.push(&chunk) {
                         match e {
                             VoiceEvent::SpeechStart { .. } if !wake_word => send(Voice::SpeechStart),
-                            VoiceEvent::Partial { text, .. } => send(Voice::Partial(text)),
+                            VoiceEvent::Partial { text, pausing, .. } => send(Voice::Partial(text, pausing)),
                             VoiceEvent::Final { text, .. } if wake_word && !text.trim().is_empty() => {
                                 send(Voice::Final { text, speech_end: Instant::now(), addressed: true })
                             }
@@ -1672,7 +1861,7 @@ pub async fn live_until(
                     continue;
                 }
                 // Released: whatever was said is the command.
-                held = false;
+                ptt_held = false;
                 let speech_end = Instant::now();
                 let text = match pipeline.end_turn() {
                     Some(VoiceEvent::Final { text, .. }) => text,
@@ -1704,24 +1893,33 @@ pub async fn live_until(
             for e in pipeline.push(&chunk) {
                 match e {
                     VoiceEvent::SpeechStart { .. } => {
+                        speaking = true;
                         if awaiting_until.is_some() {
+                            // Still talking to us: keep the conversation open.
+                            open_follow_up();
                             send(Voice::SpeechStart);
                         }
                     }
-                    VoiceEvent::Partial { text, .. } => {
+                    VoiceEvent::Partial { text, pausing, .. } => {
                         if !woke_now && awaiting_until.is_none() && crate::wake::strip_wake(&text).is_some() {
                             woke_now = true;
                             emit(AgentEvent::Woke);
                             send(Voice::SpeechStart);
                         }
-                        if woke_now || awaiting_until.is_some() {
+                        if woke_now || awaiting_until.is_some() || held.is_some() {
                             let rest = crate::wake::strip_wake(&text).unwrap_or(text);
                             if !rest.is_empty() {
-                                send(Voice::Partial(rest));
+                                // The caption shows the whole sentence, held part included.
+                                let shown = match &held {
+                                    Some((so_far, ..)) => format!("{so_far} {rest}"),
+                                    None => rest,
+                                };
+                                send(Voice::Partial(shown, pausing));
                             }
                         }
                     }
                     VoiceEvent::Final { text, .. } => {
+                        speaking = false;
                         let speech_end = Instant::now();
                         let stripped = crate::wake::strip_wake(&text);
                         if stripped.is_some() && !woke_now && awaiting_until.is_none() {
@@ -1733,26 +1931,43 @@ pub async fn live_until(
                         }
                         // A noisy partial ("a wing sit…") woke it, but the final
                         // transcript has no wake phrase: not for us.
-                        if woke_now && stripped.is_none() && awaiting_until.is_none() {
+                        if woke_now && stripped.is_none() && awaiting_until.is_none() && held.is_none() {
                             log!("[wake] a partial matched, the final didn't: dropped \"{text}\"");
                             emit(AgentEvent::FollowUpEnded);
                         } else if text.trim().is_empty() {
                             // Noise that transcribed to nothing: not a bare "Hey
                             // Wingsuit" (that made the next sentence count as
                             // addressed and kept the follow-up window open).
-                        } else if stripped.is_some() || awaiting_until.is_some() {
+                        } else if stripped.is_some() || awaiting_until.is_some() || held.is_some() {
                             let woke = stripped.is_some();
-                            let addressed = woke || after_bare_wake || EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
-                            let command = stripped.unwrap_or(text);
-                            if woke && command.trim().is_empty() {
+                            let mut addressed = woke || after_bare_wake || EXPECT_REPLY.load(std::sync::atomic::Ordering::SeqCst);
+                            let mut command = stripped.unwrap_or(text);
+                            if woke && command.trim().is_empty() && held.is_none() {
                                 // "Hey Wingsuit" alone: listen for the command next.
                                 awaiting_until = Some(Instant::now() + Duration::from_secs(8));
                                 after_bare_wake = true;
                                 open_follow_up();
                             } else {
-                                awaiting_until = None;
+                                // The rest of a held sentence: one instruction.
+                                let mut first_end = speech_end;
+                                if let Some((so_far, end0, addr0, _)) = held.take() {
+                                    command = format!("{so_far} {}", command.trim());
+                                    addressed |= addr0;
+                                    first_end = end0;
+                                }
                                 after_bare_wake = false;
-                                send(Voice::Final { text: command, speech_end, addressed });
+                                match unfinished(&command) {
+                                    Some(wait) => {
+                                        // Sounds cut off: wait for the rest (and accept
+                                        // it without the wake phrase).
+                                        held = Some((command, first_end, addressed, Instant::now() + wait));
+                                        awaiting_until = Some(Instant::now() + wait + Duration::from_secs(2));
+                                    }
+                                    None => {
+                                        awaiting_until = None;
+                                        send(Voice::Final { text: command, speech_end, addressed });
+                                    }
+                                }
                             }
                         }
                         // Anything else is not for us and is dropped.
@@ -1768,6 +1983,10 @@ pub async fn live_until(
     let mut prime_due = false;
     let mut prime_pending: Option<oneshot::Receiver<Result<TurnResult>>> = None;
     let mut speech_snap: Option<Snapshot> = None;
+    // Speculative first steps started during the current utterance (only on
+    // a complete-sounding partial taken as the speaker paused: "Write the
+    // word." mid-sentence is a premature full stop).
+    let mut planned_this_utterance = 0usize;
 
     loop {
         let v = match stash.pop_front() {
@@ -1790,8 +2009,9 @@ pub async fn live_until(
                 });
                 prime_due = prime;
                 prime_pending = None;
+                planned_this_utterance = 0;
             }
-            Voice::Partial(text) => {
+            Voice::Partial(text, pausing) => {
                 emit(AgentEvent::Partial(text.clone()));
                 let Some(snap) = &speech_snap else { continue };
                 let plan = if agent.no_reflex { None } else { wingsuit_core::reflex::plan(&text, snap) };
@@ -1801,6 +2021,27 @@ pub async fn live_until(
                     && let Some(n) = snap.find(r.id)
                 {
                     engine.look(n.rect);
+                }
+                // It sounds like a complete instruction: start the first step now
+                // (buffered until the final transcript confirms these words).
+                if plan.is_none()
+                    && !BUSY.load(std::sync::atomic::Ordering::SeqCst)
+                    && planned_this_utterance < 3
+                    && !text.starts_with('…')
+                    && text.split_whitespace().count() >= 2
+                    && unfinished(&text).is_none()
+                    && pausing
+                    && engine.spec.as_ref().is_none_or(|s| !same_words(&s.text, &text))
+                {
+                    if let Some(rx) = prime_pending.take()
+                        && let Ok(Ok(r)) = rx.await
+                    {
+                        engine.total.add(&r.usage);
+                        engine.fast.record(&r.usage);
+                    }
+                    prime_due = false;
+                    planned_this_utterance += 1;
+                    engine.speculate(&text).await;
                 }
                 // Prime the fast brain with the screen while the user talks.
                 if prime_due && plan.is_none() {
@@ -1815,6 +2056,7 @@ pub async fn live_until(
             Voice::Final { text, speech_end, addressed } => {
                 if !addressed && text.split_whitespace().count() > UNADDRESSED_MAX_WORDS {
                     log!("\n[end+{:>4} ms] ignored (long, no wake phrase: background audio?): \"{}\"", speech_end.elapsed().as_millis(), win::short(&text, 120));
+                    engine.drop_speculation().await;
                     close_follow_up();
                     let _ = next_tx.send(());
                     continue;
@@ -1827,6 +2069,9 @@ pub async fn live_until(
                 {
                     engine.total.add(&r.usage);
                     engine.fast.record(&r.usage);
+                }
+                if text.trim().is_empty() {
+                    engine.drop_speculation().await;
                 }
                 if !text.trim().is_empty()
                     && let Err(e) = engine.command(&text, speech_end, Some((&mut voice_rx, &mut stash))).await
@@ -1847,7 +2092,34 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{XmlLines, is_stop};
+    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, same_words, unfinished};
+
+    #[test]
+    fn a_planned_step_is_used_only_for_the_same_words() {
+        assert!(same_words("Write a short greeting for my friend Marco.", "write a short greeting for my friend marco"));
+        assert!(same_words("Open  Chrome!", "open chrome."));
+        assert!(!same_words("Write a short greeting for my friend.", "Write a short greeting for my friend Marco."));
+        assert!(!same_words("Select the four.", "Select the fourth."));
+    }
+
+    #[test]
+    fn complete_sounding_partials_can_be_planned_ahead() {
+        // What the live loop requires (besides a pause) before planning ahead.
+        assert_eq!(unfinished("Write the word banana in capital letters."), None);
+        assert!(unfinished("Write a short greeting for").is_some());
+        assert!(unfinished("Write the word banana in capital letter").is_some());
+    }
+
+    #[test]
+    fn waits_for_the_rest_of_an_unfinished_sentence() {
+        assert_eq!(unfinished("Select the square above"), Some(HOLD_UNPUNCTUATED));
+        assert_eq!(unfinished("Open Chrome and"), Some(HOLD_CONNECTOR));
+        assert_eq!(unfinished("Select the four, then."), Some(HOLD_CONNECTOR));
+        assert_eq!(unfinished("Move the card to the..."), Some(HOLD_CONNECTOR));
+        assert_eq!(unfinished("Seleziona la casella sopra la."), Some(HOLD_CONNECTOR));
+        assert_eq!(unfinished("Select the square above it."), None);
+        assert_eq!(unfinished("Open Chrome?"), None);
+    }
 
     #[test]
     fn stop_words_interrupt_everything_else_queues() {

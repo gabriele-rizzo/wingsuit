@@ -1318,8 +1318,8 @@ mod voice {
         };
         match e {
             VoiceEvent::SpeechStart { at } => eprintln!("[{}] speech started", rel(*at)),
-            VoiceEvent::Partial { text, at, decode } => {
-                eprintln!("[{}] partial ({} ms decode): {text}", rel(*at), decode.as_millis())
+            VoiceEvent::Partial { text, at, decode, pausing } => {
+                eprintln!("[{}] partial ({} ms decode){}: {text}", rel(*at), decode.as_millis(), if *pausing { ", pausing" } else { "" })
             }
             VoiceEvent::Final { text, at, decode, audio } => eprintln!(
                 "[{}] FINAL ({} ms decode, {:.1} s audio): {text}",
