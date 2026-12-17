@@ -212,6 +212,29 @@ fn same_words(a: &str, b: &str) -> bool {
     n(a) == n(b)
 }
 
+/// The vision brain's first step, started alongside the fast brain's when the
+/// instruction sounds visual: if the fast brain escalates without acting, the
+/// vision reply is already on its way (saves the ~1 s handover).
+struct VisionAhead {
+    rx: mpsc::UnboundedReceiver<String>,
+    done: oneshot::Receiver<Result<TurnResult>>,
+    frame: Frame,
+    started: Instant,
+}
+
+/// The instruction names something the accessibility tree rarely shows: a
+/// colour, a shape, an icon, a grid position, a drag or a slider. (In the
+/// evals, every fast-brain escalation to vision had one of these.)
+fn sounds_visual(text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "square", "squares", "circle", "circles", "triangle", "shape", "shapes", "star", "heart", "arrow", "icon", "icons", "picture", "image",
+        "photo", "logo", "colour", "color", "red", "blue", "green", "yellow", "orange", "purple", "pink", "black", "white", "grey", "gray",
+        "drag", "slider", "grid", "row", "column", "cell", "canvas", "draw", "card", "quadrato", "casella", "cerchio", "icona", "immagine",
+        "rosso", "rossa", "blu", "verde", "giallo", "gialla", "trascina", "riga", "colonna", "griglia",
+    ];
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
+}
+
 /// Speech heard without the wake phrase longer than this is narration (a
 /// video, the TV), not an instruction: dropped without asking the model.
 const UNADDRESSED_MAX_WORDS: usize = 30;
@@ -387,6 +410,8 @@ pub(crate) struct Engine<'a> {
     /// token is late, it gets the same message and whichever answers first
     /// carries on (see [`Engine::first_chunk`]).
     backup: Option<Brain>,
+    /// The vision brain's look-ahead for this command, if started.
+    vision_ahead: Option<VisionAhead>,
     /// The losing turn of a raced step, to count its tokens.
     backup_loser: Option<oneshot::Receiver<Result<TurnResult>>>,
     /// Someone can answer confirmations and questions (false in the eval:
@@ -427,7 +452,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_loser: None, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_loser: None, vision_ahead: None, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -598,6 +623,66 @@ impl<'a> Engine<'a> {
             crate::config::FieldTextMode::Focused => false,
             crate::config::FieldTextMode::Auto => wingsuit_core::ui::task_reads_text(text),
         }
+    }
+
+    /// Where the last action in this conversation landed, in `f`'s pixels.
+    fn anchor_note(&self, f: &Frame) -> Option<String> {
+        let (sx, sy) = self.last_point.get()?;
+        let (sw, sh) = ((f.screen.right - f.screen.left).max(1) as f32, (f.screen.bottom - f.screen.top).max(1) as f32);
+        let (x, y) = ((sx - f.screen.left) as f32 * f.width as f32 / sw, (sy - f.screen.top) as f32 * f.height as f32 / sh);
+        ((0.0..f.width as f32).contains(&x) && (0.0..f.height as f32).contains(&y)).then(|| {
+            format!(
+                "\nThe last thing you acted on in this conversation is at ({x:.0}, {y:.0}) in this screenshot: that's what \"it\", \"there\" or \"above/below/next to it\" refer to. y grows downwards (above = smaller y)."
+            )
+        })
+    }
+
+    /// Start the vision brain on the instruction alongside the fast brain's
+    /// first step (see [`VisionAhead`]). Same first message as a handover
+    /// without a quicker assistant's notes.
+    async fn start_vision_ahead(&mut self, text: &str, snap: &Snapshot, open_windows: &[(String, crate::platform::Window)], app: &str, read_all: bool, t0: Instant) {
+        if self.vision.is_none() || self.agent.dry_run {
+            return;
+        }
+        let Ok(f) = vision::capture(snap.root.rect) else { return };
+        let keep_session = self.last_command_end.is_some_and(|t| t.elapsed() < FOLLOW_UP) && !self.recent.is_empty();
+        // (intro() hands the fast brain a note once; keep it for the fast brain.)
+        let discarded = self.spec_discarded;
+        let mut m = self.intro(text, snap, open_windows, app);
+        self.spec_discarded = discarded;
+        let recent = (!self.recent.is_empty()).then(|| self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n"));
+        let anchor = self.anchor_note(&f);
+        let v = self.vision.as_mut().expect("vision");
+        v.maybe_rotate(!keep_session).await;
+        if v.last_turn.is_none()
+            && let Some(recent) = recent
+        {
+            m.push_str(&format!("Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{recent}\n"));
+        }
+        let opts = RenderOptions { field_text: if read_all { wingsuit_core::FieldText::All } else { wingsuit_core::FieldText::Focused }, ..Default::default() };
+        v.fields = (Vec::new(), read_all);
+        v.screen = Some(snap.clone());
+        m.push_str(&format!("Current snapshot:\n{}", snap.render(opts)));
+        m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
+        if let Some(a) = anchor {
+            m.push_str(&a);
+        }
+        let (rx, done) = v.send(m, Some(f.png.clone()));
+        log!("[end+{:>4} ms]   it sounds visual: the vision brain starts too, in case the fast one hands over", Instant::now().saturating_duration_since(t0).as_millis());
+        self.vision_ahead = Some(VisionAhead { rx, done, frame: f, started: Instant::now() });
+    }
+
+    /// Stop an unused vision look-ahead and start that brain over (its history
+    /// has a turn that never happened).
+    async fn drop_vision_ahead(&mut self) {
+        let Some(a) = self.vision_ahead.take() else { return };
+        let Some(v) = self.vision.as_mut() else { return };
+        v.interrupter.interrupt().await;
+        if let Ok(Ok(r)) = a.done.await {
+            self.total.add(&r.usage);
+            v.record(&r.usage);
+        }
+        v.maybe_rotate(true).await;
     }
 
     /// Count the tokens of a raced step's losing turn once it has stopped.
@@ -772,6 +857,7 @@ impl<'a> Engine<'a> {
         let r = self.command_inner(text, t0, voice).await;
         // Planned ahead but not used (a reflex did it, or it didn't match).
         self.drop_speculation().await;
+        self.drop_vision_ahead().await;
         self.count_backup_loser();
         self.last_command_end = Some(Instant::now());
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1036,6 +1122,22 @@ impl<'a> Engine<'a> {
             } else {
                 None
             };
+            // The vision brain may already be on it (started with the fast one):
+            // usable if the fast brain handed over without doing anything.
+            let ahead = if smart && !heavy && vision_steps == 0 && !restart {
+                match self.vision_ahead.take() {
+                    Some(a) if first_action.is_none() => Some(a),
+                    Some(a) => {
+                        self.vision_ahead = Some(a);
+                        self.drop_vision_ahead().await;
+                        None
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let planned = planned.map(Ok).or(ahead.map(Err));
             // Within a conversation the smart/vision brain keeps its session: it
             // remembers what it just did and saw ("now the one above it").
             let keep_session = self.last_command_end.is_some_and(|t| t.elapsed() < FOLLOW_UP) && !self.recent.is_empty();
@@ -1105,16 +1207,8 @@ impl<'a> Engine<'a> {
                             m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
                             // A fresh session doesn't know where "it" is: say where
                             // the last action landed, in this screenshot's pixels.
-                            if first_for_brain
-                                && let Some((sx, sy)) = self.last_point.get()
-                            {
-                                let (sw, sh) = ((f.screen.right - f.screen.left).max(1) as f32, (f.screen.bottom - f.screen.top).max(1) as f32);
-                                let (x, y) = ((sx - f.screen.left) as f32 * f.width as f32 / sw, (sy - f.screen.top) as f32 * f.height as f32 / sh);
-                                if (0.0..f.width as f32).contains(&x) && (0.0..f.height as f32).contains(&y) {
-                                    m.push_str(&format!(
-                                        "\nThe last thing you acted on in this conversation is at ({x:.0}, {y:.0}) in this screenshot: that's what \"it\", \"there\" or \"above/below/next to it\" refer to. y grows downwards (above = smaller y)."
-                                    ));
-                                }
+                            if first_for_brain && let Some(note) = self.anchor_note(&f) {
+                                m.push_str(&note);
                             }
                             frame = Some(f);
                             last_frame = frame.clone();
@@ -1141,9 +1235,15 @@ impl<'a> Engine<'a> {
             // first message (the backup has no history).
             let race = (!smart && planned.is_none() && fresh_session && self.backup.is_some()).then(|| message.clone());
             let (rx, done_rx) = match planned {
-                Some(p) => {
+                Some(Ok(p)) => {
                     log!("[end+{:>4} ms]   using the first step planned ahead (started {} ms ago, before you finished)", ms(Instant::now()), p.started.elapsed().as_millis());
                     (p.rx, p.done)
+                }
+                Some(Err(a)) => {
+                    log!("[end+{:>4} ms]   the vision brain is already on it (started {} ms ago)", ms(Instant::now()), a.started.elapsed().as_millis());
+                    frame = Some(a.frame.clone());
+                    last_frame = Some(a.frame);
+                    (a.rx, a.done)
                 }
                 None => self.brain(smart, heavy).send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone())),
             };
@@ -1156,6 +1256,9 @@ impl<'a> Engine<'a> {
                 }
             } else {
                 fast_steps += 1;
+            }
+            if !smart && fast_steps == 1 && sounds_visual(text) {
+                self.start_vision_ahead(text, &snap.snapshot, &open_windows, &app, read_all, t0).await;
             }
             let (mut rx, done_rx, mut prefetched) = match race {
                 Some(m) => self.first_chunk(rx, done_rx, m, t0).await,
