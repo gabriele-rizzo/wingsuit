@@ -22,6 +22,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -321,7 +322,7 @@ const UNADDRESSED_MAX_WORDS: usize = 30;
 const UNADDRESSED_REFLEX_WORDS: usize = 6;
 
 enum Req {
-    Turn { text: String, image: Option<Vec<u8>>, chunks: mpsc::UnboundedSender<String>, done: oneshot::Sender<Result<TurnResult>> },
+    Turn { text: String, image: Option<Arc<[u8]>>, chunks: mpsc::UnboundedSender<String>, done: oneshot::Sender<Result<TurnResult>> },
     Rotate(oneshot::Sender<()>),
     ThinkingCap(Option<u64>),
 }
@@ -423,7 +424,7 @@ impl Brain {
         self.context > self.budget
     }
 
-    fn send(&self, text: String, image: Option<Vec<u8>>) -> (mpsc::UnboundedReceiver<String>, oneshot::Receiver<Result<TurnResult>>) {
+    fn send(&self, text: String, image: Option<Arc<[u8]>>) -> (mpsc::UnboundedReceiver<String>, oneshot::Receiver<Result<TurnResult>>) {
         let (chunks, rx) = mpsc::unbounded_channel();
         let (done, done_rx) = oneshot::channel();
         let _ = self.tx.send(Req::Turn { text, image, chunks, done });
@@ -1287,7 +1288,7 @@ impl<'a> Engine<'a> {
             let mut send_image = false;
             // A close-up sent instead of the screenshot (frame stays the last
             // screenshot: pixel actions use its coordinates).
-            let mut zoom_png: Option<Vec<u8>> = None;
+            let mut zoom_png: Option<Arc<[u8]>> = None;
             // The fast brain's first step may already be under way: started on
             // the live transcript before the user finished (same words) .
             let planned = if !smart && fast_steps == 0 {
@@ -1372,7 +1373,7 @@ impl<'a> Engine<'a> {
                                 vision::ZOOM_GRID_STEP
                             ));
                             frame = Some(lf);
-                            zoom_png = Some(png);
+                            zoom_png = Some(png.into());
                             send_image = true;
                         }
                         Err(e) => m.push_str(&format!("\n(No close-up: {e:#})")),
@@ -1385,7 +1386,7 @@ impl<'a> Engine<'a> {
                             screen_unchanged = false;
                             if let Some(prev) = last_frame.as_ref().filter(|_| !last_points.is_empty()) {
                                 let scale = f.width as f32 / (f.screen.right - f.screen.left).max(1) as f32;
-                                if let Some(n) = crate::framediff::changed_pixels(&prev.png, &f.png, &last_points, CURSOR_RADIUS * scale)
+                                if let Some(n) = crate::framediff::changed_pixels(prev, &f, &last_points, CURSOR_RADIUS * scale)
                                     && n < crate::framediff::UNCHANGED_BELOW
                                 {
                                     screen_unchanged = true;
