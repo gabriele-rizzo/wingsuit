@@ -19,6 +19,10 @@ const HINTS: &[&str] = &["Wingsuit", "Hey Wingsuit"];
 const FINAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Last ~0.4 s before speech was detected, so the first syllable isn't lost.
 const PREROLL: usize = (SAMPLE_RATE as usize) * 2 / 5;
+/// Loudest sample (-40 dBFS) below which a turn held no speech: the
+/// recognizer makes up words for near-silence ("No" from a silent
+/// push-to-talk turn), so it isn't asked.
+const QUIET_PEAK: f32 = 0.01;
 
 pub struct Pipeline {
     config: PipelineConfig,
@@ -28,6 +32,8 @@ pub struct Pipeline {
     preroll: VecDeque<f32>,
     /// Samples in the current utterance.
     heard: usize,
+    /// Its loudest sample.
+    peak: f32,
     last_partial: Instant,
 }
 
@@ -39,7 +45,7 @@ impl Pipeline {
         // Warm up (the first request loads the on-device model) and fail now,
         // not on every utterance, if recognition can't work.
         recognizer.check()?;
-        Ok(Self { config, recognizer, vad, session: None, preroll: VecDeque::with_capacity(PREROLL), heard: 0, last_partial: Instant::now() })
+        Ok(Self { config, recognizer, vad, session: None, preroll: VecDeque::with_capacity(PREROLL), heard: 0, peak: 0.0, last_partial: Instant::now() })
     }
 
     /// The recognizer's language, e.g. "en-US".
@@ -137,6 +143,7 @@ impl Pipeline {
     fn begin(&mut self, events: &mut Vec<VoiceEvent>) {
         self.session = Some(self.recognizer.start());
         self.heard = 0;
+        self.peak = 0.0;
         self.last_partial = Instant::now();
         events.push(VoiceEvent::SpeechStart { at: Instant::now() });
     }
@@ -145,6 +152,7 @@ impl Pipeline {
         if let Some(s) = &self.session {
             s.feed(samples);
             self.heard += samples.len();
+            self.peak = samples.iter().fold(self.peak, |m, s| m.max(s.abs()));
         }
     }
 
@@ -155,10 +163,16 @@ impl Pipeline {
         let audio = Duration::from_secs_f32(self.heard as f32 / SAMPLE_RATE as f32);
         self.heard = 0;
         let t = Instant::now();
-        let text = session.finish(FINAL_TIMEOUT).unwrap_or_else(|e| {
-            eprintln!("{e}");
+        let text = if self.peak < QUIET_PEAK {
+            // Dropping the session cancels it.
+            drop(session);
             String::new()
-        });
+        } else {
+            session.finish(FINAL_TIMEOUT).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                String::new()
+            })
+        };
         Some(VoiceEvent::Final { text, at: Instant::now(), decode: t.elapsed(), audio, speech_end })
     }
 }
