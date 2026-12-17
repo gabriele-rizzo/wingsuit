@@ -1,9 +1,9 @@
 //! The tray icon (macOS: menu-bar item) and its menu.
 //!
-//! The icon shows what Wingsuit is doing: a dot when idle, the glow's
-//! iridescent halftone coming in from the icon's edges while it listens
-//! (livelier while it works), a hollow ring when paused, amber when something
-//! is wrong. The dot is drawn in "difference" colour against the taskbar
+//! The icon shows what Wingsuit is doing: the logo when idle, the glow's
+//! iridescent halftone hugging it while it listens (livelier while it
+//! works), its outline when paused, amber when something is wrong. The
+//! logo is drawn in "difference" colour against the taskbar
 //! (sampled from the screen) or menu bar (its appearance), so it reads on
 //! dark, light and accent-coloured bars; on macOS the idle and paused icons
 //! are template images, tinted by the system. Left click opens the window;
@@ -93,29 +93,84 @@ fn over(rgba: &mut [u8], i: usize, c: (f32, f32, f32), a: f32) {
     rgba[i + 3] = (oa * 255.0).round() as u8;
 }
 
+/// The icon's size in pixels (macOS shows it at 16-18 pt: this is the 2x).
+const N: usize = 32;
+/// Halftone cell size, in pixels.
+const CELL: f32 = 2.4;
+const CELLS: usize = (N as f32 / CELL) as usize + 1;
+
+/// The logo, rasterized once: big (idle, paused, error) and smaller with
+/// room for the halftone halo (listening, working), plus each halo cell's
+/// distance from the small logo's outside.
+struct Marks {
+    big: Vec<f32>,
+    /// Paused: the big logo's outline.
+    outline: Vec<f32>,
+    small: Vec<f32>,
+    halo: Vec<f32>,
+}
+
+/// Logo heights in pixels: alone, and inside the halo.
+const BIG: f32 = 25.0;
+const SMALL: f32 = 19.0;
+
+fn marks() -> &'static Marks {
+    static MARKS: std::sync::OnceLock<Marks> = std::sync::OnceLock::new();
+    MARKS.get_or_init(|| {
+        let c = N as f32 / 2.0;
+        let big = crate::logo::coverage(N, N, c, c, BIG);
+        let small = crate::logo::coverage(N, N, c, c, SMALL);
+        // Distance from (x, y) to the nearest pixel of `inside` (centres).
+        let near = |x: f32, y: f32, inside: &dyn Fn(usize) -> bool| {
+            (0..N * N).filter(|&i| inside(i)).map(|i| ((x - (i % N) as f32 - 0.5).powi(2) + (y - (i / N) as f32 - 0.5).powi(2)).sqrt()).fold(f32::MAX, f32::min)
+        };
+        // Outline: the logo's pixels that are near its outside.
+        let outline = (0..N * N)
+            .map(|i| {
+                let (x, y) = ((i % N) as f32 + 0.5, (i / N) as f32 + 0.5);
+                let d = near(x, y, &|j| big[j] < 0.5);
+                big[i] * (2.3 - d).clamp(0.0, 1.0)
+            })
+            .collect();
+        // The halo keeps out of the notch under the kite top: distances are
+        // to the small logo with each row filled between its ends.
+        let mut filled = vec![false; N * N];
+        for y in 0..N {
+            let row = &small[y * N..(y + 1) * N];
+            if let (Some(l), Some(r)) = (row.iter().position(|&a| a >= 0.5), row.iter().rposition(|&a| a >= 0.5)) {
+                filled[y * N + l..=y * N + r].fill(true);
+            }
+        }
+        let halo = (0..CELLS * CELLS)
+            .map(|i| {
+                let (x, y) = (((i % CELLS) as f32 + 0.5) * CELL, ((i / CELLS) as f32 + 0.5) * CELL);
+                near(x, y, &|j| filled[j])
+            })
+            .collect();
+        Marks { big, outline, small, halo }
+    })
+}
+
 /// The icon for `state` at time `t`, against a taskbar of colour `bg`.
 pub fn render(state: TrayState, t: f32, bg: (u8, u8, u8)) -> Vec<u8> {
-    const N: usize = 32;
+    let marks = marks();
     let mut rgba = vec![0u8; N * N * 4];
     let c = N as f32 / 2.0;
     // Difference: white minus the taskbar.
     let diff = (255.0 - bg.0 as f32, 255.0 - bg.1 as f32, 255.0 - bg.2 as f32);
-    // Halftone ring from the edges (listening, working).
+    // Halftone halo hugging the logo's shape (listening, working).
     if matches!(state, TrayState::Listening | TrayState::Working) {
         let working = state == TrayState::Working;
-        let cell = 2.4f32;
-        let cells = (N as f32 / cell).ceil() as i32;
-        for gy in 0..cells {
-            for gx in 0..cells {
-                let (px, py) = ((gx as f32 + 0.5) * cell, (gy as f32 + 0.5) * cell);
-                let (dx, dy) = (px - c, py - c);
-                let d = (dx * dx + dy * dy).sqrt();
-                if !(10.0..=14.0).contains(&d) {
+        for gy in 0..CELLS {
+            for gx in 0..CELLS {
+                let d = marks.halo[gy * CELLS + gx];
+                if !(1.4..=6.5).contains(&d) {
                     continue;
                 }
-                let angle = dy.atan2(dx) / std::f32::consts::TAU;
-                // A tight halo just outside the dot.
-                let halo = (-((d - 11.3) / 1.4).powi(2)).exp();
+                let (px, py) = ((gx as f32 + 0.5) * CELL, (gy as f32 + 0.5) * CELL);
+                let angle = (py - c).atan2(px - c) / std::f32::consts::TAU;
+                // A tight halo just outside the logo.
+                let halo = (-((d - 3.4) / 1.6).powi(2)).exp();
                 let speed = if working { 1.6 } else { 0.5 };
                 let wave = 0.6 + 0.4 * ((angle * 3.0 - t * speed) * std::f32::consts::TAU).sin();
                 let i = (halo * wave * if working { 1.0 } else { 0.85 }).min(1.0);
@@ -137,27 +192,18 @@ pub fn render(state: TrayState, t: f32, bg: (u8, u8, u8)) -> Vec<u8> {
             }
         }
     }
-    // The centre dot.
-    let (col, r, ring) = match state {
-        TrayState::Error => ((251.0, 191.0, 36.0), 9.0, false),
-        TrayState::Paused => (diff, 8.5, true),
-        TrayState::Listening | TrayState::Working => (diff, 8.5, false),
-        TrayState::Idle => (diff, 9.0, false),
+    // The logo.
+    let (col, mark) = match state {
+        TrayState::Error => ((251.0, 191.0, 36.0), &marks.big),
+        TrayState::Paused => (diff, &marks.outline),
+        TrayState::Listening | TrayState::Working => (diff, &marks.small),
+        TrayState::Idle => (diff, &marks.big),
     };
-    for y in 0..N {
-        for x in 0..N {
-            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
-            let mut a = (r - d + 0.5).clamp(0.0, 1.0);
-            if ring {
-                a *= (d - (r - 2.0) + 0.5).clamp(0.0, 1.0);
-                a *= 0.8;
-            }
-            over(&mut rgba, (y * N + x) * 4, col, a);
-        }
+    for (i, a) in mark.iter().enumerate() {
+        over(&mut rgba, i * 4, col, *a);
     }
     rgba
 }
-
 /// Drawn as a template image: the system tints it (macOS idle and paused).
 fn template(state: TrayState) -> bool {
     platform::TEMPLATE_ICONS && matches!(state, TrayState::Idle | TrayState::Paused)
@@ -167,7 +213,7 @@ fn template(state: TrayState) -> bool {
 fn icon(state: TrayState, t: f32, bar: (u8, u8, u8)) -> Result<Icon> {
     // A template's colour doesn't matter, only its alpha: draw it black.
     let bg = if template(state) { (255, 255, 255) } else { bar };
-    Ok(Icon::from_rgba(render(state, t, bg), 32, 32)?)
+    Ok(Icon::from_rgba(render(state, t, bg), N as u32, N as u32)?)
 }
 
 /// Show `icon` on the tray, as a template image where that applies.
@@ -312,61 +358,82 @@ mod tests {
     use super::*;
 
     /// Development: `WINGSUIT_ICON_DIR=... cargo test -p wingsuit-app dump_icons -- --ignored`
-    /// writes every state on a dark and a light taskbar as one BMP strip (8x).
+    /// writes every state on a dark and a light menu bar (44 px: a 22 pt bar
+    /// at 2x) as `tray-<state>-<bar>.png`, and all of them in one strip at
+    /// 6x as `tray-strip-6x.png`.
     #[test]
     #[ignore]
     fn dump_icons() {
         let dir = std::path::PathBuf::from(std::env::var("WINGSUIT_ICON_DIR").expect("WINGSUIT_ICON_DIR"));
         let states = [TrayState::Idle, TrayState::Listening, TrayState::Working, TrayState::Paused, TrayState::Error];
-        let (z, n) = (8usize, 32usize);
-        let (w, h) = (states.len() * n * z, 2 * n * z);
-        let mut px = vec![0u8; w * h * 3];
-        for (row, bg) in [(0usize, (32u8, 32u8, 36u8)), (1, (238, 238, 240))] {
-            for (col, s) in states.iter().enumerate() {
-                let icon = render(*s, 0.4, bg);
-                for y in 0..n * z {
-                    for x in 0..n * z {
-                        let i = ((y / z) * n + x / z) * 4;
-                        let a = icon[i + 3] as f32 / 255.0;
-                        let mix = |c: u8, b: u8| (c as f32 * a + b as f32 * (1.0 - a)) as u8;
-                        let (ox, oy) = (col * n * z + x, row * n * z + y);
-                        let o = ((h - 1 - oy) * w + ox) * 3;
-                        px[o] = mix(icon[i + 2], bg.2);
-                        px[o + 1] = mix(icon[i + 1], bg.1);
-                        px[o + 2] = mix(icon[i], bg.0);
+        let bars = [("dark", (40u8, 40u8, 44u8)), ("light", (236, 236, 238))];
+        let write = |name: &str, w: usize, h: usize, rgb: &[u8]| {
+            let file = std::fs::File::create(dir.join(name)).unwrap();
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgb);
+            enc.write_header().unwrap().write_image_data(rgb).unwrap();
+        };
+        // One state on one bar, `z` times bigger.
+        let tile = |s: TrayState, bg: (u8, u8, u8), z: usize| {
+            let (w, h) = (44 * z, 44 * z);
+            let icon = render(s, 0.4, bg);
+            let mut px = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let (ix, iy) = ((x / z) as i32 - 6, (y / z) as i32 - 6);
+                    let a = if (0..N as i32).contains(&ix) && (0..N as i32).contains(&iy) { (iy as usize * N + ix as usize) * 4 } else { usize::MAX };
+                    for (k, b) in [bg.0, bg.1, bg.2].into_iter().enumerate() {
+                        px[(y * w + x) * 3 + k] = if a == usize::MAX {
+                            b
+                        } else {
+                            let al = icon[a + 3] as f32 / 255.0;
+                            (icon[a + k] as f32 * al + b as f32 * (1.0 - al)).round() as u8
+                        };
                     }
                 }
             }
+            px
+        };
+        let z = 6;
+        let (tw, th) = (44 * z, 44 * z);
+        let (w, h) = (states.len() * tw, bars.len() * th);
+        let mut strip = vec![0u8; w * h * 3];
+        for (row, (bar, bg)) in bars.iter().enumerate() {
+            for (col, s) in states.iter().enumerate() {
+                write(&format!("tray-{}-{bar}.png", format!("{s:?}").to_lowercase()), 44, 44, &tile(*s, *bg, 1));
+                let big = tile(*s, *bg, z);
+                for y in 0..th {
+                    let o = ((row * th + y) * w + col * tw) * 3;
+                    strip[o..o + tw * 3].copy_from_slice(&big[y * tw * 3..(y + 1) * tw * 3]);
+                }
+            }
         }
-        let mut f = Vec::new();
-        let size = 54 + px.len() as u32;
-        f.extend_from_slice(b"BM");
-        f.extend_from_slice(&size.to_le_bytes());
-        f.extend_from_slice(&[0; 4]);
-        f.extend_from_slice(&54u32.to_le_bytes());
-        f.extend_from_slice(&40u32.to_le_bytes());
-        f.extend_from_slice(&(w as i32).to_le_bytes());
-        f.extend_from_slice(&(h as i32).to_le_bytes());
-        f.extend_from_slice(&1u16.to_le_bytes());
-        f.extend_from_slice(&24u16.to_le_bytes());
-        f.extend_from_slice(&[0; 24]);
-        f.extend_from_slice(&px);
-        std::fs::write(dir.join("tray-icons.bmp"), f).unwrap();
+        write("tray-strip-6x.png", w, h, &strip);
     }
-
     #[test]
-    fn the_dot_is_the_difference_from_the_taskbar() {
-        // Centre pixel: white on a black taskbar, black on a white one.
-        let at = |_: &[u8]| (16 * 32 + 16) * 4;
+    fn the_logo_is_the_difference_from_the_taskbar() {
+        // A pixel in the kite top's middle: white on a black taskbar, black
+        // on a white one.
+        let at = (12 * 32 + 16) * 4;
         let dark = render(TrayState::Idle, 0.0, (0, 0, 0));
-        assert_eq!(&dark[at(&dark)..at(&dark) + 4], &[255, 255, 255, 255]);
+        assert_eq!(&dark[at..at + 4], &[255, 255, 255, 255]);
         let light = render(TrayState::Idle, 0.0, (255, 255, 255));
-        assert_eq!(&light[at(&light)..at(&light) + 4], &[0, 0, 0, 255]);
-        // Paused is a ring: its centre is empty.
+        assert_eq!(&light[at..at + 4], &[0, 0, 0, 255]);
+        // Paused is the logo's outline: the kite top's middle is empty, its
+        // edge is drawn.
         let paused = render(TrayState::Paused, 0.0, (0, 0, 0));
-        assert_eq!(paused[at(&paused) + 3], 0);
-        // Listening has coloured dots near the edge.
+        assert_eq!(paused[at + 3], 0);
+        assert!(paused.chunks(4).filter(|p| p[3] > 128).count() > 60);
+        // Listening has coloured dots around the logo, none in the notch
+        // under its kite top.
         let l = render(TrayState::Listening, 0.0, (0, 0, 0));
-        assert!(l.chunks(4).enumerate().any(|(i, p)| p[3] > 0 && { let (x, y) = (i % 32, i / 32); (x as i32 - 16).abs() > 10 || (y as i32 - 16).abs() > 10 }));
+        let coloured = |p: &[u8]| p[3] > 0 && !(p[0] == p[1] && p[1] == p[2]);
+        assert!(l.chunks(4).enumerate().any(|(i, p)| coloured(p) && { let (x, y) = (i % 32, i / 32); (x as i32 - 16).abs() > 10 || (y as i32 - 16).abs() > 10 }));
+        for y in 17..23 {
+            for x in 14..18 {
+                let p = &l[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
+                assert!(!coloured(p), "({x}, {y}) {p:?}");
+            }
+        }
     }
 }
