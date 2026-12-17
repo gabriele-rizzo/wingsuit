@@ -11,6 +11,11 @@
 //! The history grows, so the session is rotated (restarted fresh, using a
 //! pre-started spare process) once it passes a token budget.
 //!
+//! Spares are lazy: an idle `claude` process holds ~355 MB, so a session
+//! whose process hasn't been sent anything yet keeps no spare. The spare is
+//! started when the first message goes out (while the model is replying) and
+//! a rotation takes it without starting another one.
+//!
 //! Same rules as ClaudeAgent: the user's own unmodified `claude`, signed in
 //! through Anthropic's flow; Wingsuit never touches credentials.
 
@@ -28,6 +33,8 @@ use crate::{Usage, extract_text, update_usage};
 
 struct Proc {
     child: Child,
+    /// A message has been written to it (it has a conversation now).
+    used: bool,
     stdin: Arc<Mutex<ChildStdin>>,
     lines: Lines<BufReader<ChildStdout>>,
 }
@@ -79,8 +86,8 @@ impl ClaudeSession {
         let system = system.into();
         let proc = spawn(&binary, &model, &system, effort.as_deref())?;
         let interrupter = Interrupter { stdin: Arc::new(Mutex::new(proc.stdin.clone())) };
-        let spare = spawn(&binary, &model, &system, effort.as_deref()).ok();
-        Ok(Self { binary, model, system, effort, proc, spare, interrupter, context_tokens: 0, budget: 16_000, turns: 0, last_cumulative_cost: 0.0, last_turn: std::time::Instant::now(), thinking_cap: None })
+        // No spare yet: the process is fresh (see the module docs).
+        Ok(Self { binary, model, system, effort, proc, spare: None, interrupter, context_tokens: 0, budget: 16_000, turns: 0, last_cumulative_cost: 0.0, last_turn: std::time::Instant::now(), thinking_cap: None })
     }
 
     pub fn model(&self) -> &str {
@@ -100,15 +107,18 @@ impl ClaudeSession {
     }
 
     /// Start over with a fresh conversation (instantly, using the spare).
+    /// No new spare is started: the new process is fresh until its first turn.
     pub async fn rotate(&mut self) -> Result<()> {
-        let next = match self.spare.take() {
-            Some(p) => p,
-            None => spawn(&self.binary, &self.model, &self.system, self.effort.as_deref())?,
+        let next = match rotate_plan(self.proc.used, self.spare.is_some()) {
+            Rotate::Keep => None,
+            Rotate::TakeSpare => self.spare.take(),
+            Rotate::Spawn => Some(spawn(&self.binary, &self.model, &self.system, self.effort.as_deref())?),
         };
-        let mut old = std::mem::replace(&mut self.proc, next);
-        *self.interrupter.stdin.lock().await = self.proc.stdin.clone();
-        let _ = old.child.start_kill();
-        self.spare = spawn(&self.binary, &self.model, &self.system, self.effort.as_deref()).ok();
+        if let Some(next) = next {
+            let mut old = std::mem::replace(&mut self.proc, next);
+            *self.interrupter.stdin.lock().await = self.proc.stdin.clone();
+            let _ = old.child.start_kill();
+        }
         self.context_tokens = 0;
         self.turns = 0;
         self.last_cumulative_cost = 0.0;
@@ -137,8 +147,14 @@ impl ClaudeSession {
                 None => json!(user),
             };
             let msg = json!({ "type": "user", "message": { "role": "user", "content": content } });
+            self.proc.used = true;
             s.write_all(format!("{msg}\n").as_bytes()).await.context("writing to claude")?;
             s.flush().await?;
+        }
+        // The process has a conversation now, so the next rotation needs a
+        // spare; starting it here overlaps the model's reply.
+        if self.spare.is_none() {
+            self.spare = spawn(&self.binary, &self.model, &self.system, self.effort.as_deref()).ok();
         }
         let mut usage = Usage::default();
         let mut overthought = false;
@@ -201,6 +217,23 @@ pub struct TurnResult {
     pub overthought: bool,
 }
 
+/// What [`ClaudeSession::rotate`] does with the current process.
+#[derive(Debug, PartialEq, Eq)]
+enum Rotate {
+    /// Nothing was sent to it yet: it already is a fresh conversation.
+    Keep,
+    TakeSpare,
+    Spawn,
+}
+
+fn rotate_plan(used: bool, has_spare: bool) -> Rotate {
+    match (used, has_spare) {
+        (false, _) => Rotate::Keep,
+        (true, true) => Rotate::TakeSpare,
+        (true, false) => Rotate::Spawn,
+    }
+}
+
 fn interrupt_message() -> Value {
     json!({ "type": "control_request", "request_id": "wingsuit-interrupt", "request": { "subtype": "interrupt" } })
 }
@@ -235,5 +268,18 @@ fn spawn(binary: &PathBuf, model: &str, system: &str, effort: Option<&str>) -> R
         .with_context(|| format!("starting {} (is Claude Code installed and on PATH?)", binary.display()))?;
     let stdin = Arc::new(Mutex::new(child.stdin.take().context("claude stdin")?));
     let lines = BufReader::new(child.stdout.take().context("claude stdout")?).lines();
-    Ok(Proc { child, stdin, lines })
+    Ok(Proc { child, used: false, stdin, lines })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotate_keeps_a_fresh_process_and_prefers_the_spare() {
+        assert_eq!(rotate_plan(false, false), Rotate::Keep);
+        assert_eq!(rotate_plan(false, true), Rotate::Keep);
+        assert_eq!(rotate_plan(true, true), Rotate::TakeSpare);
+        assert_eq!(rotate_plan(true, false), Rotate::Spawn);
+    }
 }
