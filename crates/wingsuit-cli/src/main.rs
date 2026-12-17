@@ -354,7 +354,7 @@ enum EvalMemory {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum ProviderKind {
-    /// Your installed Claude Code, signed in with your Claude subscription.
+    /// Claude Agent: your installed claude command, signed in with your Claude subscription.
     ClaudeAgent,
     /// Anthropic API key (ANTHROPIC_API_KEY).
     Anthropic,
