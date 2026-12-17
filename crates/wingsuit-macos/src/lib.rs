@@ -798,7 +798,7 @@ impl Walk<'_> {
 
 /// Unlabeled text inputs (TextEdit's document) get a readable name, so the
 /// model doesn't call them by their role ("Edit"), which is also a menu.
-fn input_name(role: &str, subrole: &str) -> &'static str {
+pub(crate) fn input_name(role: &str, subrole: &str) -> &'static str {
     match (role, subrole) {
         ("AXTextArea", _) => "Text area",
         (_, "AXSearchField") => "Search field",
@@ -809,7 +809,7 @@ fn input_name(role: &str, subrole: &str) -> &'static str {
 }
 
 /// Names for the unlabeled title-bar buttons.
-fn window_button(subrole: &str) -> &'static str {
+pub(crate) fn window_button(subrole: &str) -> &'static str {
     match subrole {
         "AXCloseButton" => "Close",
         "AXMinimizeButton" => "Minimize",
@@ -835,7 +835,7 @@ fn intersects(a: &Rect, b: &Rect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
-fn first_non_empty(options: &[&str]) -> String {
+pub(crate) fn first_non_empty(options: &[&str]) -> String {
     options.iter().map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("").to_string()
 }
 
@@ -854,7 +854,7 @@ fn collect_buttons(el: &AxElement, depth: usize, out: &mut Vec<AxElement>) {
     }
 }
 
-fn role_name(role: &str, subrole: &str) -> &'static str {
+pub(crate) fn role_name(role: &str, subrole: &str) -> &'static str {
     match (role, subrole) {
         ("AXRadioButton", "AXTabButton") => "TabItem",
         ("AXRow", "AXOutlineRow") => "TreeItem",
