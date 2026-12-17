@@ -274,6 +274,91 @@ impl Backend {
         self.top_level_windows().unwrap_or_default().into_iter().map(|(t, _)| t).collect()
     }
 
+    /// The same number for the same window across reads (to tell which
+    /// windows are new since some earlier moment).
+    pub fn window_key(&self, w: &Window) -> u64 {
+        (w.pid as u64) << 32 ^ w.el.hash()
+    }
+
+    /// Close a window, discarding unsaved changes: the eval's cleanup of the
+    /// test documents it made. Saves nothing.
+    pub fn close_window(&self, w: &Window) -> Result<()> {
+        let button = w.el.attr("AXCloseButton").and_then(Value::element).ok_or_else(|| anyhow!("no close button"))?;
+        button.perform("AXPress")?;
+        let gone = || w.el.string("AXRole").is_none();
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut answered = false;
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            if gone() {
+                return Ok(());
+            }
+            if !answered && Self::sheet(w).is_some() {
+                if !self.confirm_close(w) {
+                    bail!("it asked something on close; left open");
+                }
+                answered = true;
+            }
+        }
+        if gone() { Ok(()) } else { bail!("it didn't close") }
+    }
+
+    /// Answer the prompt closing a window or tab put up, discarding what it
+    /// would keep: a save sheet's "Delete"/"Don't Save" (by identifier, so
+    /// it doesn't depend on the system language), or the default button of
+    /// a two-button alert ("Close this page? You entered text", "Close 12
+    /// tabs?"). Anything else is cancelled. Returns whether it confirmed.
+    pub fn confirm_close(&self, w: &Window) -> bool {
+        let Some(sheet) = Self::sheet(w) else { return false };
+        let mut buttons = Vec::new();
+        collect_buttons(&sheet, 0, &mut buttons);
+        let button = |a: &str| sheet.attr(a).and_then(Value::element);
+        let confirm = buttons.iter().find(|b| b.string("AXIdentifier").as_deref() == Some("DontSaveButton")).cloned().or_else(|| {
+            let (default, cancel) = (button("AXDefaultButton")?, button("AXCancelButton")?);
+            (buttons.len() == 2 && default.hash() != cancel.hash()).then_some(default)
+        });
+        if let Some(b) = confirm {
+            return b.perform("AXPress").is_ok();
+        }
+        if let Some(c) = button("AXCancelButton") {
+            let _ = c.perform("AXPress");
+        }
+        false
+    }
+
+    fn sheet(w: &Window) -> Option<AxElement> {
+        w.el.children("AXChildren").into_iter().find(|c| c.string("AXRole").as_deref() == Some("AXSheet"))
+    }
+
+    /// Whether the process started at or after `since` (so the caller launched it).
+    pub fn started_since(&self, pid: u32, since: std::time::SystemTime) -> bool {
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+        let n = unsafe { libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut libc::c_void, size) };
+        if n != size {
+            return false;
+        }
+        let started = std::time::UNIX_EPOCH + Duration::from_secs(info.pbi_start_tvsec) + Duration::from_micros(info.pbi_start_tvusec);
+        started >= since
+    }
+
+    /// Quit an app that has no windows left (Mac apps keep running after
+    /// their last window closes). One with windows is left alone: they could
+    /// hold unsaved work.
+    pub fn quit_app(&self, pid: u32) -> Result<()> {
+        if !AxElement::application(pid as i32).children("AXWindows").is_empty() {
+            bail!("it still has windows open");
+        }
+        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+            let e = std::io::Error::last_os_error();
+            // Already gone (it quit with its last window).
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                bail!("{e}");
+            }
+        }
+        Ok(())
+    }
+
     /// The text value of an element in a snapshot (never for password fields).
     pub fn element_value(&self, snap: &WindowSnapshot, id: usize) -> Option<String> {
         if snap.snapshot.find(id).is_some_and(|n| n.secret) {
@@ -608,6 +693,20 @@ fn first_non_empty(options: &[&str]) -> String {
 }
 
 /// AX role -> the role names the rest of Wingsuit uses (UI Automation's).
+/// Buttons in an element, a few levels down (a sheet's buttons can sit in a group).
+fn collect_buttons(el: &AxElement, depth: usize, out: &mut Vec<AxElement>) {
+    if depth > 3 {
+        return;
+    }
+    for c in el.children("AXChildren") {
+        if c.string("AXRole").as_deref() == Some("AXButton") {
+            out.push(c);
+        } else {
+            collect_buttons(&c, depth + 1, out);
+        }
+    }
+}
+
 fn role_name(role: &str, subrole: &str) -> &'static str {
     match (role, subrole) {
         ("AXRadioButton", "AXTabButton") => "TabItem",

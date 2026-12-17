@@ -1,6 +1,7 @@
 //! The eval runner: prepares each task's window, runs the instruction
 //! through the engine, then checks the screen.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -126,6 +127,9 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
 
     let start_target = Target::default();
     let mut engine = Engine::start_with(&agent, &start_target, memory, false).await?;
+    // What was open before, so the windows the tasks leave behind can be closed after.
+    let started = std::time::SystemTime::now();
+    let before: HashSet<u64> = engine.backend.top_level_windows().unwrap_or_default().iter().map(|(_, w)| engine.backend.window_key(w)).collect();
     let mut n = 0usize;
     for round in 1..=opts.runs.max(1) {
         for task in &suite.tasks {
@@ -147,6 +151,7 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
             std::fs::write(&out, serde_json::to_string_pretty(&file)?).with_context(|| format!("writing {}", out.display()))?;
         }
     }
+    close_leftovers(&engine.backend, &suite, &before, started);
     file.meta.plan = engine_plan(&engine);
     file.summary = summarize(&file.results, mode);
     std::fs::write(&out, serde_json::to_string_pretty(&file)?)?;
@@ -294,6 +299,50 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
     r
 }
 
+/// After the whole run: close the windows the tasks opened (new since the
+/// start, in the tasks' apps or in apps the eval launched), discarding the
+/// test documents, then quit the apps the eval launched. Windows that were
+/// already open are left alone.
+fn close_leftovers(backend: &Backend, suite: &Suite, before: &HashSet<u64>, started: std::time::SystemTime) {
+    crate::platform::stop::reset();
+    let apps: Vec<String> = suite.tasks.iter().flat_map(|t| [t.app.as_deref(), t.launch.as_deref()]).flatten().map(str::to_lowercase).collect();
+    let mut launched = Vec::new();
+    let (mut closed, mut left) = (0, 0);
+    for (title, w) in backend.top_level_windows().unwrap_or_default() {
+        if before.contains(&backend.window_key(&w)) {
+            continue;
+        }
+        let Ok(pid) = w.get_process_id() else { continue };
+        let ours = backend.started_since(pid, started);
+        let app = backend.process_name(&w);
+        if !ours && (app.is_empty() || !apps.iter().any(|a| app.contains(a.as_str()) || a.contains(app.as_str()))) {
+            continue;
+        }
+        match backend.close_window(&w) {
+            Ok(()) => closed += 1,
+            Err(e) => {
+                left += 1;
+                eprintln!("cleanup: couldn't close \"{title}\": {e:#}");
+            }
+        }
+        if ours && !launched.contains(&pid) {
+            launched.push(pid);
+        }
+    }
+    // Let the windows go (and apps like Calculator quit with their last one).
+    std::thread::sleep(Duration::from_millis(500));
+    let mut quit = 0;
+    for pid in launched {
+        match backend.quit_app(pid) {
+            Ok(()) => quit += 1,
+            Err(e) => eprintln!("cleanup: left app {pid} running: {e:#}"),
+        }
+    }
+    if closed + left + quit > 0 {
+        eprintln!("cleanup: closed {closed} test window(s), quit {quit} app(s) the eval launched{}", if left > 0 { format!(", {left} left open") } else { String::new() });
+    }
+}
+
 /// After the check: back in the task's app, run its cleanup lines.
 fn cleanup(backend: &Backend, task: &Task) {
     let Some(app) = task.app.as_deref().filter(|_| !task.cleanup.is_empty()) else { return };
@@ -305,6 +354,13 @@ fn cleanup(backend: &Backend, task: &Task) {
     std::thread::sleep(Duration::from_millis(200));
     if let Err(e) = run_lines(backend, window, &task.cleanup, "") {
         log!("   cleanup: {e:#}");
+    }
+    // Closing a tab with typed text asks first (Safari): the text is the test's.
+    std::thread::sleep(Duration::from_millis(300));
+    if let Ok(w) = backend.find_window(app)
+        && backend.confirm_close(&w)
+    {
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 

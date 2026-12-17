@@ -5,7 +5,10 @@
 #   check_title   each must be in the front window's title
 #
 # Tasks only reset state inside the apps (new TextEdit documents and Finder
-# windows, new Safari tabs, Calculator cleared). Nothing is saved or deleted.
+# windows, new Safari tabs, Calculator cleared). Nothing is saved or deleted:
+# each Safari task closes its tab, and after the run the eval closes the
+# windows the tasks opened (discarding the test documents) and quits the
+# apps it launched.
 
 # ── Calculator (basic mode unless the task says otherwise) ──────────────────
 # Esc twice: the first only clears the entry ("9 × 4" -> "9 ×"), the second
@@ -152,6 +155,7 @@ id = "web-goto"
 instruction = "go to example.com"
 app = "Safari"
 setup = ["key cmd+t"]
+cleanup = ["key cmd+w"]
 check = ["Example Domain"]
 tags = ["fast", "web"]
 
@@ -160,6 +164,7 @@ id = "web-repo"
 instruction = "open github.com/rust-lang/rust"
 app = "Safari"
 setup = ["key cmd+t"]
+cleanup = ["key cmd+w"]
 check = ["rust-lang/rust"]
 tags = ["fast", "web"]
 
@@ -168,6 +173,7 @@ id = "web-wikipedia"
 instruction = "look up the Rust programming language on Wikipedia"
 app = "Safari"
 setup = ["key cmd+t"]
+cleanup = ["key cmd+w"]
 check = ["Rust (programming language)"]
 timeout_s = 120
 tags = ["smart", "web"]
@@ -190,6 +196,7 @@ id = "form-copy-reference"
 instruction = "copy the reference code into the Confirm reference field"
 app = "Safari"
 setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key cmd+w"]
 check_field = { "Confirm reference" = "WS-48213-QX" }
 tags = ["fast", "web", "read"]
 
@@ -198,6 +205,7 @@ id = "form-fill"
 instruction = "fill in the form: name Ada Lovelace, email ada@example.com"
 app = "Safari"
 setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key cmd+w"]
 check_field = { "Name" = "Ada Lovelace", "Email" = "ada@example.com" }
 tags = ["fast", "web", "read"]
 
@@ -206,5 +214,6 @@ id = "form-fix-typo"
 instruction = "fix the typo in the message"
 app = "Safari"
 setup = ["key cmd+t", "key cmd+l", "type_text {evals_url}/fixtures/form.html", "key enter", "wait 1200"]
+cleanup = ["key cmd+w"]
 check_field = { "Message" = "Thank you for your help with the order." }
 tags = ["fast", "web", "read"]

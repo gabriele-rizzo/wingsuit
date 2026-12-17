@@ -137,6 +137,54 @@ impl Backend {
             .collect()
     }
 
+    /// The same number for the same window across reads (to tell which
+    /// windows are new since some earlier moment): its HWND.
+    pub fn window_key(&self, window: &UIElement) -> u64 {
+        window.get_native_window_handle().map(|h| isize::from(h) as u64).unwrap_or(0)
+    }
+
+    /// Close a window: the eval's cleanup of the test documents it made.
+    /// An app that asks about unsaved changes is left asking (its dialog
+    /// names its buttons in the system language); Notepad keeps unsaved
+    /// tabs in its session without asking.
+    pub fn close_window(&self, window: &UIElement) -> Result<()> {
+        let p: UIWindowPattern = window.get_pattern().context("the window can't be closed")?;
+        p.close().context("closing the window")?;
+        Ok(())
+    }
+
+    /// Answer a prompt that closing a tab or window put up. Its buttons are
+    /// named in the system language, so nothing is answered on Windows.
+    pub fn confirm_close(&self, _window: &UIElement) -> bool {
+        false
+    }
+
+    /// Whether the process started at or after `since` (so the caller launched it).
+    pub fn started_since(&self, pid: u32, since: std::time::SystemTime) -> bool {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+            let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+            let ok = GetProcessTimes(h, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+            let _ = CloseHandle(h);
+            if !ok {
+                return false;
+            }
+            // 100 ns ticks since 1601.
+            let ticks = ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64;
+            let Some(unix) = ticks.checked_sub(116_444_736_000_000_000) else { return false };
+            std::time::UNIX_EPOCH + Duration::from_nanos(unix * 100) >= since
+        }
+    }
+
+    /// Windows apps exit with their last window: nothing more to do (an app
+    /// still running in the background is left alone, as on macOS one with
+    /// windows open is).
+    pub fn quit_app(&self, _pid: u32) -> Result<()> {
+        Ok(())
+    }
+
     /// Bring the open window best matching `query` to the front.
     pub fn switch_to(&self, query: &str) -> Result<UIElement> {
         let q = query.trim().trim_matches('"').to_lowercase();
