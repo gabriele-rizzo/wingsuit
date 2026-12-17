@@ -671,11 +671,20 @@ impl<'a> Engine<'a> {
                 self.look(n.rect);
             }
             first.get_or_insert(Instant::now());
-            if !self.agent.dry_run
-                && let Err(e) = self.backend.execute(snap, a, id)
-            {
-                ok = false;
-                log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
+            if self.agent.dry_run {
+                continue;
+            }
+            match self.backend.execute(snap, a, id) {
+                // "turn on Wi-Fi" when it's already on: the reflex says so instead of clicking.
+                Ok(Outcome::Say(t)) => {
+                    log!("wingsuit: {t}");
+                    emit(AgentEvent::Say(t));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    ok = false;
+                    log!("[end+{:>4} ms]   x {e:#}", ms(Instant::now()));
+                }
             }
         }
         (first, ok)

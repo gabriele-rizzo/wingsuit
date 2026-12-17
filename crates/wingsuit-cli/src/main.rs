@@ -945,7 +945,8 @@ mod win {
         warm.await;
         eprintln!("model: {}", provider.label());
         // Live UI events, used to verify `expect` lines without another model call.
-        let watcher = wingsuit_windows::events::Watcher::start(&window).ok();
+        // Subscribing costs ~150 ms: only once the reflex has passed it to the model.
+        let mut watcher: Option<wingsuit_windows::events::Watcher> = None;
 
         let mut log: Vec<String> = Vec::new();
         let mut total = Usage::default();
@@ -1011,6 +1012,9 @@ mod win {
                     }
                     None => {}
                 }
+            }
+            if watcher.is_none() {
+                watcher = wingsuit_windows::events::Watcher::start(&window).ok();
             }
 
             let req = ChatRequest { system: prompt::SYSTEM.into(), user: step_prompt(instruction, &log, &tree), max_tokens: 1024 };
