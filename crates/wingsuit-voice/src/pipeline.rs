@@ -277,6 +277,14 @@ impl Pipeline {
         self.partial_window = window.map(|w| (w.as_secs_f32() * SAMPLE_RATE as f32) as usize);
     }
 
+    /// Parakeet takes no contextual phrases: nothing to collect for it.
+    pub fn wants_vocabulary(&self) -> bool {
+        false
+    }
+
+    /// Names to favour (macOS's recognizer): Parakeet ignores them.
+    pub fn set_vocabulary(&mut self, _words: &[String]) {}
+
     /// With a partial window set, the final transcript too only decodes the
     /// window, unless `check` finds the wake phrase in it: background talk
     /// (up to 45 s a segment) used to get a full decode nobody needed, and

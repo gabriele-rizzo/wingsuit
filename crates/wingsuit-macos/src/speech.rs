@@ -270,6 +270,13 @@ impl Recognizer {
         Ok(Self { inner, _queue: queue, format, hints })
     }
 
+    /// Words to favour from the next utterance on (names from the screen,
+    /// installed apps, known sites), replacing the ones given before. Apple
+    /// recommends at most 100 short phrases.
+    pub fn set_hints(&mut self, hints: &[&str]) {
+        self.hints = NSArray::from_retained_slice(&hints.iter().map(|h| NSString::from_str(h)).collect::<Vec<_>>());
+    }
+
     /// Run a moment of silence through the recognizer: loads the on-device
     /// model and fails early if recognition can't work (e.g. Dictation off).
     pub fn check(&self) -> Result<()> {

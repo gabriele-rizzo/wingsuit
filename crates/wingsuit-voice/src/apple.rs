@@ -22,6 +22,8 @@ use crate::{MAX_SPEECH, Mode, PipelineConfig, SAMPLE_RATE, VoiceEvent};
 
 /// Words the recognizer should expect (the wake phrase).
 const HINTS: &[&str] = &["Wingsuit", "Hey Wingsuit", "Ehi Wingsuit"];
+/// Most phrases given to the recognizer (Apple recommends at most 100).
+const MAX_HINTS: usize = 100;
 /// Longest wait for the final transcript after the audio ends.
 const FINAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Several languages: once one final is in, how long the others get.
@@ -140,6 +142,23 @@ pub struct Pipeline {
     wake: fn(&str) -> bool,
     /// `WINGSUIT_SPEECH_DEBUG`: print every language's transcript.
     debug: bool,
+    /// The phrases the recognizers favour now (wake phrase + vocabulary).
+    hints: Vec<String>,
+}
+
+/// The wake phrase, then `words` (trimmed, without repeats), at most [`MAX_HINTS`].
+fn merge_hints(words: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = HINTS.iter().map(|h| h.to_string()).collect();
+    for w in words {
+        let w = w.trim();
+        if out.len() >= MAX_HINTS {
+            break;
+        }
+        if !w.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(w)) {
+            out.push(w.to_string());
+        }
+    }
+    out
 }
 
 /// The languages in a setting: "en-US, it-IT" -> ["en-US", "it-IT"]; none = the system language.
@@ -200,7 +219,33 @@ impl Pipeline {
             last_partial: Instant::now(),
             wake: pick::has_wake_word,
             debug: std::env::var_os("WINGSUIT_SPEECH_DEBUG").is_some(),
+            hints: HINTS.iter().map(|h| h.to_string()).collect(),
         })
+    }
+
+    /// Whether [`Self::set_vocabulary`] does anything (Apple's recognizer
+    /// takes contextual phrases; Parakeet doesn't).
+    pub fn wants_vocabulary(&self) -> bool {
+        true
+    }
+
+    /// Names to favour from the next utterance on (open windows, installed
+    /// apps, known sites: "excalidraw.com" was heard as "kellydraw.com"),
+    /// after the wake phrase; at most [`MAX_HINTS`] in all. Cheap when
+    /// nothing changed.
+    pub fn set_vocabulary(&mut self, words: &[String]) {
+        let hints = merge_hints(words);
+        if hints == self.hints {
+            return;
+        }
+        let refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+        for lane in &mut self.lanes {
+            match &mut lane.engine {
+                Engine::Local(r, _) => r.set_hints(&refs),
+                Engine::Hosted(h) => h.set_hints(&refs),
+            }
+        }
+        self.hints = hints;
     }
 
     /// The recognizers' languages, e.g. "en-US" or "en-US, it-IT".
@@ -438,5 +483,18 @@ impl Pipeline {
             }
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hints_keep_the_wake_phrase_first_and_stay_bounded() {
+        let words: Vec<String> = ["Excalidraw", "excalidraw", " Figma ", "", "wingsuit"].iter().map(|s| s.to_string()).chain((0..200).map(|i| format!("site{i}"))).collect();
+        let h = merge_hints(&words);
+        assert_eq!(&h[..5], &["Wingsuit", "Hey Wingsuit", "Ehi Wingsuit", "Excalidraw", "Figma"]);
+        assert_eq!(h.len(), MAX_HINTS);
     }
 }

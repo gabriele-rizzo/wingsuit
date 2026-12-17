@@ -10,7 +10,8 @@
 //! protocol on its pipes:
 //!
 //! - in: `S <n>` start utterance n; `A <n> <count>` and count f32 LE samples;
-//!   `E <n>` end of audio; `C <n>` cancel.
+//!   `E <n>` end of audio; `C <n>` cancel; `H <hint>\x1f<hint>…` words to
+//!   favour from the next utterance on.
 //! - out: `R <language>` ready (or `X - <message>` and exit); `P <n> <text>`
 //!   partial; `F <n> <text>\t<word>\x1f<confidence>\x1f<start>\x1f<duration>\x1e…` final; `X <n> <message>` failed.
 
@@ -40,6 +41,7 @@ pub fn run_host_if_requested() {
 }
 
 enum Cmd {
+    Hints(Vec<String>),
     Start(u64),
     Audio(u64, Vec<f32>),
     End(u64),
@@ -57,7 +59,7 @@ fn serve(language: Option<&str>, hints: &[&str]) {
         let _ = writeln!(o, "{line}");
         let _ = o.flush();
     };
-    let recognizer = match Recognizer::new(language, hints).and_then(|r| r.check().map(|_| r)) {
+    let mut recognizer = match Recognizer::new(language, hints).and_then(|r| r.check().map(|_| r)) {
         Ok(r) => r,
         Err(e) => {
             say(format!("X - {}", one_line(&format!("{e:#}"))));
@@ -73,6 +75,13 @@ fn serve(language: Option<&str>, hints: &[&str]) {
             line.clear();
             if input.read_line(&mut line).unwrap_or(0) == 0 {
                 return;
+            }
+            if let Some(rest) = line.strip_prefix("H ") {
+                let hints = rest.trim_end_matches(['\n', '\r']).split('\x1f').filter(|s| !s.is_empty()).map(str::to_string).collect();
+                if tx.send(Cmd::Hints(hints)).is_err() {
+                    return;
+                }
+                continue;
             }
             let mut w = line.split_whitespace();
             let (kind, n) = (w.next().unwrap_or(""), w.next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0));
@@ -100,6 +109,7 @@ fn serve(language: Option<&str>, hints: &[&str]) {
         // Waiting for a final: look often; otherwise partials are enough every 20 ms.
         let ending = current.as_ref().is_some_and(|(_, s)| s.ended);
         match rx.recv_timeout(Duration::from_millis(if ending { 2 } else { 20 })) {
+            Ok(Cmd::Hints(hints)) => recognizer.set_hints(&hints.iter().map(String::as_str).collect::<Vec<_>>()),
             Ok(Cmd::Start(n)) => current = Some((n, recognizer.start())),
             Ok(Cmd::Audio(n, samples)) => {
                 if let Some((m, s)) = &current
@@ -260,6 +270,12 @@ impl Hosted {
         if stdin.write_all(head.as_bytes()).and_then(|_| stdin.write_all(body)).is_err() {
             self.stdin = None;
         }
+    }
+
+    /// Words to favour from the next utterance on (see [`Recognizer::set_hints`]).
+    pub fn set_hints(&mut self, hints: &[&str]) {
+        let line: Vec<String> = hints.iter().map(|h| one_line(h).replace('\x1f', " ")).filter(|h| !h.trim().is_empty()).collect();
+        self.send(format!("H {}\n", line.join("\x1f")), &[]);
     }
 
     /// Start a new utterance (cancels one in progress).
