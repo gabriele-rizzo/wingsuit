@@ -1587,7 +1587,16 @@ impl<'a> Engine<'a> {
                     });
                 }
             }
-            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty());
+            let result = match done_rx.await.context("session stopped")? {
+                Ok(r) => r,
+                Err(e) => {
+                    log!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
+                    break;
+                }
+            };
+            // The last line without a newline: a complete action, unless the turn
+            // was cut off mid-line ("dr", "click_" were run as actions).
+            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty() && !interrupted && !result.interrupted);
             if let Some(line) = tail {
                 self.handle_line(&line, &snap, frame.as_ref(), t0, &mut StepState {
                     step_log: &mut step_log,
@@ -1612,13 +1621,6 @@ impl<'a> Engine<'a> {
                     summary: &mut summary,
                 });
             }
-            let result = match done_rx.await.context("session stopped")? {
-                Ok(r) => r,
-                Err(e) => {
-                    log!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
-                    break;
-                }
-            };
             log!("[end+{:>4} ms]   {brain_name} usage: {}", ms(Instant::now()), result.usage);
             self.total.add(&result.usage);
             self.brain_mut(smart, heavy).record(&result.usage);
