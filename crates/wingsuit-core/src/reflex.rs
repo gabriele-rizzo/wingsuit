@@ -585,8 +585,18 @@ fn describes_text(object: &str) -> bool {
         "per line", "per row", "on separate lines", "each on", "a list of", "the numbers", "numbers from", "the alphabet", "the letters",
         "uno per riga", "una per riga", "per riga", "i numeri", "numeri da", "l'alfabeto", "una lista di", "un elenco di",
     ];
-    let o = object.to_lowercase();
+    let o = format!(" {} ", object.to_lowercase());
     if CUES.iter().any(|c| o.contains(c)) {
+        return true;
+    }
+    // "a haiku about the sea", "a polite note saying I'll be late", "una
+    // poesia sul mare": a piece to compose ("she kept saying no" is text).
+    const COMPOSE: &[&str] = &[
+        " about ", " on the topic ", " saying ", " that says ", " which says ", " telling ", " asking ", " explaining ", " sul ", " sulla ",
+        " su ", " dicendo ", " che dice ", " per dire ",
+    ];
+    let starts_a = ["a ", "an ", "un ", "una ", "uno "].iter().any(|a| o.trim_start().starts_with(a));
+    if starts_a && COMPOSE.iter().any(|c| o.contains(c)) {
         return true;
     }
     // "from 1 to 300" / "da 1 a 10": a range to fill in.
@@ -660,6 +670,12 @@ mod tests {
         assert!(plan("type a list of five fruits", &snap()).is_none());
         assert!(plan("scrivi i numeri da 1 a 10, uno per riga", &snap()).is_none());
         assert_eq!(ok("type meet me at 5 to 6"), ["type#9:meet me at 5 to 6"]);
+        assert!(plan("Type a polite note saying I will be ten minutes late.", &snap()).is_none());
+        assert!(plan("type a reply telling him I agree", &snap()).is_none());
+        assert!(plan("type a haiku about the sea", &snap()).is_none());
+        assert!(plan("scrivi una poesia sul mare", &snap()).is_none());
+        assert_eq!(ok("type I'm about to leave"), ["type#9:I'm about to leave"]);
+        assert_eq!(ok("type she kept saying no"), ["type#9:she kept saying no"]);
     }
 
     #[test]
