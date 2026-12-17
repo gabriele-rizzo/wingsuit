@@ -8,7 +8,7 @@
 - macOS app bundle: `scripts/bundle-macos.sh` builds `Wingsuit.app` (release, `crates/wingsuit-app/Info.plist`, icon from `wingsuit-app --write-iconset`, ad-hoc signature; `--install` copies it to ~/Applications). Permissions attach to the bundle; an ad-hoc build asks again after each rebuild. The bare binary embeds the same Info.plist (build.rs).
 - macOS input: keys and text are posted to the target app's process, never globally; mouse input only when that app is in front.
 - Eval suites: `evals/tasks.toml` (Windows) and `evals/tasks-macos.toml`. Take check names from the real app (`wingsuit tree`), not from memory. Evals drive the real desktop: never run them while someone is using the machine.
-- The model talks in the line-based action language (`crates/wingsuit-core/src/action.rs`). Change the parser, the system prompt (`crates/wingsuit-cli/src/prompt.rs`) and the executor together.
+- The model talks in the line-based action language (`crates/wingsuit-core/src/action.rs`). Change the parser, the system prompt (`crates/wingsuit-agent/src/prompt.rs`) and the executor together.
 - Never send secret/password field contents to a provider. Never read, store or forward Claude.ai/ChatGPT session tokens; subscription backends must go through the provider's own client and sign-in flow.
 - Don't call any feature "Claude Code" (Anthropic branding rules); use "Claude Agent".
 - Latency is a feature: every change to the agent loop should keep or improve the `wingsuit do` timeline.
