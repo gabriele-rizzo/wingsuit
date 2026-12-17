@@ -308,6 +308,39 @@ fn name_from_around(el: &AxElement, i: &mut Info) {
     i.name = first_text_in(el, 3).unwrap_or_default();
 }
 
+/// The page a load finished in, as `Document "title"`: Safari reports it
+/// on a group around the web area (seen: "page loaded: Group").
+fn page_of(el: &AxElement, i: Info) -> Info {
+    if i.ax_role == "AXWebArea" && !i.name.is_empty() {
+        return i;
+    }
+    let doc = |d: Info| Info { role: "Document", ..d };
+    if let Some(d) = web_area_in(el, 3).and_then(|w| read(&w)).map(|(d, _)| d).filter(|d| !d.name.is_empty()) {
+        return doc(d);
+    }
+    // Unnamed page: the window's title (Safari's is the page title).
+    let title = el.attr("AXWindow").and_then(Value::element).and_then(|w| {
+        w.set_timeout(APP_TIMEOUT);
+        w.string("AXTitle")
+    });
+    doc(Info { name: title.unwrap_or_default(), ..i })
+}
+
+fn web_area_in(el: &AxElement, depth: usize) -> Option<AxElement> {
+    for c in el.children("AXChildren").into_iter().take(8) {
+        c.set_timeout(APP_TIMEOUT);
+        if c.string("AXRole").as_deref() == Some("AXWebArea") {
+            return Some(c);
+        }
+        if depth > 0
+            && let Some(w) = web_area_in(&c, depth - 1)
+        {
+            return Some(w);
+        }
+    }
+    None
+}
+
 fn first_text_in(el: &AxElement, depth: usize) -> Option<String> {
     for c in el.children("AXChildren").into_iter().take(8) {
         c.set_timeout(APP_TIMEOUT);
@@ -547,7 +580,13 @@ impl Loop {
     fn describe(&mut self, note: Note, el: &AxElement, at: Instant) {
         let Some((mut i, value)) = read(el) else { return };
         let line = match note {
-            Note::Focus | Note::FocusedWindow | Note::Activated => format!("focus -> {}", label(&i)),
+            Note::Focus | Note::FocusedWindow | Note::Activated => {
+                // (An open menu takes focus unnamed: "focus -> Menu "File"".)
+                if i.ax_role == "AXMenu" {
+                    name_from_around(el, &mut i);
+                }
+                format!("focus -> {}", label(&i))
+            }
             Note::WindowCreated | Note::SheetCreated => {
                 let l = label(&i);
                 self.windows.push((el.clone(), l.clone()));
@@ -569,7 +608,7 @@ impl Loop {
             Note::Created | Note::LiveRegionCreated if !i.name.is_empty() => format!("appeared in {}", label(&i)),
             // A window re-laying itself out says nothing about its contents.
             Note::Layout if !i.name.is_empty() && !matches!(i.role, "Window" | "Application") => format!("rearranged {}", label(&i)),
-            Note::Loaded => format!("page loaded: {}", label(&i)),
+            Note::Loaded => format!("page loaded: {}", label(&page_of(el, i))),
             Note::SelectedChildren | Note::SelectedRows => {
                 let attr = if note == Note::SelectedRows { "AXSelectedRows" } else { "AXSelectedChildren" };
                 for item in el.children(attr).into_iter().take(3) {
