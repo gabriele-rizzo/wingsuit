@@ -89,6 +89,41 @@ const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 const HOLD_CONNECTOR: Duration = Duration::from_millis(1300);
 /// ...and this long if it just has no closing punctuation.
 const HOLD_UNPUNCTUATED: Duration = Duration::from_millis(700);
+/// A command with nothing to act on yet ("go to", "open the", "apri",
+/// "search for"): people pause there to think how to say the name ("go to…
+/// excalidraw.com" came 1.8 s later and "Go to" alone was dismissed).
+const HOLD_COMMAND: Duration = Duration::from_millis(3000);
+
+/// Whether `text` is only a command verb, maybe with a trailing preposition
+/// or article: "Go to.", "open the", "search for", "vai su", "apri".
+fn bare_command(text: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "go", "go to", "open", "open up", "search", "search for", "look for", "look up", "find", "type", "write", "navigate to", "switch to", "show me",
+        "vai", "vai su", "vai a", "apri", "aprimi", "cerca", "scrivi", "digita", "trova", "passa a", "mostrami",
+    ];
+    // Trailing words that still leave the command without an object.
+    const TAIL: &[&str] = &["to", "the", "a", "an", "for", "on", "up", "su", "a", "al", "alla", "il", "lo", "la", "le", "gli", "un", "una", "per", "in"];
+    const LEAD: &[&str] = &["please", "now", "ok", "okay", "and", "then", "ora", "adesso", "e", "poi"];
+    let lower = text.to_lowercase();
+    let mut words: Vec<&str> = lower.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).filter(|w| !w.is_empty()).collect();
+    while words.first().is_some_and(|w| LEAD.contains(w)) {
+        words.remove(0);
+    }
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    loop {
+        if VERBS.contains(&words.join(" ").as_str()) {
+            return true;
+        }
+        match words.last() {
+            Some(w) if TAIL.contains(w) && words.len() > 1 => {
+                words.pop();
+            }
+            _ => return false,
+        }
+    }
+}
 
 /// Whether a transcript sounds cut off mid-thought, and how long to wait for
 /// the rest. People pause to think while describing something complex; a
@@ -102,6 +137,9 @@ fn unfinished(text: &str) -> Option<Duration> {
     let t = text.trim();
     if t.is_empty() {
         return None;
+    }
+    if bare_command(t) {
+        return Some(HOLD_COMMAND);
     }
     let last = t.split_whitespace().last().unwrap_or("").trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
     if CONNECTORS.contains(&last.as_str()) || t.ends_with(',') || t.ends_with("...") || t.ends_with('…') {
@@ -2917,7 +2955,7 @@ pub async fn live_until(
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
         reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
     use std::collections::VecDeque;
@@ -3063,6 +3101,21 @@ mod tests {
         assert_eq!(unfinished("Seleziona la casella sopra la."), Some(HOLD_CONNECTOR));
         assert_eq!(unfinished("Select the square above it."), None);
         assert_eq!(unfinished("Open Chrome?"), None);
+    }
+
+    #[test]
+    fn a_command_without_its_object_waits_longer() {
+        for t in ["Go to", "Go to.", "go to the", "Open", "Open the", "search for", "Please type", "Vai su", "Apri", "apri la", "Cerca", "Scrivi.", "and then open"] {
+            assert_eq!(unfinished(t), Some(HOLD_COMMAND), "{t}");
+        }
+        // Complete commands keep their (short or no) wait.
+        assert_eq!(unfinished("Go to excalidraw.com."), None);
+        assert_eq!(unfinished("Open Figma."), None);
+        assert_eq!(unfinished("Apri Excalidraw."), None);
+        assert_eq!(unfinished("Go back."), None);
+        assert_eq!(unfinished("Open the"), Some(HOLD_COMMAND));
+        assert_eq!(unfinished("Open the door of the"), Some(HOLD_CONNECTOR));
+        assert!(!bare_command("go to the settings page and"));
     }
 
     #[test]
