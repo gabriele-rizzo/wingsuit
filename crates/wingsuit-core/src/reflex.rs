@@ -192,6 +192,42 @@ fn plan_one(text: &str, cx: &Ctx, inherited: Verb) -> Option<(Verb, Action, Stri
     None
 }
 
+/// The element on screen a name most likely means, for a name that isn't an
+/// app ("open Rendimento": a page in the sidebar): the reflex's own confident
+/// match, else the one interactive element within a few letter edits of it.
+/// `None` when nothing is close or two are equally close.
+pub fn closest_named<'a>(name: &str, snap: &'a Snapshot) -> Option<&'a UiNode> {
+    let words = strip_articles(&words_of(name));
+    if words.is_empty() {
+        return None;
+    }
+    let idx = Index::new(snap);
+    if let Found::Yes(i) = find_target(&idx, &words, Want::Click) {
+        return Some(idx.cands[i].node);
+    }
+    let q = words.join(" ");
+    let max = (q.chars().count() / 4).clamp(1, 3);
+    let mut best: Option<(usize, &'a UiNode)> = None;
+    let mut tied = false;
+    let mut stack = vec![&snap.root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter());
+        if !interactive(n) || n.name.trim().is_empty() {
+            continue;
+        }
+        let Some(d) = crate::fuzzy::edits_within(&q, &norm_name(&n.name), max) else { continue };
+        match best {
+            Some((b, _)) if d > b => {}
+            Some((b, _)) if d == b => tied = true,
+            _ => {
+                best = Some((d, n));
+                tied = false;
+            }
+        }
+    }
+    best.filter(|_| !tied).map(|(_, n)| n)
+}
+
 fn target_of(node: &UiNode) -> Target {
     Target { id: Some(node.id), name: non_empty(&node.name), role: None }
 }
@@ -2390,5 +2426,33 @@ mod tests {
         // Release builds stay well under 1 ms; unoptimized ones are ~25x slower.
         let bound = if cfg!(debug_assertions) { 20 } else { 1 };
         assert!(worst < std::time::Duration::from_millis(bound), "slowest median plan took {worst:?}");
+    }
+
+    fn sidebar() -> Snapshot {
+        let link = |id: usize, name: &str| UiNode { id, role: "Link".into(), name: name.into(), enabled: true, actionable: true, ..Default::default() };
+        Snapshot {
+            window_title: "Introduzione - Search Console - Helium".into(),
+            root: node(0, "Window", "Search Console", vec![link(1, "Panoramica"), link(2, "Rendimento"), link(3, "Controllo URL"), link(4, "Performance"), link(5, "Pagine")]),
+            node_count: 6,
+        }
+    }
+
+    #[test]
+    fn open_names_a_page_on_screen() {
+        // "apri Rendimento": the sidebar link, not an app.
+        let p = plan("apri Rendimento", &sidebar()).expect("plan");
+        assert_eq!(p.actions, vec![Action::Click(Target { id: Some(2), name: Some("Rendimento".into()), role: None })]);
+        let p = plan("Open performance", &sidebar()).expect("plan");
+        assert_eq!(p.actions, vec![Action::Click(Target { id: Some(4), name: Some("Performance".into()), role: None })]);
+    }
+
+    #[test]
+    fn a_misheard_app_name_finds_a_close_element() {
+        let s = sidebar();
+        assert_eq!(closest_named("Rendimento", &s).map(|n| n.id), Some(2));
+        assert_eq!(closest_named("Rendimenti", &s).map(|n| n.id), Some(2));
+        assert_eq!(closest_named("the Pagine", &s).map(|n| n.id), Some(5));
+        assert!(closest_named("Spotify", &s).is_none());
+        assert!(closest_named("", &s).is_none());
     }
 }
