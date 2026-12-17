@@ -533,6 +533,22 @@ fn body(text: &str) -> Div {
     div().text_sm().text_color(muted()).child(text.to_string())
 }
 
+/// The logo, `height` pixels tall, in `color`.
+fn logo_mark(height: f32, color: u32) -> Svg {
+    svg().path(logo::ASSET).w(px(height * 544.0 / 580.0)).h(px(height)).text_color(rgb(color))
+}
+
+/// The app icon as a tile: the dark logo on white, its corners on the
+/// icon's grid.
+fn logo_tile(size: f32) -> Div {
+    div().flex().items_center().justify_center().size(px(size)).rounded(px(size * 185.0 / 824.0)).bg(rgb(0xffffff)).child(logo_mark(size * 0.58, 0x1c1c1c))
+}
+
+/// The pages' header: the logo, light on the dark window, and the name.
+fn brand() -> Div {
+    div().flex().items_center().gap_2().child(logo_mark(18.0, 0xfafafa)).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit"))
+}
+
 fn card() -> Div {
     div().flex().flex_col().gap_3().p_5().rounded_xl().bg(rgb(0x18181b)).border_1().border_color(rgb(0x27272a))
 }
@@ -581,7 +597,7 @@ impl Render for MainView {
 }
 
 impl MainView {
-    /// The first screen: the halftone aura, one line, one button.
+    /// The first screen: the halftone aura, the app icon, one line, one button.
     fn welcome(&mut self, cx: &mut Context<Self>) -> Div {
         div()
             .size_full()
@@ -595,8 +611,9 @@ impl MainView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .pt(px(132.0))
+                    .pt(px(84.0))
                     .gap_4()
+                    .child(logo_tile(64.0))
                     .child(div().text_xs().text_color(rgb(0x8a8a93)).child("WINGSUIT"))
                     .child(div().text_size(px(40.0)).line_height(px(46.0)).font_weight(FontWeight::SEMIBOLD).child("Talk to your computer."))
                     .child(
@@ -890,7 +907,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_6()
-            .child(div().flex().justify_between().items_center().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit")).child(Self::stepper(step)))
+            .child(div().flex().justify_between().items_center().child(brand()).child(Self::stepper(step)))
             .child(panel)
     }
 
@@ -926,7 +943,7 @@ impl MainView {
             .flex()
             .flex_col()
             .gap_6()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit"))
+            .child(brand())
             .child(c)
     }
 
@@ -1022,7 +1039,7 @@ impl MainView {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit"))
+                    .child(brand())
                     .child(
                         div()
                             .flex()
