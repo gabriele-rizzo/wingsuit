@@ -338,6 +338,12 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_bare_id_from_a_screenshot_tag_is_a_target() {
+        assert_eq!(parse_line("click #12"), Some(Ok(Action::Click(Target::id(12)))));
+        assert!(matches!(parse_line("set #7 hello"), Some(Ok(Action::Set { .. }))));
+    }
+
     fn p(s: &str) -> Action {
         parse_line(s).unwrap().unwrap()
     }

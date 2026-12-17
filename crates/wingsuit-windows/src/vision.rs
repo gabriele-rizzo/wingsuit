@@ -58,6 +58,12 @@ impl Frame {
 /// Capture `rect` of the screen (Wingsuit's own overlay windows are layered
 /// and not included) and encode it as a PNG no larger than [`max_side`].
 pub fn capture(rect: Rect) -> Result<Frame> {
+    capture_marked(rect, &[])
+}
+
+/// [`capture`], with these elements (screen rectangles) outlined and tagged
+/// with their ids.
+pub fn capture_marked(rect: Rect, marks: &[(Rect, usize)]) -> Result<Frame> {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     if w <= 0 || h <= 0 {
         bail!("window has no visible area");
@@ -121,6 +127,17 @@ pub fn capture(rect: Rect) -> Result<Frame> {
             rgb[o + 1] = (g / n) as u8;
             rgb[o + 2] = (b / n) as u8;
         }
+    }
+    if !marks.is_empty() {
+        let (sx, sy) = (ow as f32 / w as f32, oh as f32 / h as f32);
+        let px: Vec<([i32; 4], usize)> = marks
+            .iter()
+            .map(|(r, id)| {
+                let f = |x: i32, left: i32, s: f32| ((x - left) as f32 * s).round() as i32;
+                ([f(r.left, rect.left, sx), f(r.top, rect.top, sy), f(r.right, rect.left, sx), f(r.bottom, rect.top, sy)], *id)
+            })
+            .collect();
+        wingsuit_core::grid::marks(&mut rgb, ow, oh, &px);
     }
     if grid() {
         wingsuit_core::grid::draw(&mut rgb, ow, oh, GRID_STEP);

@@ -44,6 +44,11 @@ pub fn grid() -> bool {
     false
 }
 
+/// Element marks aren't painted on macOS yet: a plain [`capture`].
+pub fn capture_marked(rect: Rect, _marks: &[(Rect, usize)]) -> Result<Frame> {
+    capture(rect)
+}
+
 pub fn capture(rect: Rect) -> Result<Frame> {
     if rect.is_empty() {
         bail!("nothing to capture: the window has no area");

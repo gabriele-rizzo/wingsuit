@@ -41,6 +41,15 @@ enum Command {
         #[command(flatten)]
         target: Target,
     },
+    /// Save the screenshot the vision brain would get (element tags and grid
+    /// included). Reads the screen only: nothing is clicked or focused.
+    Shot {
+        #[command(flatten)]
+        target: Target,
+        /// PNG file to write.
+        #[arg(long, default_value = "shot.png")]
+        out: std::path::PathBuf,
+    },
     /// Show the agent cursor touring a window's controls (no model calls).
     Demo {
         #[command(flatten)]
@@ -452,6 +461,7 @@ async fn main() -> Result<()> {
     #[cfg(windows)]
     match cli.command {
         Command::Tree { target } => win::tree(&target),
+        Command::Shot { target, out } => win::shot(&target, &out),
         Command::Bench { runs } => win::bench(runs),
         Command::Demo { target, interval } => win::demo(&target, interval),
         Command::Act { line, target } => win::act(&line, &target),
@@ -705,6 +715,16 @@ mod win {
         let ms = t.elapsed().as_millis();
         print!("{}", snap.snapshot.render(RenderOptions::default()));
         eprintln!("\n{} elements captured in {ms} ms", snap.snapshot.node_count);
+        Ok(())
+    }
+
+    pub fn shot(target: &Target, out: &std::path::Path) -> Result<()> {
+        let backend = Backend::new()?;
+        let window = pick_window(&backend, target)?;
+        let snap = backend.snapshot(&window)?;
+        let f = wingsuit_agent::engine::screenshot(&snap.snapshot)?;
+        std::fs::write(out, &f.png)?;
+        eprintln!("{}x{} px -> {}", f.width, f.height, out.display());
         Ok(())
     }
 

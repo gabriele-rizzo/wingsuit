@@ -235,13 +235,60 @@ fn sounds_visual(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
 }
 
-/// What the screenshot grid is, when it's on.
-fn grid_note() -> String {
-    if vision::grid() {
-        format!(" A faint magenta grid is drawn every {} px, labelled with its x (top edge) and y (left edge) coordinate: read positions off it.", vision::GRID_STEP)
-    } else {
-        String::new()
+/// Elements outlined and tagged on screenshots: the ones the model can act on
+/// by id (clickable or editable), visible in the window, not huge; at most
+/// [`MAX_MARKS`]. Off with `WINGSUIT_VISION_MARKS=0`.
+fn marks(snap: &Snapshot) -> Vec<(wingsuit_core::Rect, usize)> {
+    if std::env::var_os("WINGSUIT_VISION_MARKS").is_some_and(|v| v == "0") {
+        return Vec::new();
     }
+    let win = snap.root.rect;
+    let area = |r: &wingsuit_core::Rect| ((r.right - r.left).max(0) as i64) * ((r.bottom - r.top).max(0) as i64);
+    let big = area(&win) * 2 / 5;
+    let mut out = Vec::new();
+    let mut stack = vec![&snap.root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter().rev());
+        let r = n.rect;
+        if n.id == snap.root.id || !(n.actionable || n.editable) || area(&r) < 16 || area(&r) > big {
+            continue;
+        }
+        if r.right <= win.left || r.left >= win.right || r.bottom <= win.top || r.top >= win.bottom {
+            continue;
+        }
+        out.push((r, n.id));
+        if out.len() >= MAX_MARKS {
+            break;
+        }
+    }
+    out
+}
+
+/// At most this many elements are tagged on a screenshot (more is clutter).
+const MAX_MARKS: usize = 120;
+
+/// A screenshot of the snapshot's window, with its elements marked: what the
+/// vision brain is sent.
+pub fn screenshot(snap: &Snapshot) -> Result<Frame> {
+    let m = marks(snap);
+    let f = vision::capture_marked(snap.root.rect, &m)?;
+    MARKED.store(m.len(), std::sync::atomic::Ordering::Relaxed);
+    Ok(f)
+}
+
+/// How many elements the last screenshot tagged (for its description).
+static MARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// What's drawn on the screenshot: the grid and element tags, when on.
+fn grid_note() -> String {
+    let mut s = String::new();
+    if vision::grid() {
+        s.push_str(&format!(" A faint magenta grid is drawn every {} px, labelled with its x (top edge) and y (left edge) coordinate: read positions off it.", vision::GRID_STEP));
+    }
+    if MARKED.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+        s.push_str(" Elements from the snapshot are outlined in blue with their #id in a blue tag at their top-left corner: to act on something you see that has a tag, use that element (click #12, set #7 text) instead of pixel actions; pixel actions are for things without a tag.");
+    }
+    s
 }
 
 /// Speech heard without the wake phrase longer than this is narration (a
@@ -666,7 +713,7 @@ impl<'a> Engine<'a> {
         if self.vision.is_none() || self.agent.dry_run {
             return;
         }
-        let Ok(f) = vision::capture(snap.root.rect) else { return };
+        let Ok(f) = screenshot(snap) else { return };
         let keep_session = self.last_command_end.is_some_and(|t| t.elapsed() < FOLLOW_UP) && !self.recent.is_empty();
         // (intro() hands the fast brain a note once; keep it for the fast brain.)
         let discarded = self.spec_discarded;
@@ -1237,7 +1284,7 @@ impl<'a> Engine<'a> {
                     frame = last_frame.clone();
                     m.push_str("\nNothing was done, so the screen is as in the last screenshot (no new one attached; pixel actions still use its coordinates). Reply with action lines now.");
                 } else if smart || want_look {
-                    match vision::capture(snap.snapshot.root.rect) {
+                    match screenshot(&snap.snapshot) {
                         Ok(f) => {
                             // Did the last pixel actions change anything? A miss
                             // changes nothing (but the agent cursor, ignored).
