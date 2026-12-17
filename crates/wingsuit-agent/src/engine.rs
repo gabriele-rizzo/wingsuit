@@ -259,6 +259,17 @@ fn needs_reasoning(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
 }
 
+/// A drawing request ("draw a house", "disegna un quadrato", "sketch a
+/// diagram"): shapes placed by pixels and checked by eye, which the vision
+/// brain rushed ("drag, done" drew nothing). The smart brain starts, with
+/// screenshots.
+fn is_drawing(text: &str) -> bool {
+    const CUES: &[&str] = &[
+        "draw", "drawing", "sketch", "doodle", "diagram", "flowchart", "disegna", "disegnami", "disegnare", "disegno", "schizza", "abbozza", "diagramma",
+    ];
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
+}
+
 /// Whether the reflex layer may handle `text`: anything but "open X" where
 /// an app is called X (that's launched; Chrome's menu button is "Chrome").
 fn reflex_before_launch(text: &str, app_exists: impl Fn(&str) -> bool) -> bool {
@@ -1342,6 +1353,7 @@ impl<'a> Engine<'a> {
             log!("[end+{:>4} ms]   {app} needs vision (remembered): using the smart brain", ms(Instant::now()));
             smart = true;
         }
+        let drawing = is_drawing(text);
         self.fast.restore_cap();
         self.smart.restore_cap();
         if let Some(v) = &mut self.vision {
@@ -1352,6 +1364,12 @@ impl<'a> Engine<'a> {
         let mut heavy = self.vision.is_none() || needs_reasoning(text);
         if heavy && self.vision.is_some() && smart {
             log!("[end+{:>4} ms]   it needs reasoning: the smart brain starts (not the vision one)", ms(Instant::now()));
+        }
+        // Drawing: the smart brain with screenshots from the first step.
+        if drawing && !(smart && heavy) {
+            log!("[end+{:>4} ms]   it's a drawing: the smart brain starts, with screenshots", ms(Instant::now()));
+            smart = true;
+            heavy = true;
         }
         // An app that wasn't there gets one more turn of the same brain: it
         // should tell the user (or ask), not hand over to a costlier one.
@@ -1815,6 +1833,9 @@ impl<'a> Engine<'a> {
             // Tree actions move the agent cursor to elements: compare
             // screenshots only after steps that acted by pixels alone.
             let tree_acted = step_log.iter().any(|l| l.ends_with("-> ok") && l.matches(" -> ").count() >= 2);
+            // A pixel action ran this step (also next to tree actions: "click
+            // the Rectangle tool, drag on the canvas, done").
+            let pixel_acted = !points.is_empty();
             last_points = if tree_acted { Vec::new() } else { std::mem::take(&mut points) };
             if self.agent.memory {
                 for tip in learned.drain(..) {
@@ -1998,10 +2019,13 @@ impl<'a> Engine<'a> {
                 step_log.push(note.into());
                 history.push(note.into());
             }
-            // Clicked and said done in one reply, before any screenshot could
-            // show the click worked: the vision brain looks once more first.
-            if done && smart && !heavy && !last_points.is_empty() {
-                log!("[end+{:>4} ms]   the vision brain says done in the same reply as its click: checking the screen first", ms(Instant::now()));
+            // Clicked, dragged or scrolled by pixels and said done in one reply,
+            // before any screenshot could show it worked: look once more first
+            // (either brain; also when the reply had tree actions too, which
+            // the screen-diff above skips: "click Rectangle, drag, done" drew
+            // nothing and was taken at its word).
+            if done && smart && pixel_acted && !self.agent.dry_run {
+                log!("[end+{:>4} ms]   the {} brain says done in the same reply as a pixel action: checking the screen first", ms(Instant::now()), if heavy { "smart" } else { "vision" });
                 done = false;
                 step_log.push("(You replied done in the same reply as a pixel action, before seeing its effect. Check this screenshot: if the instruction is complete reply done, otherwise fix it.)".into());
             }
@@ -2893,7 +2917,7 @@ pub async fn live_until(
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, XmlLines, answers_note, is_cancel, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        Answer, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
         reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
     use std::collections::VecDeque;
@@ -2966,6 +2990,17 @@ mod tests {
         assert!(needs_reasoning("risolvi il puzzle"));
         assert!(!needs_reasoning("Make a new game"));
         assert!(!needs_reasoning("click the solver tab"));
+    }
+
+    #[test]
+    fn drawing_requests_are_recognised() {
+        assert!(is_drawing("Draw square"));
+        assert!(is_drawing("draw a house with a door"));
+        assert!(is_drawing("disegna un quadrato"));
+        assert!(is_drawing("make a flowchart of the login"));
+        assert!(!is_drawing("open the drawer"));
+        assert!(!is_drawing("withdraw 20 euros"));
+        assert!(!is_drawing("open Excalidraw"));
     }
 
     #[test]
