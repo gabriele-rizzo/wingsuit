@@ -1706,8 +1706,7 @@ impl<'a> Engine<'a> {
             }
             // A risky action waits for the user's OK.
             if let Some((action, id, reason)) = pending_confirm.take() {
-                log!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
-                emit(AgentEvent::Confirm(reason.clone()));
+                // (Shown and listened for since the line streamed in.)
                 let answer = if self.interactive {
                     let again = AgentEvent::Confirm(reason.clone());
                     match early_answer.take() {
@@ -2000,6 +1999,8 @@ impl<'a> Engine<'a> {
             if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
                 self.look(n.rect);
             }
+            log!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
+            emit(AgentEvent::Confirm(reason.clone()));
             if self.interactive {
                 EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2301,7 +2302,7 @@ pub async fn live_until(
             return;
         };
         if wake_word {
-            log!("mic: {}. Say \"Hey Wingsuit…\" or hold the push-to-talk keys. Ctrl+C to quit.", mic.device);
+            log!("mic: {}. Say \"Wingsuit…\" (or \"Hey Wingsuit…\") or hold the push-to-talk keys. Ctrl+C to quit.", mic.device);
         } else {
             log!("mic: {}. Hold the push-to-talk keys and talk; release to send. Ctrl+C to quit.", mic.device);
         }
