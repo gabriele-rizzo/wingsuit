@@ -22,6 +22,8 @@ mod pipeline;
 #[cfg(target_os = "macos")]
 mod apple;
 #[cfg(any(target_os = "macos", test))]
+mod pick;
+#[cfg(any(target_os = "macos", test))]
 mod resample;
 #[cfg(any(target_os = "macos", test))]
 mod vad;
