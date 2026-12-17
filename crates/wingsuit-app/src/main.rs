@@ -86,6 +86,9 @@ actions!(wingsuit, [
 
 /// Stop listening, then end the app: the tray's "Quit Wingsuit" and Cmd+Q.
 fn quit_app(cx: &mut App) {
+    if cx.global::<Shared>().preview.is_none() {
+        service::append_log("quit");
+    }
     cx.global_mut::<Shared>().service.stop();
     cx.quit();
 }
@@ -145,6 +148,9 @@ fn main() {
             instance: single.take(),
             access: Access::default(),
         });
+        // Tells a relaunch (macOS's "Quit & Reopen" after Screen Recording,
+        // a rebuild) from the service starting twice in the log.
+        service::append_log(&format!("Wingsuit started (pid {})", std::process::id()));
         // Starts listening, or opens the "needs access again" page.
         check_access(cx);
 
