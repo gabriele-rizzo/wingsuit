@@ -1,7 +1,7 @@
 //! App memory: what Wingsuit learned about each app, reused next time.
 //!
-//! One readable Markdown file per app in %APPDATA%\wingsuit\memory\ (edit or
-//! delete freely). Browsers are split by website, so YouTube and WhatsApp
+//! One readable Markdown file per app in %APPDATA%\wingsuit\memory\ (macOS:
+//! ~/Library/Application Support/wingsuit/memory; edit or delete freely). Browsers are split by website, so YouTube and WhatsApp
 //! knowledge stay apart. Two kinds of entries:
 //!
 //! - **Tips**: short notes the model writes with `learn <tip>` when it figured
@@ -146,8 +146,8 @@ pub struct Memory {
 
 impl Default for Memory {
     fn default() -> Self {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        Self { dir: base.join("wingsuit").join("memory") }
+        // (Was the temp folder on macOS, which is cleared on restart.)
+        Self { dir: crate::settings::dir().join("memory") }
     }
 }
 
