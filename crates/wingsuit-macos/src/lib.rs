@@ -372,6 +372,46 @@ impl Backend {
         snap.elements.get(&id)?.string("AXValue")
     }
 
+    /// The app a snapshot's window belongs to (as [`Backend::process_name`]).
+    pub fn app_name(&self, snap: &WindowSnapshot) -> String {
+        self.process_name(&snap.window)
+    }
+
+    /// Text of the selected rows in the window's tables, lists and outlines
+    /// (the processes picked in Activity Monitor). Read on demand: only for an
+    /// action that would end them.
+    pub fn selected_items(&self, snap: &WindowSnapshot) -> Vec<String> {
+        fn text(el: &AxElement, depth: usize, out: &mut Vec<String>) {
+            for a in ["AXTitle", "AXValue", "AXDescription"] {
+                if let Some(s) = el.string(a).filter(|s| !s.trim().is_empty()) {
+                    out.push(s);
+                }
+            }
+            if depth < 3 {
+                for c in el.children("AXChildren") {
+                    text(&c, depth + 1, out);
+                }
+            }
+        }
+        fn walk(n: &wingsuit_core::UiNode, snap: &WindowSnapshot, out: &mut Vec<String>) {
+            if let Some(el) = snap.elements.get(&n.id) {
+                if matches!(n.role.as_str(), "Table" | "Tree" | "List") {
+                    for row in el.children("AXSelectedRows").into_iter().chain(el.children("AXSelectedChildren")) {
+                        let mut parts = Vec::new();
+                        text(&row, 0, &mut parts);
+                        out.push(parts.join(" "));
+                    }
+                } else if matches!(n.role.as_str(), "ListItem" | "TreeItem") && el.boolean("AXSelected") == Some(true) {
+                    out.push(n.name.clone());
+                }
+            }
+            n.children.iter().for_each(|c| walk(c, snap, out));
+        }
+        let mut out = Vec::new();
+        walk(&snap.snapshot.root, snap, &mut out);
+        out
+    }
+
     /// Read the window's tree. The app's menu bar is added under the window
     /// (top-level menus, plus the items of an open menu).
     pub fn snapshot(&self, w: &Window) -> Result<WindowSnapshot> {

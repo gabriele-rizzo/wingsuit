@@ -132,17 +132,62 @@ fn conversation_open() -> bool {
 }
 
 /// "stop", "cancel", "fermati"…: interrupt instead of queueing.
+///
+/// The whole utterance must be a stop: stop words plus fillers ("no no stop",
+/// "wait, stop", "cancel that", "stop it please"). Anything else is an
+/// instruction and queues: "stop the music", and "Can you cancel?", which was
+/// "Can you castle?" misheard and cut a chess move short. A polite request
+/// ("can you stop?") only stops with the unmistakable words, not "cancel"
+/// or "wait", which sound like (or are) parts of instructions.
 fn is_stop(text: &str) -> bool {
+    const STOPS: &[&str] = &["stop", "cancel", "wait", "hold on", "never mind", "nevermind", "fermati", "ferma", "basta", "aspetta", "annulla"];
+    // Unmistakable even after "can you" / "please".
+    const FIRM: &[&str] = &["stop", "fermati", "ferma", "basta"];
+    const FILLERS: &[&str] = &["no", "please", "ok", "okay", "oh", "hey", "wingsuit", "now", "just", "it", "that", "this", "everything", "all", "right", "per", "favore", "dai", "tutto"];
+    const POLITE: &[&[&str]] = &[&["can", "you"], &["could", "you"], &["would", "you"], &["puoi"]];
     let t: String = text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().to_lowercase();
-    let t = t.trim();
-    // Only a short utterance is a stop ("stop", "no no stop", "wait, stop");
-    // "stop the music and open Spotify" is an instruction.
-    if t.split_whitespace().count() > 3 {
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 5 {
         return false;
     }
-    ["stop", "cancel", "wait", "hold on", "never mind", "nevermind", "fermati", "ferma", "basta", "aspetta", "annulla"]
-        .iter()
-        .any(|s| t == *s || t.starts_with(&format!("{s} ")) || t.ends_with(&format!(" {s}")) || t.contains(&format!(" {s} ")))
+    let mut polite = false;
+    for p in POLITE {
+        if words.starts_with(p) {
+            words.drain(..p.len());
+            polite = true;
+            break;
+        }
+    }
+    let (mut hits, mut firm) = (0, true);
+    let mut i = 0;
+    while i < words.len() {
+        if let Some(s) = STOPS.iter().find(|s| {
+            let n = s.split(' ').count();
+            words.len() >= i + n && words[i..i + n].join(" ") == **s
+        }) {
+            hits += 1;
+            firm &= FIRM.contains(s);
+            i += s.split(' ').count();
+        } else if FILLERS.contains(&words[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    hits > 0 && (!polite || firm)
+}
+
+/// What the model is told about speech heard without the wake phrase. It comes
+/// seconds after the user's last command, so it is usually their next one:
+/// "Pawn 2G6" in a chess game, "Can you close all of these?" after a search
+/// were ignored as background talk, and then needed the wake phrase. Ignoring
+/// the user costs a repeat; acting on the TV is rarer (long narration is
+/// dropped before this) and risky clicks are confirmed anyway.
+fn unaddressed_note(last: Option<&str>) -> String {
+    let after = last.map(|l| format!(" right after the last command ({})", win::short(l, 160))).unwrap_or_default();
+    format!(
+        "(Heard without the wake phrase{after}. It is most likely the user's next instruction: carry it out if it reads as a request about this computer, even terse or misheard (\"pawn to g6\", \"close all of these\"), especially when it continues what they were doing. Reply only ignore if it plainly isn't addressed to you: narration, a line from a video or the TV, the user talking to someone else. Never ignore a request just because you can't or shouldn't do it: say why, then done.)\n"
+    )
 }
 
 /// Turns multi-line tool-call XML into one action line:
@@ -634,6 +679,10 @@ impl<'a> Engine<'a> {
                         if wingsuit_core::safety::needs_confirmation(&action, target.and_then(|i| snap.snapshot.find(i))).is_some() {
                             return Err("a step needs your confirmation".into());
                         }
+                        if win::ends_wingsuit(&self.backend, &snap, &action, target, None) {
+                            self.say_cant_quit();
+                            return Err("a step would quit Wingsuit itself".into());
+                        }
                         if let Some(n) = target.and_then(|i| snap.snapshot.find(i)) {
                             self.look(n.rect);
                         }
@@ -648,6 +697,12 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Tell the user Wingsuit won't quit itself, and how they can.
+    fn say_cant_quit(&self) {
+        log!("wingsuit: {}", win::CANT_QUIT_MYSELF);
+        emit(AgentEvent::Say(win::CANT_QUIT_MYSELF.into()));
     }
 
     /// App memory key: process name, plus the website for browsers (from the
@@ -675,6 +730,12 @@ impl<'a> Engine<'a> {
             let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
             if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
                 self.look(n.rect);
+            }
+            if win::ends_wingsuit(&self.backend, snap, a, id, None) {
+                log!("[end+{:>4} ms]   x {} (refused: it would quit Wingsuit itself)", ms(Instant::now()), short_action(a));
+                self.say_cant_quit();
+                ok = false;
+                break;
             }
             first.get_or_insert(Instant::now());
             if self.agent.dry_run {
@@ -705,7 +766,7 @@ impl<'a> Engine<'a> {
         }
         m.push_str(&format!("Instruction: {text}\n"));
         if self.heard_unaddressed {
-            m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
+            m.push_str(&unaddressed_note(self.recent.back().map(String::as_str)));
         }
         // (Wingsuit's own windows aren't in the list.)
         let others: Vec<String> = open_windows
@@ -1093,7 +1154,11 @@ impl<'a> Engine<'a> {
         // the kept subscription resumed) once the model is asked, so the
         // no-model paths below never wait for it (see `watch`).
         // Which app (or website) this is, for app memory.
-        let app = self.app_key(&window, &snap);
+        // (Updated when the command moves to another app: what it learns there
+        // is about that app. "Pause the video" was filed under Finder, which
+        // was then marked as needing vision.)
+        let mut app = self.app_key(&window, &snap);
+        let mut app_moved = false;
         log!(
             "[end+{:>4} ms]   ready to plan (window {t_pick} ms, window titles {t_scan} ms, snapshot of {} elements {t_snap} ms, events later)",
             ms(Instant::now()),
@@ -1609,7 +1674,16 @@ impl<'a> Engine<'a> {
                     });
                 }
             }
-            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty());
+            let result = match done_rx.await.context("session stopped")? {
+                Ok(r) => r,
+                Err(e) => {
+                    log!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
+                    break;
+                }
+            };
+            // The last line without a newline: a complete action, unless the turn
+            // was cut off mid-line ("dr", "click_" were run as actions).
+            let tail = xml.feed(pending.trim()).filter(|l| !l.trim().is_empty() && !interrupted && !result.interrupted);
             if let Some(line) = tail {
                 self.handle_line(&line, &snap, frame.as_ref(), t0, &mut StepState {
                     step_log: &mut step_log,
@@ -1634,13 +1708,6 @@ impl<'a> Engine<'a> {
                     summary: &mut summary,
                 });
             }
-            let result = match done_rx.await.context("session stopped")? {
-                Ok(r) => r,
-                Err(e) => {
-                    log!("[end+{:>4} ms]   model error: {e:#}", ms(Instant::now()));
-                    break;
-                }
-            };
             log!("[end+{:>4} ms]   {brain_name} usage: {}", ms(Instant::now()), result.usage);
             self.total.add(&result.usage);
             self.brain_mut(smart, heavy).record(&result.usage);
@@ -1743,6 +1810,7 @@ impl<'a> Engine<'a> {
                         step_log.push(format!("{} {name} -> ok", if open { "open_app" } else { "switch_to" }));
                         step_log.push(format!("(now in the window \"{title}\")"));
                         window = w;
+                        app_moved = true;
                         self.watch(&window, t0);
                         // Getting to the right app is progress (it's checked
                         // before the switch runs).
@@ -1810,7 +1878,11 @@ impl<'a> Engine<'a> {
             }
             // A done that quotes on-screen text ("the title now reads \"X\"") is
             // checked like an expect; a claim that isn't there goes back once.
-            if done && !done_checked && !self.agent.dry_run {
+            // Not after pixel actions: there the tree doesn't show the content
+            // (a chess move list, a canvas) and the quote is read off the
+            // screenshot ("fxe6" was sent back, costing a step). Pixel dones
+            // are still checked by the unchanged-screen and same-reply rules.
+            if done && !done_checked && !pixels && !self.agent.dry_run {
                 done_checked = true;
                 let claims = summary.as_deref().map(quoted_claims).unwrap_or_default();
                 // (What it typed is on screen by definition; field text checks are slow.)
@@ -1880,6 +1952,9 @@ impl<'a> Engine<'a> {
                     break;
                 }
             };
+            if std::mem::take(&mut app_moved) {
+                app = self.app_key(&target_window, &snap);
+            }
         }
         if let Some(o) = &self.overlay {
             o.idle();
@@ -1990,6 +2065,15 @@ impl<'a> Engine<'a> {
         {
             log!("[end+{:>4} ms]   x {shown} (disabled)", ms(at));
             st.step_log.push(format!("{shown} -> FAILED: the element is disabled"));
+            return;
+        }
+        // Never quit Wingsuit itself: refused outright (no confirmation, --yes
+        // doesn't skip it), and the rest of the reply waits.
+        if win::ends_wingsuit(&self.backend, snap, &action, id, frame) {
+            log!("[end+{:>4} ms]   x {shown} (refused: it would quit Wingsuit itself)", ms(at));
+            self.say_cant_quit();
+            st.step_log.push(format!("{shown} -> {}", win::REFUSED_SELF));
+            *st.halted = true;
             return;
         }
         if !self.agent.yes
@@ -2624,7 +2708,7 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unfinished};
+    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unaddressed_note, unfinished};
 
     #[test]
     fn a_done_summary_quotes_what_should_be_on_screen() {
@@ -2664,6 +2748,15 @@ mod tests {
     }
 
     #[test]
+    fn unaddressed_speech_leans_towards_acting() {
+        let n = unaddressed_note(Some("\"Can you search for Wingsuit?\" -> done Search field shows \"Wingsuit\""));
+        assert!(n.contains("right after the last command (\"Can you search for Wingsuit?\""));
+        assert!(n.contains("most likely the user's next instruction"));
+        assert!(n.contains("Reply only ignore if"));
+        assert!(!unaddressed_note(None).contains("last command"));
+    }
+
+    #[test]
     fn stop_words_interrupt_everything_else_queues() {
         assert!(is_stop("Stop."));
         assert!(is_stop("wait"));
@@ -2671,6 +2764,17 @@ mod tests {
         assert!(is_stop("no no stop"));
         assert!(!is_stop("open a new tab"));
         assert!(!is_stop("stop the music player app and open spotify"));
+        assert!(is_stop("Wait, stop!"));
+        assert!(is_stop("Cancel that."));
+        assert!(is_stop("Stop it, please"));
+        assert!(is_stop("never mind"));
+        assert!(is_stop("Can you stop?"));
+        // Instructions that contain a stop word queue.
+        assert!(!is_stop("Can you cancel?"));
+        assert!(!is_stop("Can you cancel with the king and Rook?"));
+        assert!(!is_stop("stop the music"));
+        assert!(!is_stop("wait for the page"));
+        assert!(!is_stop(""));
     }
 
     #[test]

@@ -158,13 +158,18 @@ impl ClaudeSession {
         }
         let mut usage = Usage::default();
         let mut overthought = false;
+        // The reply's text has started: thinking is over.
+        let mut answering = false;
         while let Some(line) = self.proc.lines.next_line().await? {
             let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
             match ev["type"].as_str() {
-                // Running estimate of the turn's hidden thinking.
+                // Running estimate of the turn's hidden thinking. It can arrive
+                // after the answer has started (seen: a vision turn cut off 30 ms
+                // into "drag …", 10 times in one session, each costing a 2-4 s
+                // smart-brain retry): only a turn still thinking is cut off.
                 Some("system") if ev["subtype"] == "thinking_tokens" => {
                     let thought = ev["estimated_tokens"].as_u64().unwrap_or(0);
-                    if !overthought && self.thinking_cap.is_some_and(|cap| thought > cap) {
+                    if over_cap(self.thinking_cap, thought, answering, overthought) {
                         overthought = true;
                         let mut s = self.proc.stdin.lock().await;
                         let _ = s.write_all(format!("{}\n", interrupt_message()).as_bytes()).await;
@@ -174,6 +179,7 @@ impl ClaudeSession {
                 Some("stream_event") => {
                     let event = &ev["event"];
                     if let Some(text) = extract_text(event)? {
+                        answering |= !text.is_empty();
                         let _ = tx.send(text);
                     }
                     update_usage(event, &mut usage);
@@ -234,6 +240,12 @@ fn rotate_plan(used: bool, has_spare: bool) -> Rotate {
     }
 }
 
+/// Cut the turn off now: it is still thinking (no answer text yet), past the
+/// cap, and not already being cut off.
+fn over_cap(cap: Option<u64>, thought: u64, answering: bool, already: bool) -> bool {
+    !already && !answering && cap.is_some_and(|cap| thought > cap)
+}
+
 fn interrupt_message() -> Value {
     json!({ "type": "control_request", "request_id": "wingsuit-interrupt", "request": { "subtype": "interrupt" } })
 }
@@ -281,5 +293,15 @@ mod tests {
         assert_eq!(rotate_plan(false, true), Rotate::Keep);
         assert_eq!(rotate_plan(true, true), Rotate::TakeSpare);
         assert_eq!(rotate_plan(true, false), Rotate::Spawn);
+    }
+
+    #[test]
+    fn thinking_cap_only_cuts_a_turn_still_thinking() {
+        assert!(over_cap(Some(400), 401, false, false));
+        assert!(!over_cap(Some(400), 400, false, false));
+        assert!(!over_cap(None, 9_000, false, false));
+        // The answer has started (a late estimate): let it finish.
+        assert!(!over_cap(Some(400), 650, true, false));
+        assert!(!over_cap(Some(400), 650, false, true));
     }
 }

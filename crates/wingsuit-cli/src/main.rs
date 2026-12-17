@@ -1015,6 +1015,9 @@ mod win {
                                     std::thread::sleep(std::time::Duration::from_millis(pace));
                                 }
                             }
+                            if wingsuit_agent::helpers::ends_wingsuit(&backend, &snap, action, target_id, None) {
+                                anyhow::bail!("{}", wingsuit_agent::helpers::CANT_QUIT_MYSELF);
+                            }
                             if !dry_run {
                                 backend.execute(&snap, action, target_id)?;
                             }
@@ -1090,6 +1093,12 @@ mod win {
                         }
                     }
 
+                    if wingsuit_agent::helpers::ends_wingsuit(&backend, &snap, &action, target_id, None) {
+                        eprintln!("[{:>5} ms]   x {shown}  (refused: it would quit Wingsuit itself)", ms(at));
+                        eprintln!("{}", wingsuit_agent::helpers::CANT_QUIT_MYSELF);
+                        log.push(format!("step {step}: {shown} -> {}", wingsuit_agent::helpers::REFUSED_SELF));
+                        return;
+                    }
                     if let Some(n) = target_id.and_then(|id| snap.snapshot.find(id)) {
                         look(n.rect);
                         if pace > 0 {
