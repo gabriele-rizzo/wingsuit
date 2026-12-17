@@ -175,6 +175,19 @@ fn is_stop(text: &str) -> bool {
     hits > 0 && (!polite || firm)
 }
 
+/// What the model is told about speech heard without the wake phrase. It comes
+/// seconds after the user's last command, so it is usually their next one:
+/// "Pawn 2G6" in a chess game, "Can you close all of these?" after a search
+/// were ignored as background talk, and then needed the wake phrase. Ignoring
+/// the user costs a repeat; acting on the TV is rarer (long narration is
+/// dropped before this) and risky clicks are confirmed anyway.
+fn unaddressed_note(last: Option<&str>) -> String {
+    let after = last.map(|l| format!(" right after the last command ({})", win::short(l, 160))).unwrap_or_default();
+    format!(
+        "(Heard without the wake phrase{after}. It is most likely the user's next instruction: carry it out if it reads as a request about this computer, even terse or misheard (\"pawn to g6\", \"close all of these\"), especially when it continues what they were doing. Reply only ignore if it plainly isn't addressed to you: narration, a line from a video or the TV, the user talking to someone else. Never ignore a request just because you can't or shouldn't do it: say why, then done.)\n"
+    )
+}
+
 /// Turns multi-line tool-call XML into one action line:
 /// `<invoke name="wait">` / `<parameter name="ms">2000</parameter>` / `</invoke>`
 /// -> `wait 2000`. Other lines pass through.
@@ -732,7 +745,7 @@ impl<'a> Engine<'a> {
         }
         m.push_str(&format!("Instruction: {text}\n"));
         if self.heard_unaddressed {
-            m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
+            m.push_str(&unaddressed_note(self.recent.back().map(String::as_str)));
         }
         // (Wingsuit's own windows aren't in the list.)
         let others: Vec<String> = open_windows
@@ -2597,7 +2610,7 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unfinished};
+    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unaddressed_note, unfinished};
 
     #[test]
     fn a_done_summary_quotes_what_should_be_on_screen() {
@@ -2634,6 +2647,15 @@ mod tests {
         assert_eq!(unfinished("Seleziona la casella sopra la."), Some(HOLD_CONNECTOR));
         assert_eq!(unfinished("Select the square above it."), None);
         assert_eq!(unfinished("Open Chrome?"), None);
+    }
+
+    #[test]
+    fn unaddressed_speech_leans_towards_acting() {
+        let n = unaddressed_note(Some("\"Can you search for Wingsuit?\" -> done Search field shows \"Wingsuit\""));
+        assert!(n.contains("right after the last command (\"Can you search for Wingsuit?\""));
+        assert!(n.contains("most likely the user's next instruction"));
+        assert!(n.contains("Reply only ignore if"));
+        assert!(!unaddressed_note(None).contains("last command"));
     }
 
     #[test]
