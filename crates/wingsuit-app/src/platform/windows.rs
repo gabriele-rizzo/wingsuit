@@ -21,6 +21,8 @@ pub mod words {
 
 /// Tray icons are drawn in full colour (no template images on Windows).
 pub const TEMPLATE_ICONS: bool = false;
+/// Left click on the tray icon opens the window; the menu is on the right button.
+pub const MENU_ON_LEFT_CLICK: bool = false;
 
 /// First thing in `main`.
 pub fn init() {}

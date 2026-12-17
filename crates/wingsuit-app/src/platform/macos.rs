@@ -18,6 +18,8 @@ pub mod words {
 /// Idle and paused menu-bar icons are template images (macOS tints them for
 /// the menu bar); the coloured states are drawn against its appearance.
 pub const TEMPLATE_ICONS: bool = true;
+/// A menu-bar item opens its menu on a left click too ("Open Wingsuit" is in it).
+pub const MENU_ON_LEFT_CLICK: bool = true;
 
 /// First thing in `main`.
 pub fn init() {

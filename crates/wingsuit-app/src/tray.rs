@@ -211,8 +211,9 @@ impl Tray {
         let first = icon(TrayState::Idle, 0.0, taskbar)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            // Left click opens the window; the menu is on the right button.
-            .with_menu_on_left_click(false)
+            // Windows: left click opens the window, the menu is on the right
+            // button. macOS: both open the menu, like every menu-bar item.
+            .with_menu_on_left_click(platform::MENU_ON_LEFT_CLICK)
             .with_tooltip("Wingsuit")
             .with_icon(first)
             .build()?;
@@ -296,7 +297,9 @@ impl Tray {
             }
         }
         while let Ok(e) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e
+                && !platform::MENU_ON_LEFT_CLICK
+            {
                 out.push(TrayAction::Open);
             }
         }
