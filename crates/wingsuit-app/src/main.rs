@@ -575,7 +575,10 @@ const BAR_HEIGHT: f32 = 40.0;
 /// window and a double-click zooms it. `over_art` (the welcome page): no
 /// colour, no line, no name, so the art runs up under it.
 fn title_bar(name: Option<String>, over_art: bool) -> TitleBar {
-    let bar = TitleBar::new().h(px(BAR_HEIGHT)).text_color(rgb(0xa1a1aa));
+    // Its start: clear of the traffic lights on macOS (they end at 74px), the
+    // pages' own inset elsewhere.
+    let start = if cfg!(target_os = "macos") { 86.0 } else { 16.0 };
+    let bar = TitleBar::new().h(px(BAR_HEIGHT)).pl(px(start)).text_color(rgb(0xa1a1aa));
     let bar = if over_art {
         bar.bg(transparent_black()).border_color(transparent_black())
     } else {

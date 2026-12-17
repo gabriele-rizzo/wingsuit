@@ -231,13 +231,13 @@ impl Tray {
     pub fn new(toggles: Toggles) -> Result<Self> {
         let menu = Menu::new();
         let status = MenuItem::new("Starting…", false, None);
-        let open = MenuItem::new("Open Wingsuit", true, None);
+        let open = MenuItem::new("Open", true, None);
         let pause = MenuItem::new("Pause listening", true, None);
         let stop = MenuItem::new("Stop current task", false, None);
         let wake = CheckMenuItem::new("Listen for \"Hey Wingsuit\"", true, toggles.wake_word, None);
         let cursor = CheckMenuItem::new("Show the agent cursor", true, toggles.agent_cursor, None);
         let confirm = CheckMenuItem::new("Ask before risky clicks", true, toggles.confirm_risky, None);
-        let quit = MenuItem::new("Quit Wingsuit", true, None);
+        let quit = MenuItem::new("Quit", true, platform::quit_shortcut());
         menu.append(&status)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&open)?;

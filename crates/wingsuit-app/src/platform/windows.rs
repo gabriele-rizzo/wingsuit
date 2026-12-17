@@ -30,6 +30,11 @@ pub fn init() {}
 /// The window was opened or brought back.
 pub fn window_shown(_cx: &mut gpui_kit::App) {}
 
+/// No quit shortcut on the tray menu's Quit.
+pub fn quit_shortcut() -> Option<tray_icon::menu::accelerator::Accelerator> {
+    None
+}
+
 /// No quit shortcut: Alt+F4 and Ctrl+W close the window and the tray keeps
 /// running; the tray's Quit ends it.
 pub fn bind_keys(cx: &mut gpui_kit::App, _quit: impl gpui_kit::Action + Clone, close: impl gpui_kit::Action + Clone) {
