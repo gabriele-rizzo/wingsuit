@@ -9310,6 +9310,7 @@ dependencies = [
  "gpui-kit",
  "libc",
  "png",
+ "resvg",
  "serde",
  "serde_json",
  "tokio",

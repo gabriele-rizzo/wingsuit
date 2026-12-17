@@ -12,6 +12,7 @@
 
 mod art;
 mod checks;
+mod logo;
 mod platform;
 mod service;
 mod settings;
@@ -116,7 +117,7 @@ fn main() {
     };
     let mut single = single;
     // Closing the window keeps Wingsuit running in the tray: only Quit ends it.
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(QuitMode::Explicit);
+    let app = gpui_kit::application().with_assets(logo::Assets).with_quit_mode(QuitMode::Explicit);
     // macOS: opened again from Finder or the Dock while running.
     app.on_reopen(|cx| {
         if cx.has_global::<Shared>() && cx.global::<Shared>().preview.is_none() {
