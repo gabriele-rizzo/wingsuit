@@ -89,11 +89,12 @@ const STOP: &[&str] = &[
     "puoi", "the", "this", "that", "una", "uno", "della", "delle",
 ];
 
-/// Content words of an instruction.
+/// Content words of an instruction. Numbers and coordinates count however
+/// short ("set the volume to 20", "move the knight to d4").
 fn words(s: &str) -> Vec<String> {
     let mut v: Vec<String> = s
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() >= 3)
+        .filter(|w| w.len() >= 3 || w.chars().any(|c| c.is_ascii_digit()))
         .map(str::to_lowercase)
         .filter(|w| !STOP.contains(&w.as_str()))
         .collect();
@@ -110,6 +111,24 @@ fn similarity(a: &str, b: &str) -> f32 {
     }
     let common = wa.iter().filter(|w| wb.contains(w)).count() as f32;
     2.0 * common / (wa.len() + wb.len()) as f32
+}
+
+/// Whether a stored instruction means the same as a new one, closely enough
+/// to replay its steps without asking the model: the same content words. One
+/// extra word is tolerated only in longer instructions, and never a number:
+/// "Can you close the tab?" replayed "Close the emoji tab" (Escape), and
+/// "volume to 20" would have replayed "volume to 50".
+fn same_instruction(a: &str, b: &str) -> bool {
+    let (wa, wb) = (words(a), words(b));
+    if wa.is_empty() || wb.is_empty() {
+        return false;
+    }
+    let diff: Vec<&String> = wa.iter().filter(|w| !wb.contains(w)).chain(wb.iter().filter(|w| !wa.contains(w))).collect();
+    match diff.as_slice() {
+        [] => true,
+        [w] => wa.len().min(wb.len()) >= 4 && !w.chars().any(|c| c.is_ascii_digit()),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -266,12 +285,9 @@ impl Memory {
     /// replaying it without the model): its steps, if similar enough.
     pub fn replayable(&self, key: &str, instruction: &str) -> Option<Vec<String>> {
         let n = self.load(key);
-        let (score, steps) = n
-            .recipes
-            .iter()
-            .map(|(i, s)| (similarity(instruction, i), s))
-            .max_by(|a, b| a.0.total_cmp(&b.0))?;
-        (score >= 0.8).then(|| steps.split("; ").map(str::to_string).collect())
+        // The newest recipe wins (a later one for the same words is a correction).
+        let (_, steps) = n.recipes.iter().rev().find(|(i, _)| same_instruction(instruction, i))?;
+        Some(steps.split("; ").map(str::to_string).collect())
     }
 
     /// (apps, tips, recipes) stored.
@@ -342,6 +358,12 @@ mod tests {
             Some(vec!["click \"Sound\"".to_string(), "click \"Hard\"".to_string()])
         );
         assert!(m.replayable("chrome - solitaire", "pick easy mode").is_none());
+        // A different object or number is a different task.
+        m.record_recipe("helium", "Close the emoji tab", &["key Escape -> ok".into()]);
+        assert!(m.replayable("helium", "Can you close the tab?").is_none());
+        m.record_recipe("settings", "Set the volume to 50", &["set \"Volume\"#3 50 -> ok".into()]);
+        assert!(m.replayable("settings", "set the volume to 20").is_none());
+        assert!(m.replayable("settings", "please set the volume to 50").is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 
