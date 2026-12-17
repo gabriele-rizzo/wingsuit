@@ -75,20 +75,30 @@ pub struct Service {
     pub status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The settings it runs with (JSON), to tell a restart from a no-op.
+    running_with: Option<String>,
 }
 
 impl Service {
     pub fn new() -> Self {
-        Self { status: Arc::new(Mutex::new(Status::default())), stop: Arc::new(AtomicBool::new(true)), thread: None }
+        Self { status: Arc::new(Mutex::new(Status::default())), stop: Arc::new(AtomicBool::new(true)), thread: None, running_with: None }
     }
 
     pub fn running(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    /// (Re)start listening with these settings.
+    /// Listen with these settings: restarts if they changed, does nothing if
+    /// it already runs with them (startup, onboarding's "Try it" and
+    /// "Finish", Resume and regained permissions can all ask for it; one
+    /// microphone listener at a time).
     pub fn start(&mut self, activation: Activation, agent: AgentConfig) {
+        let with = serde_json::to_string(&(&activation, &agent)).ok();
+        if self.running() && with.is_some() && self.running_with == with {
+            return;
+        }
         self.stop();
+        self.running_with = with;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
         let status = self.status.clone();
@@ -103,6 +113,7 @@ impl Service {
     }
 
     pub fn stop(&mut self) {
+        self.running_with = None;
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
