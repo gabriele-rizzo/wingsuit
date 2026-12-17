@@ -33,7 +33,6 @@ pub enum TrayAction {
     WakeWord(bool),
     AgentCursor(bool),
     ConfirmRisky(bool),
-    OpenLog,
     Quit,
 }
 
@@ -54,7 +53,6 @@ pub struct Tray {
     wake: CheckMenuItem,
     cursor: CheckMenuItem,
     confirm: CheckMenuItem,
-    log: MenuId,
     quit: MenuId,
     shown: Option<(TrayState, (u8, u8, u8), u32)>,
     text: String,
@@ -239,7 +237,6 @@ impl Tray {
         let wake = CheckMenuItem::new("Listen for \"Hey Wingsuit\"", true, toggles.wake_word, None);
         let cursor = CheckMenuItem::new("Show the agent cursor", true, toggles.agent_cursor, None);
         let confirm = CheckMenuItem::new("Ask before risky clicks", true, toggles.confirm_risky, None);
-        let log = MenuItem::new("Open log", true, None);
         let quit = MenuItem::new("Quit Wingsuit", true, None);
         menu.append(&status)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -251,7 +248,6 @@ impl Tray {
         menu.append(&cursor)?;
         menu.append(&confirm)?;
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&log)?;
         menu.append(&quit)?;
         let taskbar = platform::bar_color();
         let first = icon(TrayState::Idle, 0.0, taskbar)?;
@@ -274,7 +270,6 @@ impl Tray {
             wake,
             cursor,
             confirm,
-            log: log.id().clone(),
             quit: quit.id().clone(),
             shown: None,
             text: String::new(),
@@ -336,8 +331,6 @@ impl Tray {
                 out.push(TrayAction::AgentCursor(self.cursor.is_checked()));
             } else if e.id == *self.confirm.id() {
                 out.push(TrayAction::ConfirmRisky(self.confirm.is_checked()));
-            } else if e.id == self.log {
-                out.push(TrayAction::OpenLog);
             } else if e.id == self.quit {
                 out.push(TrayAction::Quit);
             }

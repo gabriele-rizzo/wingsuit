@@ -25,6 +25,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::TitleBar;
 use gpui_kit::base::Disableable;
 use gpui_kit::*;
 
@@ -189,7 +190,6 @@ fn main() {
                                 tray::TrayAction::WakeWord(on) => change_settings(cx, |s| s.activation.wake_word = on),
                                 tray::TrayAction::AgentCursor(on) => change_settings(cx, |s| s.agent.no_overlay = !on),
                                 tray::TrayAction::ConfirmRisky(on) => change_settings(cx, |s| s.agent.yes = !on),
-                                tray::TrayAction::OpenLog => platform::open_file(&service::log_path()),
                                 tray::TrayAction::Quit => quit = true,
                             }
                         }
@@ -355,7 +355,17 @@ fn open_main_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(760.0), px(600.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Wingsuit".into()), ..Default::default() }),
+        // The window draws its own title bar (`title_bar`): the system's is
+        // hidden, macOS keeps its traffic lights over it, centred on its line,
+        // and on Windows the bar draws minimise, maximise and close itself
+        // (hit-tested by Windows, so snap layouts still show on maximise).
+        // The title is still the window's name in the taskbar and Mission Control.
+        titlebar: Some(TitlebarOptions {
+            title: Some("Wingsuit".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(14.0), px((BAR_HEIGHT - 12.0) / 2.0))),
+        }),
+        app_owns_titlebar_drag: true,
         ..Default::default()
     };
     let task = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| MainView::new(window, cx)));
@@ -555,6 +565,25 @@ fn logo_tile(size: f32) -> Div {
     div().flex().items_center().justify_center().size(px(size)).rounded(px(size * 185.0 / 824.0)).bg(rgb(0xffffff)).child(logo_mark(size * 0.58, 0x1c1c1c))
 }
 
+/// The title bar's height: macOS's traffic lights and Windows' buttons are
+/// centred in it.
+const BAR_HEIGHT: f32 = 40.0;
+
+/// The window's title bar, in the window's own colour with a hairline under
+/// it, the page's name in small muted type at its start (after the traffic
+/// lights on macOS), the window's buttons at its end on Windows. It moves the
+/// window and a double-click zooms it. `over_art` (the welcome page): no
+/// colour, no line, no name, so the art runs up under it.
+fn title_bar(name: Option<String>, over_art: bool) -> TitleBar {
+    let bar = TitleBar::new().h(px(BAR_HEIGHT)).text_color(rgb(0xa1a1aa));
+    let bar = if over_art {
+        bar.bg(transparent_black()).border_color(transparent_black())
+    } else {
+        bar.bg(rgb(0x0b0b0c)).border_color(rgb(0x1f1f23))
+    };
+    bar.child(div().text_size(px(12.5)).children(name))
+}
+
 /// The pages' header: the logo, light on the dark window, and the name.
 fn brand() -> Div {
     div().flex().items_center().gap_2().child(logo_mark(18.0, 0xfafafa)).child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit"))
@@ -603,7 +632,15 @@ impl Render for MainView {
             Page::Home if cx.global::<Shared>().access.page => self.access(cx).into_any_element(),
             Page::Home => self.home(cx).into_any_element(),
         };
-        div().size_full().bg(rgb(0x0b0b0c)).text_color(rgb(0xfafafa)).flex().flex_col().child(content)
+        let root = div().size_full().bg(rgb(0x0b0b0c)).text_color(rgb(0xfafafa));
+        let name = match self.page {
+            // The welcome page's art runs up under the bar.
+            Page::Onboarding(0) => return root.relative().child(content).child(div().absolute().top_0().left_0().right_0().child(title_bar(None, true))),
+            Page::Onboarding(step) => format!("Setup · {}", STEPS[step].name()),
+            Page::Home if cx.global::<Shared>().access.page => "Access".to_string(),
+            Page::Home => "Home".to_string(),
+        };
+        root.flex().flex_col().child(title_bar(Some(name), false)).child(div().flex_1().min_h_0().flex().flex_col().child(content))
     }
 }
 
@@ -653,7 +690,8 @@ impl MainView {
                             .on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(1), cx))),
                     ),
             )
-            .child(div().absolute().top(px(28.0)).left_0().right_0().flex().justify_center().child(Self::dots(0)))
+            // On the title bar's line, in its middle.
+            .child(div().absolute().top(px((BAR_HEIGHT - 5.0) / 2.0)).left_0().right_0().flex().justify_center().child(Self::dots(0)))
     }
 
     /// The onboarding steps as small dots (the current one a short bar).
