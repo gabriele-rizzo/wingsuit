@@ -267,7 +267,7 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
 
     // 4. Check the screen (after a moment for the UI to settle).
     std::thread::sleep(Duration::from_millis(500));
-    let (texts, fields, screen) = visible(&engine.backend, task);
+    let (texts, untabbed, fields, screen) = visible(&engine.backend, task);
     let front_title = engine.backend.foreground_window().ok().and_then(|w| w.get_name().ok()).map(|t| norm(&t)).unwrap_or_default();
     r.missing = task.check.iter().filter(|c| !texts.contains(&norm(c))).cloned().collect();
     r.missing.extend(task.check_exact.iter().filter(|c| !texts.lines().any(|l| l == norm(c))).map(|c| format!("exactly \"{c}\"")));
@@ -279,7 +279,9 @@ async fn run_task(engine: &mut Engine<'_>, task: &Task, round: usize, opts: &Eva
         }
     }
     r.missing.extend(task.check_title.iter().filter(|c| !front_title.contains(&norm(c))).map(|c| format!("title \"{c}\"")));
-    r.unexpected = task.check_absent.iter().filter(|c| texts.contains(&norm(c))).cloned().collect();
+    // Tab names don't count against check_absent: Notepad keeps old tabs
+    // (one named "the cat sat on the mat" failed every later run).
+    r.unexpected = task.check_absent.iter().filter(|c| untabbed.contains(&norm(c))).cloned().collect();
     if task.stop_after_ms.is_some() && stop_pressed.is_none() {
         r.missing.push("a stop (the task ended before the stop button)".into());
     }
@@ -356,9 +358,10 @@ fn run_lines(backend: &Backend, window: crate::platform::Window, lines: &[String
 }
 
 /// Everything readable in the checked windows, normalized and joined: element
-/// names, field values and window titles; each text field's (name, text);
-/// and a rendering for failure reports.
-fn visible(backend: &Backend, task: &Task) -> (String, Vec<(String, String)>, String) {
+/// names, field values and window titles; the same without tabs (TabItems and
+/// what's inside them); each text field's (name, text); and a rendering for
+/// failure reports.
+fn visible(backend: &Backend, task: &Task) -> (String, String, Vec<(String, String)>, String) {
     let mut windows = Vec::new();
     if let Some(title) = task.check_window.as_ref().or(task.app.as_ref())
         && let Ok(w) = backend.find_window(title)
@@ -369,36 +372,42 @@ fn visible(backend: &Backend, task: &Task) -> (String, Vec<(String, String)>, St
         windows.push(fg);
     }
     let mut texts = String::new();
+    let mut untabbed = String::new();
     let mut fields = Vec::new();
     let mut screen = String::new();
     for w in &windows {
-        texts.push_str(&norm(&w.get_name().unwrap_or_default()));
-        texts.push('\n');
+        let title = format!("{}\n", norm(&w.get_name().unwrap_or_default()));
+        texts.push_str(&title);
+        untabbed.push_str(&title);
         let Ok(snap) = backend.snapshot(w) else { continue };
         let mut nodes = Vec::new();
-        collect(&snap.snapshot.root, &mut nodes);
-        for n in nodes {
-            texts.push_str(&norm(&n.name));
-            texts.push('\n');
+        collect(&snap.snapshot.root, false, &mut nodes);
+        for (n, in_tab) in nodes {
+            let mut line = format!("{}\n", norm(&n.name));
             if n.editable
                 && !n.secret
                 && let Some(v) = backend.element_value(&snap, n.id).or_else(|| (!n.value.is_empty()).then(|| n.value.clone()))
             {
-                texts.push_str(&norm(&v));
-                texts.push('\n');
+                line.push_str(&format!("{}\n", norm(&v)));
                 fields.push((n.name.clone(), v));
+            }
+            texts.push_str(&line);
+            if !in_tab {
+                untabbed.push_str(&line);
             }
         }
         if screen.is_empty() {
             screen = snap.snapshot.render(RenderOptions { field_text: wingsuit_core::FieldText::All, ..Default::default() });
         }
     }
-    (texts, fields, screen)
+    (texts, untabbed, fields, screen)
 }
 
-fn collect<'a>(n: &'a wingsuit_core::UiNode, out: &mut Vec<&'a wingsuit_core::UiNode>) {
-    out.push(n);
-    n.children.iter().for_each(|c| collect(c, out));
+/// Every node, and whether it's a tab or inside one.
+fn collect<'a>(n: &'a wingsuit_core::UiNode, in_tab: bool, out: &mut Vec<(&'a wingsuit_core::UiNode, bool)>) {
+    let in_tab = in_tab || n.role == "TabItem";
+    out.push((n, in_tab));
+    n.children.iter().for_each(|c| collect(c, in_tab, out));
 }
 
 /// The task's recording through the speech pipeline in real time. Returns the
