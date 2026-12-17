@@ -7,13 +7,14 @@ its way around your apps while you speak.
 
 ## What you can do
 
-- **Talk to it.** Hold your push-to-talk shortcut, or say "Hey Wingsuit",
-  then say what you want done.
+- **Talk to it.** Hold your push-to-talk shortcut, or say "Wingsuit" (or
+  "Hey Wingsuit"), then say what you want done.
 - **Use any app.** It clicks buttons, fills in fields, types, uses menus and
   moves around websites.
 - **Open and switch apps.** "Open Notepad", "go to Chrome and open a new tab".
 - **Keep talking.** Follow-ups work without saying the wake phrase again.
-  Anything you say while it's busy waits its turn.
+  Anything you say while it's busy waits its turn. When it asks you
+  something, just answer: no wake phrase needed.
 - **Stop it anytime.** Say "stop", press Esc or grab the mouse.
 - **Stay in control.** It asks before risky actions like deleting, sending
   or paying, and asks you when it needs more information.

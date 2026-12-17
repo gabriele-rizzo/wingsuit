@@ -200,7 +200,7 @@ fn refresh_tray(cx: &mut App) {
             State::Asking => (tray::TrayState::Working, format!("Asking: {}", short(status.question.as_deref().unwrap_or("")))),
             State::Idle | State::Stopped => (
                 tray::TrayState::Idle,
-                if s.settings.activation.wake_word { format!("Ready: say \"Hey Wingsuit\" or hold {keys}") } else { format!("Ready: hold {keys} to talk") },
+                if s.settings.activation.wake_word { format!("Ready: say \"Wingsuit\" or hold {keys}") } else { format!("Ready: hold {keys} to talk") },
             ),
         }
     };
@@ -732,7 +732,7 @@ impl MainView {
                 let act = cx.global::<Shared>().settings.activation.clone();
                 card()
                     .child(title("How you start talking"))
-                    .child(body("Hold your push-to-talk shortcut while you speak, or just say \"Hey Wingsuit\" followed by what you want."))
+                    .child(body("Hold your push-to-talk shortcut while you speak, or just say \"Wingsuit\" (or \"Hey Wingsuit\") followed by what you want."))
                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Push-to-talk shortcut"))
                     .child(
                         div()
