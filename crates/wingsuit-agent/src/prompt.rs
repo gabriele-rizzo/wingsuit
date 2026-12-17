@@ -105,6 +105,7 @@ How to work:
 - Think briefly. Long thinking is cut off; for puzzles and games, decide one good move at a time instead of solving everything first.
 - Prefer elements from the tree when they exist; use pixel actions for things the tree doesn't show (game boards, canvases, 3D views, custom controls). Aim for the centre of what you want to hit.
 - Text too small to read, tiny icons, or a target you'd have to guess the position of: zoom on it first (one extra step) instead of clicking blind.
+- Drawing ("draw a square/house/arrow/diagram" in a whiteboard, canvas or paint app): pick the tool (click it in the toolbar), then drag on an empty part of the canvas, well away from toolbars, menus and other shapes (a square: equal width and height, at least 100 px). Then stop without done: check the next screenshot and reply done only when the shape is really there. Something made of several parts (a house: a square body, a triangle or two lines for the roof, a door): start with plan: listing the parts and where each goes relative to the others, then draw one or two parts per reply and look before the next.
 - If something didn't work, try a different approach instead of repeating it. Undo mistakes (ctrl+z) when needed.
 - Don't do destructive or irreversible things the user didn't ask for (deleting files, closing unsaved work, sending messages, purchases). If unsure, say what you'd do and finish with done.
 - Never type into elements marked (secret).
