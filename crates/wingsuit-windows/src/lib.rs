@@ -396,7 +396,8 @@ impl Backend {
         }
         // Our own mouse movement must not look like the user taking over.
         stop::agent_input(match action {
-            Action::Drag(..) => 1200,
+            // A drag rests, presses and moves for up to ~1 s (wingsuit_core::pointer).
+            Action::Drag(..) => 2000,
             _ => 400,
         });
         let r = self.execute_inner(snap, action, target, frame);
@@ -452,10 +453,9 @@ impl Backend {
             Action::Hover(x, y) => mouse().move_to(&at(*x, *y)?)?,
             Action::Drag(x1, y1, x2, y2) => {
                 let (a, b) = (at(*x1, *y1)?, at(*x2, *y2)?);
-                // A visible, stepped drag: many apps ignore instant jumps.
-                let m = Mouse::new().move_time(250).interval(30);
-                m.move_to(&a)?;
-                m.drag_to(uiautomation::inputs::MouseButton::LEFT, &b)?;
+                // Synthetic input goes to whatever is under the pointer.
+                bring_forward(&snap.window);
+                vision::drag((a.get_x(), a.get_y()), (b.get_x(), b.get_y()))?;
             }
             Action::Scroll(x, y, n) => {
                 let p = at(*x, *y)?;

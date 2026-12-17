@@ -450,7 +450,8 @@ impl Backend {
             bail!("stopped by the user");
         }
         stop::agent_input(match action {
-            Action::Drag(..) => 1200,
+            // A drag rests, presses and moves for up to ~1 s (wingsuit_core::pointer).
+            Action::Drag(..) => 2000,
             _ => 400,
         });
         let r = self.execute_inner(snap, action, target, frame);

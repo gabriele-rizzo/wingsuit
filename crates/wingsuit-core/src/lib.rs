@@ -8,6 +8,7 @@
 pub mod grid;
 pub mod action;
 pub mod fuzzy;
+pub mod pointer;
 pub mod reflex;
 pub mod safety;
 pub mod stop;

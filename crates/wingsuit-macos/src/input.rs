@@ -157,23 +157,36 @@ pub fn scroll(x: f64, y: f64, notches: i32) -> Result<()> {
     Ok(())
 }
 
-/// Press at one point, move in steps (many apps ignore jumps), release at another.
+/// Press at one point, move in steps, release at another, with the rests
+/// web canvases need (see [`wingsuit_core::pointer`], shared with Windows).
 pub fn drag(from: (f64, f64), to: (f64, f64)) -> Result<()> {
+    use wingsuit_core::pointer;
     let ev = |t: CGEventType, x: f64, y: f64| -> Result<()> {
         let e = CGEvent::new_mouse_event(source()?, t, CGPoint::new(x, y), CGMouseButton::Left).map_err(|_| anyhow!("can't create a mouse event"))?;
+        // A single press (Chromium reads the click count off every event).
+        e.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
         e.post(CGEventTapLocation::HID);
         Ok(())
     };
     move_to(from.0, from.1)?;
+    std::thread::sleep(pointer::BEFORE_DOWN);
     ev(CGEventType::LeftMouseDown, from.0, from.1)?;
-    let steps = 12;
-    for i in 1..=steps {
-        let t = i as f64 / steps as f64;
-        ev(CGEventType::LeftMouseDragged, from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t)?;
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    ev(CGEventType::LeftMouseUp, to.0, to.1)?;
-    Ok(())
+    std::thread::sleep(pointer::AFTER_DOWN);
+    let moved = (|| -> Result<()> {
+        for (x, y) in pointer::drag_path(from, to) {
+            if crate::stop::requested() {
+                bail!("stopped by the user");
+            }
+            ev(CGEventType::LeftMouseDragged, x, y)?;
+            std::thread::sleep(pointer::STEP);
+        }
+        Ok(())
+    })();
+    std::thread::sleep(pointer::BEFORE_UP);
+    // Always let go, even when stopped halfway.
+    let up = ev(CGEventType::LeftMouseUp, to.0, to.1);
+    std::thread::sleep(pointer::AFTER_UP);
+    moved.and(up)
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]

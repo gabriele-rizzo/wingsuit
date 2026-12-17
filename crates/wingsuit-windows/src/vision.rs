@@ -77,6 +77,41 @@ fn grab<T>(rect: Rect, f: impl FnOnce(&[u8]) -> T) -> Result<T> {
     Ok(raw)
 }
 
+/// Left-button drag between two screen points, with the rests web canvases
+/// need (see [`wingsuit_core::pointer`], shared with macOS).
+pub fn drag(from: (i32, i32), to: (i32, i32)) -> Result<()> {
+    use uiautomation::inputs::Mouse;
+    use uiautomation::types::Point;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, SendInput};
+    use wingsuit_core::pointer;
+    let button = |flags: MOUSE_EVENT_FLAGS| {
+        let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } } };
+        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+    };
+    // move_time 0: one absolute SendInput move per call.
+    let m = Mouse::new().move_time(0).interval(0);
+    m.move_to(&Point::new(from.0, from.1))?;
+    std::thread::sleep(pointer::BEFORE_DOWN);
+    button(MOUSEEVENTF_LEFTDOWN);
+    std::thread::sleep(pointer::AFTER_DOWN);
+    let path = pointer::drag_path((from.0 as f64, from.1 as f64), (to.0 as f64, to.1 as f64));
+    let moved = (|| -> Result<()> {
+        for (x, y) in path {
+            if crate::stop::requested() {
+                anyhow::bail!("stopped by the user");
+            }
+            m.move_to(&Point::new(x.round() as i32, y.round() as i32))?;
+            std::thread::sleep(pointer::STEP);
+        }
+        Ok(())
+    })();
+    std::thread::sleep(pointer::BEFORE_UP);
+    // Always let go, even when stopped halfway.
+    button(MOUSEEVENTF_LEFTUP);
+    std::thread::sleep(pointer::AFTER_UP);
+    moved
+}
+
 /// Mouse wheel at a screen point: positive = scroll up, negative = down (notches).
 pub fn wheel(x: i32, y: i32, notches: i32) -> Result<()> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput};
