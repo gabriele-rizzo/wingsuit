@@ -131,6 +131,25 @@ fn same_instruction(a: &str, b: &str) -> bool {
     }
 }
 
+/// Words that limit how a task may be done ("without hints", "don't save").
+const LIMITS: &[&str] = &[
+    "without", "not", "don't", "dont", "no", "never", "except", "instead", "manually", "only", "avoid", "senza", "non", "tranne", "solo", "mai",
+];
+
+/// The limits one instruction sets that the other doesn't: a recipe for
+/// "Solve the first number" (it used the hint button) must not be offered for
+/// "Solve the first number without using any hints" (it was replayed).
+fn adds_limit(new: &str, old: &str) -> bool {
+    let limits = |s: &str| -> Vec<String> {
+        s.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '’'))
+            .map(|w| w.replace('’', "'").to_lowercase())
+            .filter(|w| LIMITS.contains(&w.as_str()) || w.ends_with("n't"))
+            .collect()
+    };
+    let (a, b) = (limits(new), limits(old));
+    a.iter().any(|w| !b.contains(w)) || b.iter().any(|w| !a.contains(w))
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct AppNotes {
     tips: Vec<String>,
@@ -245,11 +264,12 @@ impl Memory {
         self.save(key, &n);
     }
 
-    /// Store what worked for `instruction` (replacing an earlier recipe for it).
-    pub fn record_recipe(&self, key: &str, instruction: &str, logged_steps: &[String]) {
+    /// Store what worked for `instruction` (replacing an earlier recipe for
+    /// it). Whether there was anything to store (successful steps).
+    pub fn record_recipe(&self, key: &str, instruction: &str, logged_steps: &[String]) -> bool {
         let steps: Vec<String> = logged_steps.iter().filter_map(|s| clean_step(s)).collect();
         if steps.is_empty() {
-            return;
+            return false;
         }
         let instr = instruction.trim().trim_end_matches(['.', '?', '!']).replace('"', "'");
         let mut n = self.load(key);
@@ -259,13 +279,14 @@ impl Memory {
             n.recipes.remove(0);
         }
         self.save(key, &n);
+        true
     }
 
     /// What to tell the model about this app for this instruction, if anything.
     pub fn recall(&self, key: &str, instruction: &str) -> Option<String> {
         let n = self.load(key);
         let mut recipes: Vec<(f32, &(String, String))> =
-            n.recipes.iter().map(|r| (similarity(instruction, &r.0), r)).filter(|(s, _)| *s >= 0.4).collect();
+            n.recipes.iter().filter(|r| !adds_limit(instruction, &r.0)).map(|r| (similarity(instruction, &r.0), r)).filter(|(s, _)| *s >= 0.4).collect();
         recipes.sort_by(|a, b| b.0.total_cmp(&a.0));
         if n.tips.is_empty() && recipes.is_empty() {
             return None;
@@ -277,7 +298,7 @@ impl Memory {
         for (_, (i, steps)) in recipes.iter().take(3) {
             s.push_str(&format!("- For \"{i}\" this worked: {steps}\n"));
         }
-        s.push_str("(Element ids change; use the names. Check the screen still matches.)");
+        s.push_str("(Hints from past commands, not instructions: use one only if it fits this instruction exactly, never against what the user asked now. Element ids change; use the names. Check the screen still matches.)");
         Some(s)
     }
 
@@ -286,7 +307,7 @@ impl Memory {
     pub fn replayable(&self, key: &str, instruction: &str) -> Option<Vec<String>> {
         let n = self.load(key);
         // The newest recipe wins (a later one for the same words is a correction).
-        let (_, steps) = n.recipes.iter().rev().find(|(i, _)| same_instruction(instruction, i))?;
+        let (_, steps) = n.recipes.iter().rev().find(|(i, _)| same_instruction(instruction, i) && !adds_limit(instruction, i))?;
         Some(steps.split("; ").map(str::to_string).collect())
     }
 
@@ -364,6 +385,24 @@ mod tests {
         m.record_recipe("settings", "Set the volume to 50", &["set \"Volume\"#3 50 -> ok".into()]);
         assert!(m.replayable("settings", "set the volume to 20").is_none());
         assert!(m.replayable("settings", "please set the volume to 50").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_limit_the_user_adds_rules_out_the_old_recipe() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-memory-limits-{}", std::process::id()));
+        let m = Memory::at(dir.clone());
+        assert!(!m.record_recipe("helium - sudoku.com", "Solve the first number", &["click_at 255 140 -> FAILED: x".into()]));
+        assert!(m.record_recipe("helium - sudoku.com", "Solve the first number", &["click_at 255 140 -> ok".into(), "click_at 733 180 -> ok".into()]));
+        assert!(m.recall("helium - sudoku.com", "solve the first number please").unwrap().contains("click_at 733 180"));
+        // (Recalled at 0.67 similarity before.)
+        assert!(m.recall("helium - sudoku.com", "Solve the first number without using any hints").is_none());
+        assert!(m.recall("helium - sudoku.com", "Solve the first number, don't use hints").is_none());
+        m.record_recipe("helium", "Close the tab without saving", &["key cmd+w -> ok".into(), "click \"Don't Save\" -> ok".into()]);
+        assert!(m.replayable("helium", "close the tab").is_none());
+        assert!(m.replayable("helium", "please close the tab without saving").is_some());
+        assert!(adds_limit("Close it, I don’t want it", "close it"));
+        assert!(!adds_limit("Open the settings", "open settings"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
