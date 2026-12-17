@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use wingsuit_core::stop::{agent_input, agent_moving, request, requested, reset};
+pub use wingsuit_core::stop::{agent_input, agent_moving, answering, request, requested, reset, set_answering};
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
 

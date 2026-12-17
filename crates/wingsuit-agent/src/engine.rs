@@ -177,6 +177,35 @@ fn is_stop(text: &str) -> bool {
     hits > 0 && (!polite || firm)
 }
 
+/// "never mind", "forget it", "lascia stare"…: said as the answer to a
+/// question, it dismisses the question and ends the command. The whole
+/// utterance must be one (with fillers), like [`is_stop`]: "cancel the
+/// meeting" or "no, the second one" are answers.
+fn is_cancel(text: &str) -> bool {
+    const CANCELS: &[&str] = &[
+        "never mind", "nevermind", "cancel", "stop", "forget it", "forget about it", "nothing", "lascia stare", "lascia perdere", "annulla", "niente",
+        "basta", "lascia", "fermati", "non importa",
+    ];
+    const FILLERS: &[&str] = &["no", "please", "ok", "okay", "oh", "hey", "wingsuit", "just", "it", "that", "all", "thanks", "thank", "you", "dai", "grazie", "allora", "per", "favore"];
+    let t: String = text.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().to_lowercase();
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.is_empty() || words.len() > 6 {
+        return false;
+    }
+    let (mut i, mut hits) = (0, 0);
+    while i < words.len() {
+        if let Some(c) = CANCELS.iter().filter(|c| words[i..].starts_with(&c.split(' ').collect::<Vec<_>>())).max_by_key(|c| c.len()) {
+            hits += 1;
+            i += c.split(' ').count();
+        } else if FILLERS.contains(&words[i]) {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    hits > 0
+}
+
 /// What the model is told about speech heard without the wake phrase. It comes
 /// seconds after the user's last command, so it is usually their next one:
 /// "Pawn 2G6" in a chess game, "Can you close all of these?" after a search
@@ -1159,6 +1188,7 @@ impl<'a> Engine<'a> {
         self.last_command_end = Some(Instant::now());
         // (A question asked mid-reply, then interrupted, left it set.)
         EXPECT_REPLY.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::platform::stop::set_answering(false);
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         // Keep the conversation open for a follow-up without the wake phrase,
         // unless what we heard wasn't for us: then a video talking on can't
@@ -1853,7 +1883,15 @@ impl<'a> Engine<'a> {
                     let again = AgentEvent::Confirm(reason.clone());
                     match early_answer.take() {
                         Some(a) => Some(a),
-                        None => listen_answer(&mut voice, Duration::from_secs(30), &again).await,
+                        None => match listen_answer(&mut voice, Duration::from_secs(30), &again).await {
+                            Answer::Said(a) => Some(a),
+                            Answer::Cancelled(how) => {
+                                log!("  cancelled ({how})");
+                                stopped = true;
+                                break;
+                            }
+                            Answer::Silence => None,
+                        },
                     }
                 } else {
                     blocked = Some(format!("confirmation: {reason}"));
@@ -1913,19 +1951,25 @@ impl<'a> Engine<'a> {
             // The model asked something: get the answer and keep going.
             // (Already shown and listened for since the ask line streamed in.)
             if let Some(q) = question.take() {
-                log!("  (answer: {})", self.answer_hint);
+                log!("  (answer: {}; Esc or \"never mind\" to cancel)", self.answer_hint);
                 let answer = if self.interactive {
                     let again = AgentEvent::Asking(q.clone());
                     match early_answer.take() {
-                        Some(a) => Some(a),
+                        Some(a) if is_cancel(&a) => Answer::Cancelled(format!("you said \"{}\"", a.trim())),
+                        Some(a) => Answer::Said(a),
                         None => listen_answer(&mut voice, ANSWER_WINDOW, &again).await,
                     }
                 } else {
                     blocked = Some(format!("question: {q}"));
-                    None
+                    Answer::Silence
                 };
                 match answer {
-                    Some(a) => {
+                    Answer::Cancelled(how) => {
+                        log!("  question dismissed ({how}): stopping");
+                        stopped = true;
+                        break;
+                    }
+                    Answer::Said(a) => {
                         log!("[end+{:>4} ms]   you answered: {a}", ms(Instant::now()));
                         step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\" (part of the instruction now: keep to any limit it sets)"));
                         // Answering is talking to us: the speech was meant for
@@ -1938,7 +1982,7 @@ impl<'a> Engine<'a> {
                         vision_stalled = false;
                         fast_progress = true;
                     }
-                    None => {
+                    Answer::Silence => {
                         log!("  no answer: stopping");
                         break;
                     }
@@ -2183,6 +2227,7 @@ impl<'a> Engine<'a> {
             emit(AgentEvent::Confirm(reason.clone()));
             if self.interactive {
                 EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                crate::platform::stop::set_answering(true);
             }
             *st.pending_confirm = Some((action, id, reason));
             *st.halted = true;
@@ -2253,6 +2298,7 @@ impl<'a> Engine<'a> {
                 emit(AgentEvent::Asking(q.clone()));
                 if self.interactive {
                     EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::platform::stop::set_answering(true);
                 }
                 *st.question = Some(q);
                 *st.halted = true;
@@ -2317,42 +2363,77 @@ struct StepState<'s> {
     summary: &'s mut Option<String>,
 }
 
+/// How waiting for the user's answer ended.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    Said(String),
+    /// Dismissed: Esc, the menu's Stop, or "never mind" (what happened).
+    Cancelled(String),
+    /// Nothing within the time limit, or the voice input ended.
+    Silence,
+}
+
 /// Wait for the user's answer: the next spoken utterance in live mode, or a
-/// typed line otherwise. `None` on timeout.
+/// typed line otherwise. Esc (or the menu's "Stop current task") and a
+/// cancel phrase ("never mind") end it at once; moving the mouse doesn't.
 /// While waiting, the answer's live transcript and then the final one go to
 /// the caption like a command's; noise that transcribes to nothing puts
 /// `question` back on screen.
-async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration, question: &AgentEvent) -> Option<String> {
+async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration, question: &AgentEvent) -> Answer {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             EXPECT_REPLY.store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::platform::stop::set_answering(false);
         }
     }
     EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::platform::stop::set_answering(true);
     let _reset = Reset;
     let deadline = tokio::time::Instant::now() + timeout;
+    let stopped = || crate::platform::stop::requested().then(|| Answer::Cancelled("stopped (Esc or the menu)".into()));
+    let said = |text: String| {
+        if is_cancel(&text) {
+            Answer::Cancelled(format!("you said \"{}\"", text.trim()))
+        } else {
+            emit(AgentEvent::Answered(text.clone()));
+            Answer::Said(text)
+        }
+    };
     match voice {
         Some((rx, _)) => loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(Voice::Final { text, .. })) if !text.trim().is_empty() => {
-                    emit(AgentEvent::Answered(text.clone()));
-                    return Some(text);
-                }
-                Ok(Some(Voice::Final { .. })) => emit(question.clone()),
-                Ok(Some(Voice::Partial(t, _))) => emit(AgentEvent::Partial(t)),
-                Ok(Some(Voice::End)) | Ok(None) | Err(_) => return None,
-                Ok(Some(Voice::SpeechStart)) => continue,
+            if let Some(a) = stopped() {
+                return a;
+            }
+            let tick = tokio::time::sleep(Duration::from_millis(50));
+            tokio::select! {
+                v = tokio::time::timeout_at(deadline, rx.recv()) => match v {
+                    Ok(Some(Voice::Final { text, .. })) if !text.trim().is_empty() => return said(text),
+                    Ok(Some(Voice::Final { .. })) => emit(question.clone()),
+                    Ok(Some(Voice::Partial(t, _))) => emit(AgentEvent::Partial(t)),
+                    Ok(Some(Voice::End)) | Ok(None) | Err(_) => return Answer::Silence,
+                    Ok(Some(Voice::SpeechStart)) => continue,
+                },
+                _ = tick => {}
             }
         },
         None => {
-            let read = tokio::task::spawn_blocking(|| {
+            let mut read = tokio::task::spawn_blocking(|| {
                 let mut s = String::new();
                 std::io::stdin().read_line(&mut s).ok().map(|_| s.trim().to_string())
             });
-            match tokio::time::timeout_at(deadline, read).await {
-                Ok(Ok(Some(s))) if !s.is_empty() => Some(s),
-                _ => None,
+            loop {
+                if let Some(a) = stopped() {
+                    return a;
+                }
+                let tick = tokio::time::sleep(Duration::from_millis(50));
+                tokio::select! {
+                    r = tokio::time::timeout_at(deadline, &mut read) => return match r {
+                        Ok(Ok(Some(s))) if !s.is_empty() => said(s),
+                        _ => Answer::Silence,
+                    },
+                    _ = tick => {}
+                }
             }
         }
     }
@@ -2811,9 +2892,11 @@ pub async fn live_until(
 #[cfg(test)]
 mod tests {
     use super::{
-        HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, answers_note, is_stop, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        Answer, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, XmlLines, answers_note, is_cancel, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
         reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
     use wingsuit_core::{Snapshot, UiNode};
 
     #[test]
@@ -2826,6 +2909,44 @@ mod tests {
         // ...only in the note that comes with such speech.
         assert!(unaddressed_note(None).contains("Reply only ignore if"));
         assert!(super::IGNORE_REFUSED.contains("meant for you"));
+    }
+
+    #[test]
+    fn cancel_phrases_dismiss_a_question_answers_dont() {
+        for c in ["never mind", "Never mind.", "cancel", "Stop!", "forget it", "no, forget about it", "lascia stare", "Annulla", "niente", "basta", "lascia perdere", "nothing, thanks", "ok never mind"] {
+            assert!(is_cancel(c), "{c}");
+        }
+        for a in ["no", "yes", "cancel the meeting", "the second one", "stop the music", "use another hint", "nothing on this page works", ""] {
+            assert!(!is_cancel(a), "{a}");
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_an_answer_ends_on_a_cancel_phrase_or_esc() {
+        let q = crate::events::AgentEvent::Asking("Which app?".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut stash = VecDeque::new();
+        let final_of = |t: &str| Voice::Final { text: t.into(), speech_end: Instant::now(), addressed: true };
+        // An answer.
+        tx.send(final_of("open Rendimento")).unwrap();
+        let mut voice = Some((&mut rx, &mut stash));
+        assert_eq!(listen_answer(&mut voice, Duration::from_secs(5), &q).await, Answer::Said("open Rendimento".into()));
+        assert!(!crate::platform::stop::answering());
+        // "never mind" dismisses it.
+        tx.send(final_of("Never mind.")).unwrap();
+        assert!(matches!(listen_answer(&mut voice, Duration::from_secs(5), &q).await, Answer::Cancelled(_)));
+        // Esc (or the menu's Stop) while nobody talks: at once, not after the time limit.
+        let started = Instant::now();
+        let esc = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::platform::stop::request();
+        });
+        assert!(matches!(listen_answer(&mut voice, Duration::from_secs(30), &q).await, Answer::Cancelled(_)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        esc.await.unwrap();
+        crate::platform::stop::reset();
+        // Silence: no answer when the time is up.
+        assert_eq!(listen_answer(&mut voice, Duration::from_millis(100), &q).await, Answer::Silence);
     }
 
     #[test]

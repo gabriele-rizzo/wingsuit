@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use wingsuit_core::stop::{agent_input, agent_moving, request, requested, reset};
+pub use wingsuit_core::stop::{agent_input, agent_moving, answering, request, requested, reset, set_answering};
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
@@ -26,11 +26,12 @@ pub fn watch_keys() {
                 }
                 was_down = down;
             }
-            // The user grabbed the mouse while the agent is acting: hand back control.
+            // The user grabbed the mouse while the agent is acting: hand back
+            // control. Not while a question waits: they may be looking around.
             let mouse = crate::input::mouse_location();
             if let (Some(a), Some(b)) = (last_mouse, mouse) {
                 let moved = (a.0 - b.0).abs() + (a.1 - b.1).abs() > 3.0;
-                if moved && !agent_moving() && crate::overlay::showing() {
+                if moved && !agent_moving() && !answering() && crate::overlay::showing() {
                     request();
                 }
             }
