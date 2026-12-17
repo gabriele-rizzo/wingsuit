@@ -76,7 +76,10 @@ pub enum VoiceEvent {
     /// `pausing`: the speaker just went quiet (the utterance may be over;
     /// the final transcript follows if the silence lasts).
     Partial { text: String, at: Instant, decode: Duration, pausing: bool },
-    Final { text: String, at: Instant, decode: Duration, audio: Duration },
+    /// `speech_end`: when the speaker stopped (the last loud audio; with
+    /// push-to-talk, the end of the turn), before the silence that ended the
+    /// utterance and the decode.
+    Final { text: String, at: Instant, decode: Duration, audio: Duration, speech_end: Instant },
 }
 
 /// Longest utterance in VAD mode before it's cut and transcribed.

@@ -78,7 +78,8 @@ impl Pipeline {
                             self.feed(&pre);
                         }
                         Edge::End if self.session.is_some() => {
-                            events.extend(self.finish());
+                            // The VAD ends an utterance after this much quiet.
+                            events.extend(self.finish(self.config.min_silence));
                             return events;
                         }
                         _ => {}
@@ -89,7 +90,7 @@ impl Pipeline {
                     if let Some(vad) = &mut self.vad {
                         vad.force_end();
                     }
-                    events.extend(self.finish());
+                    events.extend(self.finish(Duration::ZERO));
                     return events;
                 }
             }
@@ -109,6 +110,10 @@ impl Pipeline {
     /// recognizer streams, so partials cost nothing extra.
     pub fn set_partial_window(&mut self, _window: Option<Duration>) {}
 
+    /// Parakeet only, like [`Self::set_partial_window`]: the streaming
+    /// recognizer has already decoded the audio when the utterance ends.
+    pub fn set_wake_check(&mut self, _check: Option<fn(&str) -> bool>) {}
+
     /// Forget the utterance in progress (after skipping audio the pipeline
     /// fell behind on).
     pub fn reset(&mut self) {
@@ -126,7 +131,7 @@ impl Pipeline {
             self.session = None;
             return None;
         }
-        self.finish()
+        self.finish(Duration::ZERO)
     }
 
     fn begin(&mut self, events: &mut Vec<VoiceEvent>) {
@@ -143,7 +148,9 @@ impl Pipeline {
         }
     }
 
-    fn finish(&mut self) -> Option<VoiceEvent> {
+    /// `quiet`: how long ago speech ended.
+    fn finish(&mut self, quiet: Duration) -> Option<VoiceEvent> {
+        let speech_end = Instant::now().checked_sub(quiet).unwrap_or_else(Instant::now);
         let session = self.session.take()?;
         let audio = Duration::from_secs_f32(self.heard as f32 / SAMPLE_RATE as f32);
         self.heard = 0;
@@ -152,6 +159,6 @@ impl Pipeline {
             eprintln!("{e}");
             String::new()
         });
-        Some(VoiceEvent::Final { text, at: Instant::now(), decode: t.elapsed(), audio })
+        Some(VoiceEvent::Final { text, at: Instant::now(), decode: t.elapsed(), audio, speech_end })
     }
 }
