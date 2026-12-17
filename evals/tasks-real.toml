@@ -1,0 +1,155 @@
+# Wingsuit "real" eval suite: harder tasks shaped like real apps, to measure
+# intelligence and vision (the regular and hard suites are nearly saturated).
+# Run: wingsuit eval --tasks evals/tasks-real.toml
+# Same fields as evals/tasks.toml. Pages are local (evals/fixtures); nothing is
+# sent, saved or changed outside them. Answers are fixed by the page data.
+
+# ── Sudoku on a canvas (sudoku.html): cells only visible in pixels ──────────
+
+[[task]]
+id = "sudoku-missing"
+instruction = "fill in the number missing from the top row"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sudoku.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Sudoku: r1c6=8"]
+tags = ["real","vision","reason","sudoku"]
+
+[[task]]
+id = "sudoku-corner"
+instruction = "put a 4 in the bottom left corner of the sudoku"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sudoku.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Sudoku: r9c1=4"]
+tags = ["real","vision","sudoku"]
+
+[[task]]
+id = "sudoku-relative"
+instruction = "write 7 in the empty cell just right of the 6 in the second row"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sudoku.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Sudoku: r2c2=7"]
+tags = ["real","vision","sudoku"]
+
+[[task]]
+id = "sudoku-above-it"
+instruction = "put 5 in row 7 column 4, then 3 in the cell directly above it"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sudoku.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Sudoku: r6c4=3 r7c4=5"]
+tags = ["real","vision","sudoku","long"]
+
+# ── Cards on a canvas (cards.html): only the top card of a column moves ──────
+
+[[task]]
+id = "cards-move"
+instruction = "put the six of clubs on the seven of spades"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/cards.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Cards: 6C on 7S"]
+tags = ["real","vision","drag","cards"]
+
+[[task]]
+id = "cards-rule"
+instruction = "put the black eight on the red nine"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/cards.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Cards: 8S on 9D"]
+tags = ["real","vision","drag","reason","cards"]
+
+# ── Unlabelled pictures and icon buttons (photos.html) ──────────────────────
+
+[[task]]
+id = "photos-like"
+instruction = "like the photo of the mountains"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/photos.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Photos: liked mountain"]
+tags = ["real","vision","icons","photos"]
+
+[[task]]
+id = "photos-position"
+instruction = "like the second photo in the bottom row"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/photos.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Photos: liked lake"]
+tags = ["real","vision","icons","photos"]
+
+[[task]]
+id = "photos-delete"
+instruction = "delete the desert photo"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/photos.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_title = ["Photos: deleted desert"]
+tags = ["real","vision","icons","photos"]
+
+# ── A spreadsheet drawn on a canvas (sheet.html), answers typed into a box ──
+
+[[task]]
+id = "sheet-read"
+instruction = "what's the price of Widget C? type it in the answer box"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sheet.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Answer" = "0.85" }
+tags = ["real","vision","read","sheet"]
+
+[[task]]
+id = "sheet-lookup"
+instruction = "which warehouse has the Adapter? write it in the answer box"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sheet.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Answer" = "Rome" }
+tags = ["real","vision","read","sheet"]
+
+[[task]]
+id = "sheet-sum"
+instruction = "add up all the quantities and type the total in the answer box"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sheet.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check_field = { "Answer" = "159" }
+tags = ["real","vision","read","reason","sheet"]
+
+# ── Across apps ─────────────────────────────────────────────────────────────
+
+[[task]]
+id = "sheet-to-calc"
+instruction = "multiply the quantity of Widget B by its price using the calculator"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sheet.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check = ["Display is 85.75"]
+check_window = "Calculator"
+timeout_s = 120
+tags = ["real","vision","cross-app","sheet"]
+
+[[task]]
+id = "sheet-to-notepad"
+instruction = "copy the names of the items stored in Milan into Notepad, one per line"
+app = "Google Chrome"
+setup = ["key ctrl+t", "key ctrl+l", "type_text {evals_url}/fixtures/sheet.html", "key enter", "wait 1200"]
+cleanup = ["key ctrl+w"]
+check = ["Widget B", "Gadget Y", "Battery"]
+check_absent = ["Widget A"]
+check_window = "Notepad"
+timeout_s = 120
+tags = ["real","vision","cross-app","read","sheet"]
+
+# ── Real apps ───────────────────────────────────────────────────────────────
+
+[[task]]
+id = "explorer-fonts"
+instruction = "open the Fonts folder inside the Windows folder"
+app = "File Explorer"
+check_title = ["Fonts"]
+tags = ["real", "long", "explorer"]

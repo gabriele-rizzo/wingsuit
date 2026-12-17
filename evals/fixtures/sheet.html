@@ -1,0 +1,58 @@
+<!doctype html>
+<!--
+  Eval page: a spreadsheet drawn on a canvas (as web office suites do), so
+  its cells aren't in the accessibility tree. An ordinary "Answer" text box
+  below it is where tasks put what they read. Nothing is sent anywhere.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Inventory sheet</title>
+<style>
+  html, body { margin: 0; background: #fff; font-family: system-ui, sans-serif; }
+  main { padding: 20px; }
+  label { display: block; margin-top: 14px; color: #333; }
+  input { font-size: 15px; padding: 4px 6px; width: 200px; }
+</style>
+</head>
+<body>
+<main>
+<canvas id="c" width="640" height="330"></canvas>
+<label>Answer <input id="answer" aria-label="Answer"></label>
+</main>
+<script>
+const head = ['', 'A', 'B', 'C', 'D'];
+const rows = [
+  ['Item', 'Qty', 'Price', 'Warehouse'],
+  ['Widget A', '12', '3.50', 'Turin'],
+  ['Widget B', '7', '12.25', 'Milan'],
+  ['Widget C', '30', '0.85', 'Turin'],
+  ['Gadget X', '4', '48.00', 'Rome'],
+  ['Gadget Y', '19', '6.40', 'Milan'],
+  ['Cable 2m', '55', '2.10', 'Turin'],
+  ['Adapter', '9', '15.90', 'Rome'],
+  ['Battery', '23', '4.75', 'Milan'],
+];
+const c = document.getElementById('c'), g = c.getContext('2d');
+const cw = [40, 170, 110, 110, 160], rh = 30;
+g.font = '13px Segoe UI, system-ui'; g.textBaseline = 'middle';
+let y = 0;
+for (let r = -1; r < rows.length; r++) {
+  let x = 0;
+  for (let k = 0; k < 5; k++) {
+    const isHead = r < 0 || k === 0;
+    g.fillStyle = isHead ? '#f1f3f4' : (r === 0 ? '#e8f0fe' : '#fff');
+    g.fillRect(x, y, cw[k], rh);
+    g.strokeStyle = '#d0d4d8'; g.strokeRect(x + 0.5, y + 0.5, cw[k], rh);
+    g.fillStyle = '#202124';
+    const t = r < 0 ? head[k] : (k === 0 ? String(r + 1) : rows[r][k - 1]);
+    g.textAlign = isHead ? 'center' : (k === 2 || k === 3) && r > 0 ? 'right' : 'left';
+    const tx = g.textAlign === 'center' ? x + cw[k] / 2 : g.textAlign === 'right' ? x + cw[k] - 8 : x + 8;
+    g.fillText(t, tx, y + rh / 2);
+    x += cw[k];
+  }
+  y += rh;
+}
+</script>
+</body>
+</html>

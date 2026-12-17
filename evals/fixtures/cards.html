@@ -1,0 +1,76 @@
+<!doctype html>
+<!--
+  Vision eval page: playing cards drawn on a canvas, solitaire-style columns.
+  Drag a card onto another to stack it there (any card on any card). The last
+  move goes into the title: "Cards: 7H on 8S" (rank + suit letter), or
+  "Cards: no move". Nothing is sent anywhere.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Cards: no move</title>
+<style>
+  html, body { margin: 0; background: #1f6b3a; font-family: system-ui, sans-serif; }
+  main { padding: 24px; }
+  canvas { touch-action: none; }
+</style>
+</head>
+<body>
+<main><canvas id="c" width="760" height="460"></canvas></main>
+<script>
+const W = 80, H = 112, GAP = 28;
+// Columns of face-up cards, top to bottom; the last card of a column is on top.
+const cols = [
+  ['KS', '9D'], ['10C', '4H'], ['8S'], ['QH', '7H', '2C'], ['10H', '9C'], ['JD', '8D', '7S'], ['6C'],
+];
+const suit = { S: '♠', C: '♣', H: '♥', D: '♦' };
+const red = s => s === 'H' || s === 'D';
+let drag = null;
+const c = document.getElementById('c'), g = c.getContext('2d');
+const pos = (ci, i) => [20 + ci * 105, 20 + i * GAP];
+function card(id, x, y) {
+  const s = id.slice(-1), rank = id.slice(0, -1);
+  g.fillStyle = '#fff'; g.strokeStyle = '#333'; g.lineWidth = 1;
+  g.beginPath(); g.roundRect(x, y, W, H, 7); g.fill(); g.stroke();
+  g.fillStyle = red(s) ? '#c62828' : '#111';
+  g.font = 'bold 17px system-ui'; g.textAlign = 'left'; g.textBaseline = 'top';
+  g.fillText(rank + suit[s], x + 6, y + 5);
+  g.font = '34px system-ui'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(suit[s], x + W / 2, y + H / 2 + 8);
+}
+function draw() {
+  g.clearRect(0, 0, c.width, c.height);
+  cols.forEach((col, ci) => col.forEach((id, i) => { if (!drag || drag.id !== id) card(id, ...pos(ci, i)); }));
+  if (drag) card(drag.id, drag.x, drag.y);
+}
+function at(e) { const b = c.getBoundingClientRect(); return [(e.clientX - b.left) * c.width / b.width, (e.clientY - b.top) * c.height / b.height]; }
+function hit(x, y) {
+  for (let ci = 0; ci < cols.length; ci++) for (let i = cols[ci].length - 1; i >= 0; i--) {
+    const [cx, cy] = pos(ci, i), h = i === cols[ci].length - 1 ? H : GAP;
+    if (x >= cx && x <= cx + W && y >= cy && y <= cy + h) return [ci, i];
+  }
+  return null;
+}
+c.addEventListener('pointerdown', e => {
+  const [x, y] = at(e), h = hit(x, y);
+  if (!h || h[1] !== cols[h[0]].length - 1) return;   // only the top card moves
+  const [cx, cy] = pos(...h);
+  drag = { id: cols[h[0]][h[1]], from: h[0], dx: x - cx, dy: y - cy, x: cx, y: cy };
+  c.setPointerCapture(e.pointerId);
+});
+c.addEventListener('pointermove', e => { if (!drag) return; const [x, y] = at(e); drag.x = x - drag.dx; drag.y = y - drag.dy; draw(); });
+c.addEventListener('pointerup', e => {
+  if (!drag) return;
+  const [x, y] = at(e), d = drag; drag = null;
+  const t = hit(x, y) || hit(d.x + W / 2, d.y + 10);
+  if (t && t[0] !== d.from) {
+    const target = cols[t[0]][cols[t[0]].length - 1];
+    cols[d.from].pop(); cols[t[0]].push(d.id);
+    document.title = `Cards: ${d.id} on ${target}`;
+  }
+  draw();
+});
+draw();
+</script>
+</body>
+</html>
