@@ -47,6 +47,24 @@ struct Shared {
     preview: Option<Page>,
     /// The single-instance lock (none in preview).
     instance: Option<instance::Instance>,
+    /// macOS took permissions back (an update or a rebuild): the window shows
+    /// what to turn on again, and listening waits for it.
+    access: Access,
+}
+
+/// Permissions after onboarding: what's off, and whether the "needs access
+/// again" page is up.
+#[derive(Default)]
+struct Access {
+    /// Required and off (Accessibility, Microphone, Speech Recognition):
+    /// nothing works without them.
+    blocking: Vec<&'static str>,
+    /// Asked for with them, optional (Screen Recording).
+    wanted: Vec<&'static str>,
+    /// The page is up (until everything is on, or the user goes on without
+    /// the optional ones).
+    page: bool,
+    checked: Option<std::time::Instant>,
 }
 
 /// `--preview home` or `--preview 0`..`7` (an onboarding step).
@@ -97,17 +115,24 @@ fn main() {
         let settings = AppSettings::load();
         let preview = preview_arg();
         if preview.is_some() {
-            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: true, window: None, preview, instance: None });
+            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: true, window: None, preview, instance: None, access: Access::default() });
             open_main_window(cx);
             return;
         }
-        let mut service = Service::new();
-        if settings.onboarded {
-            service.start(settings.activation.clone(), settings.agent.clone());
-        }
         let onboarded = settings.onboarded;
         let tray = tray::Tray::new(toggles(&settings)).ok();
-        cx.set_global(Shared { settings, service, tray, paused: false, window: None, preview: None, instance: single.take() });
+        cx.set_global(Shared {
+            settings,
+            service: Service::new(),
+            tray,
+            paused: false,
+            window: None,
+            preview: None,
+            instance: single.take(),
+            access: Access::default(),
+        });
+        // Starts listening, or opens the "needs access again" page.
+        check_access(cx);
 
         // Tray menu clicks.
         cx.spawn(async move |cx| {
@@ -115,6 +140,7 @@ fn main() {
                 cx.background_executor().timer(Duration::from_millis(120)).await;
                 let quit = cx
                     .update(|cx| {
+                        check_access(cx);
                         refresh_tray(cx);
                         notice_window_closed(cx);
                         let actions = cx.global::<Shared>().tray.as_ref().map(|t| t.poll()).unwrap_or_default();
@@ -149,12 +175,72 @@ fn main() {
         .detach();
 
         if onboarded {
-            // Straight to the tray (macOS: no Dock icon).
-            platform::window_hidden(cx);
+            // Straight to the tray (macOS: no Dock icon), unless permissions
+            // are missing (check_access opened the window).
+            if !cx.global::<Shared>().access.page {
+                platform::window_hidden(cx);
+            }
         } else {
             open_main_window(cx);
         }
     });
+}
+
+/// After onboarding: if a required permission is off (macOS takes them back
+/// when the app changes), stop listening and show what to turn on; once it's
+/// on again, listen again by itself. Checked every second; Windows has
+/// nothing to check.
+fn check_access(cx: &mut App) {
+    let s = cx.global_mut::<Shared>();
+    if !s.settings.onboarded || s.preview.is_some() || s.access.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    let first_check = s.access.checked.is_none();
+    let was_blocked = !s.access.blocking.is_empty();
+    s.access.checked = Some(std::time::Instant::now());
+    let blocking = platform::access::blocking();
+    let wanted = platform::access::wanted();
+    let changed = blocking != s.access.blocking || wanted != s.access.wanted;
+    let first = s.access.blocking.is_empty() && !blocking.is_empty();
+    s.access.blocking = blocking;
+    s.access.wanted = wanted;
+    if !s.access.blocking.is_empty() {
+        if s.service.running() {
+            s.service.stop();
+        }
+        if first {
+            service::append_log(&format!("waiting for access: {}", s.access.blocking.join(", ")));
+            s.access.page = true;
+            open_main_window(cx);
+            return;
+        }
+    } else {
+        if s.access.page && s.access.wanted.is_empty() {
+            s.access.page = false;
+        }
+        // At start, and when access came back (not every second: a service
+        // that stopped on an error stays stopped, as the tray says).
+        if first_check || was_blocked {
+            if was_blocked {
+                service::append_log("access is back: listening again");
+            }
+            s.listen();
+        }
+    }
+    if changed {
+        cx.refresh_windows();
+    }
+}
+
+impl Shared {
+    /// Listen with the current settings unless paused or waiting for
+    /// permissions (restarts if the settings changed, else does nothing).
+    fn listen(&mut self) {
+        if !self.paused && self.access.blocking.is_empty() {
+            let (a, g) = (self.settings.activation.clone(), self.settings.agent.clone());
+            self.service.start(a, g);
+        }
+    }
 }
 
 /// The tray's check items, from the settings.
@@ -168,10 +254,7 @@ fn change_settings(cx: &mut App, f: impl FnOnce(&mut AppSettings)) {
     let s = cx.global_mut::<Shared>();
     f(&mut s.settings);
     s.settings.save();
-    if !s.paused {
-        let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
-        s.service.start(a, g);
-    }
+    s.listen();
     cx.refresh_windows();
 }
 
@@ -184,7 +267,9 @@ fn refresh_tray(cx: &mut App) {
         let t = t.trim();
         if t.chars().count() > 48 { format!("{}…", t.chars().take(47).collect::<String>()) } else { t.to_string() }
     };
-    let (state, text) = if let Some(e) = &status.error {
+    let (state, text) = if !s.access.blocking.is_empty() {
+        (tray::TrayState::Error, format!("Needs access again: {}", s.access.blocking.join(", ")))
+    } else if let Some(e) = &status.error {
         (tray::TrayState::Error, format!("Problem: {}", short(e)))
     } else if s.paused {
         (tray::TrayState::Paused, "Paused".to_string())
@@ -216,8 +301,7 @@ fn toggle_pause(cx: &mut App) {
     if s.paused {
         s.service.stop();
     } else {
-        let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
-        s.service.start(a, g);
+        s.listen();
     }
 }
 
@@ -470,6 +554,8 @@ impl Render for MainView {
                 self.welcome(cx).into_any_element()
             }
             Page::Onboarding(step) => self.onboarding(step, window, cx).into_any_element(),
+            // Permissions taken back since onboarding: that first.
+            Page::Home if cx.global::<Shared>().access.page => self.access(cx).into_any_element(),
             Page::Home => self.home(cx).into_any_element(),
         };
         div().size_full().bg(rgb(0x0b0b0c)).text_color(rgb(0xfafafa)).flex().flex_col().child(content)
@@ -790,6 +876,48 @@ impl MainView {
             .child(panel)
     }
 
+    /// After onboarding, macOS took permissions back (it does when the app is
+    /// updated or rebuilt): what to turn on again. Listening resumes by
+    /// itself once the required ones are on (see `check_access`).
+    #[cfg(target_os = "macos")]
+    fn access(&mut self, cx: &mut Context<Self>) -> Div {
+        use platform::permissions::Permission;
+        let access = &cx.global::<Shared>().access;
+        let waiting = access.blocking.join(", ");
+        let blocked = !access.blocking.is_empty();
+        let mut c = card()
+            .child(title("Wingsuit needs access again"))
+            .child(body("macOS turned off some of Wingsuit's permissions, as it does when the app is updated. Turn them back on in System Settings; Wingsuit starts listening again by itself."))
+            .child(self.permission_row(Permission::Accessibility, "Accessibility", "Read the controls of other apps, click and type for you. Needed.", cx))
+            .child(self.permission_row(Permission::Microphone, "Microphone", "Hear your voice commands. Needed.", cx))
+            .child(self.permission_row(Permission::SpeechRecognition, "Speech Recognition", "Turn what you say into text, on this Mac. Needed.", cx))
+            .child(self.permission_row(Permission::ScreenRecording, "Screen Recording", "See the screen when the controls aren't enough. macOS may ask you to quit and reopen Wingsuit afterwards.", cx));
+        if blocked {
+            c = c.child(div().flex().gap_2().items_center().child(pill("Not listening", false)).child(body(&format!("Waiting for {waiting}."))));
+        } else {
+            c = c.child(div().flex().gap_2().items_center().child(pill("Listening", true)).child(body("Wingsuit works again; without Screen Recording it can't see the screen."))).child(
+                div().flex().justify_end().child(Button::new("access-skip").primary().label("Continue without it").on_click(cx.listener(|_, _, _, cx| {
+                    cx.global_mut::<Shared>().access.page = false;
+                    cx.notify();
+                }))),
+            );
+        }
+        div()
+            .size_full()
+            .p_8()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit"))
+            .child(c)
+    }
+
+    /// Windows asks for no permissions: never shown.
+    #[cfg(not(target_os = "macos"))]
+    fn access(&mut self, _cx: &mut Context<Self>) -> Div {
+        div()
+    }
+
     /// macOS: one permission with its live status, and a button that shows
     /// macOS's prompt the first time and opens System Settings after that.
     #[cfg(target_os = "macos")]
@@ -911,10 +1039,7 @@ impl MainView {
                         let s = cx.global_mut::<Shared>();
                         s.settings.activation.wake_word = *checked;
                         s.settings.save();
-                        if !s.paused {
-                            let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
-                            s.service.start(a, g);
-                        }
+                        s.listen();
                         cx.notify();
                     }))),
             )
@@ -947,10 +1072,7 @@ impl MainView {
                         let s = cx.global_mut::<Shared>();
                         s.settings.agent.memory = *checked;
                         s.settings.save();
-                        if !s.paused {
-                            let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
-                            s.service.start(a, g);
-                        }
+                        s.listen();
                         cx.notify();
                     })))
                     .child(

@@ -200,8 +200,10 @@ enum Command {
         /// How long to listen to the mic, seconds.
         #[arg(long, default_value_t = 15)]
         seconds: u64,
-        /// Speech language, e.g. "it-IT" or "it". Windows detects it on its
-        /// own; macOS defaults to the system language.
+        /// Speech language, e.g. "it-IT" or "it"; several, comma-separated
+        /// ("en-US,it-IT"), listen in all of them at once (macOS). Windows
+        /// detects it on its own; macOS defaults to the app's settings, then
+        /// the system language.
         #[arg(long)]
         language: Option<String>,
     },
@@ -281,8 +283,10 @@ struct AgentArgs {
     /// Maximum steps for the smart model on one instruction.
     #[arg(long, default_value_t = 25)]
     max_smart_steps: usize,
-    /// Speech language, e.g. "it-IT" or "it". Windows detects it on its own;
-    /// macOS defaults to the system language.
+    /// Speech language, e.g. "it-IT" or "it"; several, comma-separated
+    /// ("en-US,it-IT"), listen in all of them at once (macOS). Windows detects
+    /// it on its own; macOS defaults to the app's settings, then the system
+    /// language.
     #[arg(long)]
     language: Option<String>,
     /// Which text fields' contents the model sees: auto (the focused field,
@@ -314,7 +318,8 @@ impl AgentArgs {
             yes: self.yes,
             pace: self.pace,
             memory: !self.no_memory,
-            language: self.language.clone(),
+            language: self.language.clone().or_else(wingsuit_agent::settings::speech_languages),
+            languages: Vec::new(),
             field_text: match self.field_text {
                 FieldTextArg::Auto => wingsuit_agent::config::FieldTextMode::Auto,
                 FieldTextArg::Focused => wingsuit_agent::config::FieldTextMode::Focused,
@@ -400,6 +405,9 @@ async fn main() -> Result<()> {
     // macOS: this process may be the agent cursor/glow host (see wingsuit_macos::overlay).
     #[cfg(target_os = "macos")]
     wingsuit_macos::overlay::run_host_if_requested();
+    // ...or a speech recognizer for a second language (wingsuit_macos::speech::Hosted).
+    #[cfg(target_os = "macos")]
+    wingsuit_macos::speech::run_host_if_requested();
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
     #[cfg(target_os = "macos")]
@@ -418,6 +426,7 @@ async fn main() -> Result<()> {
         Command::Bench { runs } => mac::bench(runs),
         Command::Listen { file, ptt, ptt_key, partial_ms, silence_ms, seconds, language } => {
             let keys = (ptt || ptt_key.is_some()).then(|| ptt_keys(ptt_key.as_deref())).transpose()?;
+            let language = language.or_else(wingsuit_agent::settings::speech_languages);
             voice::listen(file, keys, partial_ms, silence_ms, seconds, language.as_deref())
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
@@ -555,6 +564,7 @@ async fn main() -> Result<()> {
         }
         Command::Listen { file, ptt, ptt_key, partial_ms, silence_ms, seconds, language } => {
             let keys = (ptt || ptt_key.is_some()).then(|| ptt_keys(ptt_key.as_deref())).transpose()?;
+            let language = language.or_else(wingsuit_agent::settings::speech_languages);
             voice::listen(file, keys, partial_ms, silence_ms, seconds, language.as_deref())
         }
         Command::Voice { command: VoiceCommand::Setup } => voice::setup().await,
@@ -1523,7 +1533,7 @@ mod voice {
         // Start Claude Code / open the connection while the user is still talking.
         let client = reqwest::Client::new();
         provider.prewarm(&client).await;
-        let mut p = pipeline(Mode::PushToTalk, 400, 300, agent.language.as_deref())?;
+        let mut p = pipeline(Mode::PushToTalk, 400, 300, agent.config().speech_languages().as_deref())?;
         let origin = Instant::now();
 
         let (text, speech_end) = match file {

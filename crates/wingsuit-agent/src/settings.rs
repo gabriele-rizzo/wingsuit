@@ -36,6 +36,13 @@ pub fn activation() -> Activation {
     read().get("activation").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
 }
 
+/// The speech languages saved in the settings (the app's `agent.language`
+/// and `agent.languages`), comma-separated, main one first; `None`: the
+/// system language (macOS) or automatic (Parakeet).
+pub fn speech_languages() -> Option<String> {
+    read().get("agent").cloned().and_then(|v| serde_json::from_value::<crate::AgentConfig>(v).ok()).and_then(|a| a.speech_languages())
+}
+
 /// Save the push-to-talk shortcut, keeping everything else in the file.
 pub fn save_ptt_keys(keys: &[u16]) -> Result<()> {
     let mut v = read();

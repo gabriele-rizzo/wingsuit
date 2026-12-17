@@ -52,8 +52,29 @@ pub struct AgentConfig {
     /// Speech language (BCP 47 or bare language, e.g. "it-IT", "it"). `None`:
     /// Parakeet detects it (Windows); macOS uses the system language.
     pub language: Option<String>,
+    /// More languages to listen in at once (macOS: one recognizer each, the
+    /// best transcript wins), e.g. ["en-US", "it-IT"]. Parakeet (Windows)
+    /// detects the language itself and ignores this.
+    pub languages: Vec<String>,
     /// Which text fields' contents the model sees.
     pub field_text: FieldTextMode,
+}
+
+impl AgentConfig {
+    /// The languages speech recognition listens in, for
+    /// [`crate::audio::pipeline`]: `language` first (the main one; it may
+    /// itself be a comma list), then `languages`. `None`: the system
+    /// language (macOS) or automatic (Parakeet).
+    pub fn speech_languages(&self) -> Option<String> {
+        let mut all: Vec<String> = Vec::new();
+        for l in self.language.iter().flat_map(|l| l.split(',')).chain(self.languages.iter().map(String::as_str)) {
+            let l = l.trim();
+            if !l.is_empty() && !all.iter().any(|a| a.eq_ignore_ascii_case(l)) {
+                all.push(l.to_string());
+            }
+        }
+        (!all.is_empty()).then(|| all.join(","))
+    }
 }
 
 impl Default for AgentConfig {
@@ -74,6 +95,7 @@ impl Default for AgentConfig {
             pace: 0,
             memory: true,
             language: None,
+            languages: Vec::new(),
             field_text: FieldTextMode::Auto,
         }
     }
@@ -104,5 +126,23 @@ pub const DEFAULT_PTT: u16 = if cfg!(target_os = "macos") { VK_RMENU } else { VK
 impl Default for Activation {
     fn default() -> Self {
         Self { ptt_keys: vec![DEFAULT_PTT], wake_word: false, prime: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentConfig;
+
+    #[test]
+    fn speech_languages_combine_both_settings() {
+        let mut a = AgentConfig::default();
+        assert_eq!(a.speech_languages(), None);
+        a.languages = vec!["en-US".into(), "it-IT".into()];
+        assert_eq!(a.speech_languages().as_deref(), Some("en-US,it-IT"));
+        a.language = Some("it-IT, de".into());
+        assert_eq!(a.speech_languages().as_deref(), Some("it-IT,de,en-US"));
+        // An old settings.json without the field still loads.
+        let old: AgentConfig = serde_json::from_str(r#"{"language": null}"#).unwrap();
+        assert!(old.languages.is_empty());
     }
 }

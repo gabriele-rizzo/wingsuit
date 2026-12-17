@@ -54,7 +54,7 @@ pub fn log_path() -> std::path::PathBuf {
 }
 
 /// Append a line to the log file (trimmed to the last ~1 MB past 2 MB).
-fn append_log(line: &str) {
+pub fn append_log(line: &str) {
     use std::io::Write;
     let p = log_path();
     if let Some(d) = p.parent() {
@@ -75,20 +75,30 @@ pub struct Service {
     pub status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// The settings it runs with (JSON), to tell a restart from a no-op.
+    running_with: Option<String>,
 }
 
 impl Service {
     pub fn new() -> Self {
-        Self { status: Arc::new(Mutex::new(Status::default())), stop: Arc::new(AtomicBool::new(true)), thread: None }
+        Self { status: Arc::new(Mutex::new(Status::default())), stop: Arc::new(AtomicBool::new(true)), thread: None, running_with: None }
     }
 
     pub fn running(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    /// (Re)start listening with these settings.
+    /// Listen with these settings: restarts if they changed, does nothing if
+    /// it already runs with them (startup, onboarding's "Try it" and
+    /// "Finish", Resume and regained permissions can all ask for it; one
+    /// microphone listener at a time).
     pub fn start(&mut self, activation: Activation, agent: AgentConfig) {
+        let with = serde_json::to_string(&(&activation, &agent)).ok();
+        if self.running() && with.is_some() && self.running_with == with {
+            return;
+        }
         self.stop();
+        self.running_with = with;
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
         let status = self.status.clone();
@@ -103,6 +113,7 @@ impl Service {
     }
 
     pub fn stop(&mut self) {
+        self.running_with = None;
         self.stop.store(true, Ordering::SeqCst);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -272,8 +283,13 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
         std::thread::spawn(platform::apps::refresh);
         let r = wingsuit_agent::engine::live_until(Vec::new(), &activation, &Target::default(), &agent, stop).await;
         if let Err(e) = r {
-            append_log(&format!("error: {e:#}"));
-            status.lock().unwrap().error = Some(format!("{e:#}"));
+            let mut msg = format!("{e:#}");
+            // The engine's wording is for the CLI ("the app you're running wingsuit from (your terminal)").
+            if msg.contains("needs Accessibility access") {
+                msg = "Wingsuit needs Accessibility access: turn it on in System Settings > Privacy & Security > Accessibility.".to_string();
+            }
+            append_log(&format!("error: {msg}"));
+            status.lock().unwrap().error = Some(msg);
         }
         events.abort();
     });

@@ -2530,7 +2530,8 @@ pub async fn live_until(
     // detection); otherwise only while push-to-talk is held.
     // Wake mode: partials every 250 ms so "Hey Wingsuit" is caught quickly, and
     // 500 ms of silence ends a sentence.
-    let language = agent.language.as_deref();
+    let languages = agent.speech_languages();
+    let language = languages.as_deref();
     let mut pipeline =
         // (Recordings go through voice activity detection too, like the mic
         // with the wake word: same partials and endpointing to test.)
