@@ -164,6 +164,40 @@ pub fn record_shortcut(timeout: Duration) -> Vec<u16> {
     best
 }
 
+pub mod access {
+    //! The permissions Wingsuit can't work without. macOS takes them back when
+    //! the app changes (an update, or every rebuild of an ad-hoc signed
+    //! bundle), so the app checks them at start and while it runs.
+
+    use super::permissions::{self, Permission};
+
+    /// Without these Wingsuit can't hear or act: listening waits for them.
+    pub const BLOCKING: &[Permission] = &[Permission::Accessibility, Permission::Microphone, Permission::SpeechRecognition];
+    /// Asked for again with them, but Wingsuit works without it (no screenshots).
+    pub const WANTED: &[Permission] = &[Permission::ScreenRecording];
+
+    /// The UI's name for `p`.
+    pub fn name(p: Permission) -> &'static str {
+        match p {
+            Permission::Accessibility => "Accessibility",
+            Permission::ScreenRecording => "Screen Recording",
+            Permission::InputMonitoring => "Input Monitoring",
+            Permission::Microphone => "Microphone",
+            Permission::SpeechRecognition => "Speech Recognition",
+        }
+    }
+
+    /// The blocking permissions that are off, by name.
+    pub fn blocking() -> Vec<&'static str> {
+        BLOCKING.iter().filter(|p| !permissions::granted(**p)).map(|p| name(*p)).collect()
+    }
+
+    /// The wanted-but-optional permissions that are off, by name.
+    pub fn wanted() -> Vec<&'static str> {
+        WANTED.iter().filter(|p| !permissions::granted(**p)).map(|p| name(*p)).collect()
+    }
+}
+
 /// The menu bar's colour, from the system appearance.
 pub fn bar_color() -> (u8, u8, u8) {
     if permissions::dark_mode() { (36, 36, 38) } else { (246, 246, 246) }

@@ -82,6 +82,20 @@ pub fn record_shortcut(timeout: Duration) -> Vec<u16> {
     best
 }
 
+pub mod access {
+    //! Windows asks for no permissions: nothing is ever missing (see the macOS twin).
+
+    /// Required permissions that are off, by name.
+    pub fn blocking() -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Optional permissions that are off, by name.
+    pub fn wanted() -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
 /// The taskbar's colour, sampled from the screen at its empty ends.
 pub fn bar_color() -> (u8, u8, u8) {
     use ::windows::Win32::Foundation::RECT;

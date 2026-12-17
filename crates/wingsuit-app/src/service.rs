@@ -54,7 +54,7 @@ pub fn log_path() -> std::path::PathBuf {
 }
 
 /// Append a line to the log file (trimmed to the last ~1 MB past 2 MB).
-fn append_log(line: &str) {
+pub fn append_log(line: &str) {
     use std::io::Write;
     let p = log_path();
     if let Some(d) = p.parent() {
@@ -283,8 +283,13 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
         std::thread::spawn(platform::apps::refresh);
         let r = wingsuit_agent::engine::live_until(Vec::new(), &activation, &Target::default(), &agent, stop).await;
         if let Err(e) = r {
-            append_log(&format!("error: {e:#}"));
-            status.lock().unwrap().error = Some(format!("{e:#}"));
+            let mut msg = format!("{e:#}");
+            // The engine's wording is for the CLI ("the app you're running wingsuit from (your terminal)").
+            if msg.contains("needs Accessibility access") {
+                msg = "Wingsuit needs Accessibility access: turn it on in System Settings > Privacy & Security > Accessibility.".to_string();
+            }
+            append_log(&format!("error: {msg}"));
+            status.lock().unwrap().error = Some(msg);
         }
         events.abort();
     });
