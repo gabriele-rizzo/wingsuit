@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>dev.wingsuit.app</string>
+	<key>CFBundleName</key>
+	<string>Wingsuit</string>
+	<key>CFBundleDisplayName</key>
+	<string>Wingsuit</string>
+	<key>CFBundleExecutable</key>
+	<string>Wingsuit</string>
+	<key>CFBundleIconFile</key>
+	<string>Wingsuit</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Wingsuit turns what you say into commands. Recognition runs on this Mac; audio never leaves it.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Wingsuit listens for your voice commands.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Wingsuit controls apps for you when you ask it to.</string>
+</dict>
+</plist>
