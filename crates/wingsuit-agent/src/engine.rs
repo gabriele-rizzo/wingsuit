@@ -1131,7 +1131,11 @@ impl<'a> Engine<'a> {
         // the kept subscription resumed) once the model is asked, so the
         // no-model paths below never wait for it (see `watch`).
         // Which app (or website) this is, for app memory.
-        let app = self.app_key(&window, &snap);
+        // (Updated when the command moves to another app: what it learns there
+        // is about that app. "Pause the video" was filed under Finder, which
+        // was then marked as needing vision.)
+        let mut app = self.app_key(&window, &snap);
+        let mut app_moved = false;
         log!(
             "[end+{:>4} ms]   ready to plan (window {t_pick} ms, window titles {t_scan} ms, snapshot of {} elements {t_snap} ms, events later)",
             ms(Instant::now()),
@@ -1765,6 +1769,7 @@ impl<'a> Engine<'a> {
                         step_log.push(format!("{} {name} -> ok", if open { "open_app" } else { "switch_to" }));
                         step_log.push(format!("(now in the window \"{title}\")"));
                         window = w;
+                        app_moved = true;
                         self.watch(&window, t0);
                         // Getting to the right app is progress (it's checked
                         // before the switch runs).
@@ -1898,6 +1903,9 @@ impl<'a> Engine<'a> {
                     break;
                 }
             };
+            if std::mem::take(&mut app_moved) {
+                app = self.app_key(&target_window, &snap);
+            }
         }
         if let Some(o) = &self.overlay {
             o.idle();
