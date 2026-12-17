@@ -20,7 +20,7 @@ pub mod vision;
 pub use input::keys_down;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -75,6 +75,9 @@ pub struct WindowSnapshot {
     pub snapshot: Snapshot,
     pub window: Window,
     elements: HashMap<usize, AxElement>,
+    /// Elements inside web content (a page in Safari, a web view): focus set
+    /// through accessibility reaches the page later than the keys typed next.
+    web: HashSet<usize>,
 }
 
 pub struct Backend {
@@ -373,6 +376,7 @@ impl Backend {
         // Electron apps only expose their content once asked.
         let _ = w.app().set_bool("AXManualAccessibility", true);
         let mut elements = HashMap::new();
+        let mut web = HashSet::new();
         let mut ids = self.ids.borrow_mut();
         let window = match (w.el.attr("AXPosition"), w.el.attr("AXSize")) {
             (Some(Value::Point(p)), Some(Value::Size(s))) => Rect { left: p.x as i32, top: p.y as i32, right: (p.x + s.width) as i32, bottom: (p.y + s.height) as i32 },
@@ -381,15 +385,15 @@ impl Backend {
         // The one element with keyboard focus (AXFocused is set loosely on
         // containers, so it isn't trusted per element).
         let focused = w.app().attr("AXFocusedUIElement").and_then(Value::element);
-        let mut walk = Walk { backend: self, pid: w.pid, elements: &mut elements, ids: &mut ids, window, focused };
-        let mut root = walk.node(&w.el, 0, false).ok_or_else(|| anyhow!("the window is not readable (closed or not answering)"))?;
+        let mut walk = Walk { backend: self, pid: w.pid, elements: &mut elements, web: &mut web, ids: &mut ids, window, focused };
+        let mut root = walk.node(&w.el, 0, false, false).ok_or_else(|| anyhow!("the window is not readable (closed or not answering)"))?;
         if let Some(bar) = w.app().attr("AXMenuBar").and_then(Value::element)
-            && let Some(menu) = walk.node(&bar, 1, true)
+            && let Some(menu) = walk.node(&bar, 1, true, false)
         {
             root.children.push(menu);
         }
         let snapshot = Snapshot { window_title: root.name.clone(), root, node_count: elements.len() };
-        Ok(WindowSnapshot { snapshot, window: w.clone(), elements })
+        Ok(WindowSnapshot { snapshot, window: w.clone(), elements, web })
     }
 
     /// Run an action. `target` is the element id already resolved from the
@@ -461,27 +465,35 @@ impl Backend {
                     input::click(x, y, input::Button::Right, 1)?;
                 }
             }
-            Action::Focus(_) => self.focus(&snap.window, el()?, center().ok())?,
+            Action::Focus(_) => {
+                self.focus(snap, el()?, target)?;
+            }
             Action::Type { text, .. } => {
-                self.focus(&snap.window, el()?, center().ok())?;
+                let e = el()?;
+                let before = self.field_text(snap, target, e);
+                // A click put the caret where it landed: type at the end instead.
+                if self.focus(snap, e, target)? && before.as_deref().is_some_and(|b| !b.is_empty()) {
+                    input::key_combo(snap.window.pid, &["cmd".into(), "down".into()])?;
+                }
                 input::type_text(snap.window.pid, text)?;
+                self.check_typed(snap, target, e, before.as_deref(), text, false)?;
             }
             Action::Set { text, .. } => {
                 let e = el()?;
-                // Web fields (Safari) accept the new value without error and then
-                // don't change: check, and fall back to select-all + typing.
-                let ok = e.set_string("AXValue", text).is_ok() && {
-                    std::thread::sleep(Duration::from_millis(30));
-                    e.string("AXValue").is_some_and(|v| v == *text)
-                };
+                // Web fields (Safari) can accept the new value without error and
+                // then not change (or change a moment later): check, and fall
+                // back to select-all + typing.
+                let ok = e.set_string("AXValue", text).is_ok() && wait_until(SET_WAIT, || e.string("AXValue").is_some_and(|v| v == *text));
                 if !ok {
-                    self.focus(&snap.window, e, center().ok())?;
+                    let before = self.field_text(snap, target, e);
+                    self.focus(snap, e, target)?;
                     input::key_combo(snap.window.pid, &["cmd".into(), "a".into()])?;
                     if text.is_empty() {
                         input::key_combo(snap.window.pid, &["delete".into()])?;
                     } else {
                         input::type_text(snap.window.pid, text)?;
                     }
+                    self.check_typed(snap, target, e, before.as_deref(), text, true)?;
                 }
             }
             // Keys and text go to the window's app directly, even if it isn't in front.
@@ -519,19 +531,107 @@ impl Backend {
     }
 }
 
+/// How long a value set through accessibility may take to show.
+const SET_WAIT: Duration = Duration::from_millis(120);
+/// How long keyboard focus may take to move after asking for it.
+const FOCUS_WAIT: Duration = Duration::from_millis(300);
+/// How long typed text may take to show in the field's value.
+const TYPED_WAIT: Duration = Duration::from_millis(400);
+
+/// Poll `f` every 10 ms until it holds or `limit` passes.
+fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether typing `text` into a field that read `before` shows in what it
+/// reads now (`replace`: after select-all). Lenient: fields reformat what's
+/// typed, so any change counts; only a field that didn't change at all (and
+/// doesn't already read the text) means the keys went somewhere else.
+/// Unreadable values can't be checked and pass.
+fn landed(before: Option<&str>, after: Option<&str>, text: &str, replace: bool) -> bool {
+    let (Some(before), Some(after)) = (before, after) else { return true };
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (before, after, text) = (norm(before), norm(after), norm(text));
+    after != before || if replace { after == text } else { after.contains(&text) }
+}
+
 impl Backend {
-    /// Give an element keyboard focus; click it when it won't take focus directly.
-    fn focus(&self, w: &Window, el: &AxElement, center: Option<(f64, f64)>) -> Result<()> {
-        if el.set_bool("AXFocused", true).is_ok() && el.boolean("AXFocused").unwrap_or(false) {
-            return Ok(());
+    /// Give an element keyboard focus, and make sure it has it before keys
+    /// are typed: they go to the app's focused element, and in web content
+    /// a focus change requested through accessibility lands after keys sent
+    /// right away (the name went into the Email field, the field it replaced).
+    /// So web fields on screen get a real click (it reaches the page before
+    /// the keys that follow), and focus is confirmed through the app's
+    /// focused element, not the element's own AXFocused (which said yes
+    /// before the page had moved focus). Returns whether it clicked.
+    fn focus(&self, snap: &WindowSnapshot, el: &AxElement, target: Option<usize>) -> Result<bool> {
+        let w = &snap.window;
+        let app = w.app();
+        let app_focus = || app.attr("AXFocusedUIElement").and_then(Value::element).is_some_and(|f| f == *el);
+        if app_focus() {
+            return Ok(false);
+        }
+        let web = target.is_some_and(|id| snap.web.contains(&id));
+        let center = target.and_then(|id| snap.snapshot.find(id)).filter(|n| !n.rect.is_empty()).map(|n| {
+            let (x, y) = n.rect.center();
+            (x as f64, y as f64)
+        });
+        let click = |(x, y): (f64, f64)| -> Result<bool> {
+            self.ensure_front(w)?;
+            input::click(x, y, input::Button::Left, 1)?;
+            // Once the page reports the new focus it has handled the click,
+            // so the keys typed next go to the field.
+            wait_until(FOCUS_WAIT, app_focus);
+            Ok(true)
+        };
+        if web && let Some(p) = center {
+            return click(p);
+        }
+        // Native views apply focus right away; some report it only on the
+        // element itself (the app's focused element is a child of it).
+        let took = el.set_bool("AXFocused", true).is_ok()
+            && wait_until(FOCUS_WAIT, || app_focus() || (!web && el.boolean("AXFocused").unwrap_or(false)));
+        if took {
+            return Ok(false);
         }
         match center {
-            Some((x, y)) => {
-                self.ensure_front(w)?;
-                input::click(x, y, input::Button::Left, 1)
-            }
-            None => Err(anyhow!("can't focus this element")),
+            Some(p) => click(p),
+            None => Err(anyhow!("can't focus this element (scrolled out of view?)")),
         }
+    }
+
+    /// A field's current text for checking typing (never a secret field's).
+    fn field_text(&self, snap: &WindowSnapshot, target: Option<usize>, el: &AxElement) -> Option<String> {
+        if target.and_then(|id| snap.snapshot.find(id)).is_some_and(|n| n.secret) {
+            return None;
+        }
+        el.string("AXValue")
+    }
+
+    /// After typing into a field: fail if the field didn't change, so the
+    /// model hears the text went elsewhere instead of "ok".
+    fn check_typed(&self, snap: &WindowSnapshot, target: Option<usize>, el: &AxElement, before: Option<&str>, text: &str, replace: bool) -> Result<()> {
+        if before.is_none() {
+            return Ok(());
+        }
+        let mut now = None;
+        let ok = wait_until(TYPED_WAIT, || {
+            now = self.field_text(snap, target, el);
+            landed(before, now.as_deref(), text, replace)
+        });
+        if !ok {
+            bail!("typed, but the field still reads {:?}: the text went somewhere else (check the other fields)", now.unwrap_or_default());
+        }
+        Ok(())
     }
 }
 
@@ -550,6 +650,7 @@ struct Walk<'a> {
     backend: &'a Backend,
     pid: i32,
     elements: &'a mut HashMap<usize, AxElement>,
+    web: &'a mut HashSet<usize>,
     ids: &'a mut HashMap<(i32, u64), usize>,
     window: Rect,
     focused: Option<AxElement>,
@@ -558,8 +659,8 @@ struct Walk<'a> {
 impl Walk<'_> {
     /// One element and its subtree. `menu`: inside the menu bar, where only
     /// top-level menus and open menus are read (closed menus hold hundreds
-    /// of items).
-    fn node(&mut self, el: &AxElement, depth: usize, menu: bool) -> Option<UiNode> {
+    /// of items). `web`: inside web content.
+    fn node(&mut self, el: &AxElement, depth: usize, menu: bool, web: bool) -> Option<UiNode> {
         if depth > MAX_DEPTH || self.elements.len() >= MAX_NODES {
             return None;
         }
@@ -615,6 +716,10 @@ impl Walk<'_> {
         let next_id = self.ids.len() + 1;
         let id = *self.ids.entry(key).or_insert(next_id);
         self.elements.insert(id, el.clone());
+        let web = web || ax_role == "AXWebArea";
+        if web {
+            self.web.insert(id);
+        }
 
         let mut node = UiNode {
             id,
@@ -635,7 +740,7 @@ impl Walk<'_> {
         let descend = !menu || ax_role == "AXMenuBar" || (ax_role == "AXMenuBarItem" && selected) || ax_role == "AXMenu" || (ax_role == "AXMenuItem" && selected);
         if descend {
             for c in &children {
-                if let Some(n) = self.node(c, depth + 1, menu) {
+                if let Some(n) = self.node(c, depth + 1, menu, web) {
                     node.children.push(n);
                 }
             }
@@ -744,7 +849,25 @@ fn role_name(role: &str, subrole: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::role_name;
+    use super::{landed, role_name};
+
+    #[test]
+    fn typing_that_went_elsewhere_is_caught() {
+        // The name typed into the Email field: Name didn't change.
+        assert!(!landed(Some(""), Some(""), "Ada Lovelace", false));
+        assert!(!landed(Some("ada@example.com"), Some("ada@example.com"), "Ada Lovelace", true));
+        // Landed, or reformatted by the field.
+        assert!(landed(Some(""), Some("Ada Lovelace"), "Ada Lovelace", false));
+        assert!(landed(Some("Hello"), Some("Hello world"), " world", false));
+        assert!(landed(Some(""), Some("4111 1111"), "41111111", false));
+        assert!(landed(Some("old"), Some("new"), "new", true));
+        // Already what was asked: nothing to tell.
+        assert!(landed(Some("Ada Lovelace"), Some("Ada Lovelace"), "Ada Lovelace", true));
+        assert!(landed(Some("x"), Some(""), "", true));
+        // Unreadable fields aren't checked.
+        assert!(landed(None, Some("a"), "b", false));
+        assert!(landed(Some("a"), None, "b", false));
+    }
 
     #[test]
     fn roles_use_the_shared_names() {
