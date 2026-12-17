@@ -3,7 +3,7 @@
 Talk to your computer and watch it do the work: it clicks, types and finds
 its way around your apps while you speak.
 
-> Early preview. Windows 11 only for now.
+> Early preview, for Windows 11 and macOS.
 
 ## What you can do
 
@@ -25,12 +25,14 @@ its way around your apps while you speak.
 ## Get started
 
 1. Install the Wingsuit app and open it.
-2. Follow the setup: sign in to Claude, check your microphone, download
-   speech recognition (one time) and choose your push-to-talk shortcut.
-3. Wingsuit lives in the tray and listens in the background. Open it from the
-   tray to pause listening, change settings or see recent activity.
+2. Follow the setup: sign in to Claude, allow access (macOS), check your
+   microphone, set up speech recognition and choose your push-to-talk
+   shortcut (Right Ctrl on Windows, Right Option on a Mac, by default).
+3. Wingsuit lives in the tray (on a Mac, the menu bar) and listens in the
+   background. Open it from there to pause listening, change settings or see
+   recent activity.
 
-You need Windows 11, a microphone and a Claude account.
+You need Windows 11 or macOS 13 or later, a microphone and a Claude account.
 
 ## License
 
