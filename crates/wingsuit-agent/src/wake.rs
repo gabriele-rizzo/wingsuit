@@ -5,8 +5,9 @@
 //! recognition hears a made-up word in many ways: "wing suit", "wingsuits",
 //! "winksuit"...
 
-/// "Hey" is often transcribed as "A", "Ah", "Eh", "Hay"...
-const GREETINGS: &[&str] = &["hey", "hi", "ok", "okay", "ehi", "ei", "hei", "hello", "yo", "ciao", "a", "ah", "eh", "hay", "ay", "hej"];
+/// "Hey" is often transcribed as "A", "Ah", "Eh", "Hay"... and by Apple's
+/// recognizer as "Play".
+const GREETINGS: &[&str] = &["hey", "hi", "ok", "okay", "ehi", "ei", "hei", "hello", "yo", "ciao", "a", "ah", "eh", "hay", "ay", "hej", "play"];
 /// Look for the phrase this far into an utterance (people start talking, then wake it).
 const SEARCH_WORDS: usize = 8;
 const WAKE: &str = "wingsuit";
@@ -81,6 +82,8 @@ mod tests {
             strip_wake("can you place another num hey Wingsuit, can you place another number?").as_deref(),
             Some("can you place another number?")
         );
+        // Apple's on-device recognizer (en-US) on synthetic "Hey Wingsuit, scroll down.":
+        assert_eq!(strip_wake("Play Wingsuit scroll down").as_deref(), Some("scroll down"));
         assert!(only_wake("A windsuit."));
         assert!(!only_wake("Hey Wingsuit, open settings"));
     }
