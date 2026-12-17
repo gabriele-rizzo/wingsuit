@@ -296,9 +296,19 @@ impl Recognizer {
             let (lock, cv) = &*s;
             let mut st = lock.lock().unwrap();
             if let Some(r) = unsafe { result.as_ref() } {
-                st.text = unsafe { r.bestTranscription().formattedString() }.to_string();
+                let best = unsafe { r.bestTranscription() };
+                st.text = unsafe { best.formattedString() }.to_string();
                 st.seq += 1;
-                st.done |= unsafe { r.isFinal() };
+                if unsafe { r.isFinal() } {
+                    // Confidence is only reported on the final result (0 on partials).
+                    st.words = unsafe { best.segments() }
+                        .iter()
+                        .map(|g| unsafe {
+                            Word { text: g.substring().to_string(), confidence: g.confidence(), start: g.timestamp(), duration: g.duration() }
+                        })
+                        .collect();
+                    st.done = true;
+                }
             }
             if let Some(e) = unsafe { error.as_ref() } {
                 st.error = Some((e.code(), e.localizedDescription().to_string()));
@@ -307,16 +317,36 @@ impl Recognizer {
             cv.notify_all();
         });
         let task = unsafe { self.inner.recognitionTaskWithRequest_resultHandler(&request, &handler) };
-        Session { request, task, format: self.format.clone(), shared, seen: 0, finished: false }
+        Session { request, task, format: self.format.clone(), shared, seen: 0, ended: false, finished: false }
     }
 }
 
 #[derive(Default)]
 struct State {
     text: String,
+    /// The final transcript's words.
+    words: Vec<Word>,
     seq: u64,
     done: bool,
     error: Option<(isize, String)>,
+}
+
+/// A final transcript.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Heard {
+    pub text: String,
+    pub words: Vec<Word>,
+}
+
+/// One recognised word (a segment: sometimes a few words together).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Word {
+    pub text: String,
+    /// The recognizer's confidence, 0..1.
+    pub confidence: f32,
+    /// Start and length in the utterance, seconds.
+    pub start: f64,
+    pub duration: f64,
 }
 
 /// One utterance being recognised.
@@ -326,6 +356,7 @@ pub struct Session {
     format: Retained<AVAudioFormat>,
     shared: Arc<(Mutex<State>, Condvar)>,
     seen: u64,
+    ended: bool,
     finished: bool,
 }
 
@@ -367,9 +398,27 @@ impl Session {
     /// End the audio and wait (up to `timeout`) for the final transcript.
     /// Silence gives an empty transcript, not an error.
     pub fn finish(mut self, timeout: Duration) -> Result<String> {
-        unsafe { self.request.endAudio() };
+        self.end_audio();
+        self.wait_until(Instant::now() + timeout);
+        self.result().map(|h| h.text)
+    }
+
+    /// No more audio: the recognizer decodes what it has and sends the final.
+    pub fn end_audio(&mut self) {
+        if !self.ended {
+            self.ended = true;
+            unsafe { self.request.endAudio() };
+        }
+    }
+
+    /// Whether the final transcript (or an error) is in.
+    pub fn done(&self) -> bool {
+        self.shared.0.lock().unwrap().done
+    }
+
+    /// Wait until the final transcript is in or `deadline` passes; whether it's in.
+    pub fn wait_until(&mut self, deadline: Instant) -> bool {
         let (lock, cv) = &*self.shared;
-        let deadline = Instant::now() + timeout;
         let mut st = lock.lock().unwrap();
         while !st.done {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -379,14 +428,22 @@ impl Session {
             st = cv.wait_timeout(st, left).unwrap().0;
         }
         self.finished = st.done;
+        st.done
+    }
+
+    /// The final transcript after [`Self::wait_until`] (what was heard so far
+    /// if it timed out). Silence gives an empty transcript, not an error.
+    pub fn result(&self) -> Result<Heard> {
+        let st = self.shared.0.lock().unwrap();
+        let heard = Heard { text: st.text.clone(), words: st.words.clone() };
         match &st.error {
-            Some(_) if !st.text.is_empty() => Ok(st.text.clone()),
-            Some((NO_SPEECH, _)) => Ok(String::new()),
+            Some(_) if !st.text.is_empty() => Ok(heard),
+            Some((NO_SPEECH, _)) => Ok(Heard::default()),
             Some((DICTATION_OFF, _)) => Err(anyhow!(
                 "Dictation is turned off: turn it on in System Settings > Keyboard > Dictation (recognition still runs on this Mac)"
             )),
             Some((code, msg)) => Err(anyhow!("speech recognition failed ({code}): {msg}")),
-            None => Ok(st.text.clone()),
+            None => Ok(heard),
         }
     }
 }
