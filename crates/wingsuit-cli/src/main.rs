@@ -1351,7 +1351,7 @@ mod voice {
             VoiceEvent::Partial { text, at, decode, pausing } => {
                 eprintln!("[{}] partial ({} ms decode){}: {text}", rel(*at), decode.as_millis(), if *pausing { ", pausing" } else { "" })
             }
-            VoiceEvent::Final { text, at, decode, audio } => eprintln!(
+            VoiceEvent::Final { text, at, decode, audio, .. } => eprintln!(
                 "[{}] FINAL ({} ms decode, {:.1} s audio): {text}",
                 rel(*at),
                 decode.as_millis(),
@@ -1379,8 +1379,11 @@ mod voice {
                 for e in &events {
                     print_event(e, Some(end), origin);
                 }
-                if let Some(VoiceEvent::Final { at, decode, .. }) = events.iter().find(|e| matches!(e, VoiceEvent::Final { .. })) {
+                if let Some(VoiceEvent::Final { at, decode, speech_end: heard_end, .. }) = events.iter().find(|e| matches!(e, VoiceEvent::Final { .. })) {
                     eprintln!("\nend of speech -> final transcript: {} ms (decode {} ms)", at.saturating_duration_since(end).as_millis(), decode.as_millis());
+                    // How far the pipeline's own idea of the end is from the file's.
+                    let off = if *heard_end >= end { format!("+{}", heard_end.duration_since(end).as_millis()) } else { format!("-{}", end.duration_since(*heard_end).as_millis()) };
+                    eprintln!("pipeline's end of speech: end{off} ms");
                 }
             }
             None => {

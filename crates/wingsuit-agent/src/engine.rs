@@ -2263,6 +2263,10 @@ pub async fn live_until(
         // Speech is under way (between the VAD's start and its final).
         let mut speaking = false;
         let mut awaiting_until: Option<Instant> = None;
+        // Speech nobody addressed gets only its start decoded, unless the
+        // wake phrase is there (see set_partial_window below).
+        let wake_said: fn(&str) -> bool = |t| crate::wake::strip_wake(t).is_some();
+        pipeline.set_wake_check(Some(wake_said));
         loop {
             if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
                 send(Voice::End);
@@ -2311,8 +2315,8 @@ pub async fn live_until(
                         match e {
                             VoiceEvent::SpeechStart { .. } if !wake_word => send(Voice::SpeechStart),
                             VoiceEvent::Partial { text, pausing, .. } => send(Voice::Partial(text, pausing)),
-                            VoiceEvent::Final { text, .. } if wake_word && !text.trim().is_empty() => {
-                                send(Voice::Final { text, speech_end: Instant::now(), addressed: true })
+                            VoiceEvent::Final { text, speech_end, .. } if wake_word && !text.trim().is_empty() => {
+                                send(Voice::Final { text, speech_end, addressed: true })
                             }
                             _ => {}
                         }
@@ -2347,8 +2351,10 @@ pub async fn live_until(
                 awaiting_until = None;
                 emit(AgentEvent::FollowUpEnded);
             }
-            // Only listening for the wake phrase: partials need just the start.
-            pipeline.set_partial_window(if woke_now || awaiting_until.is_some() { None } else { Some(Duration::from_secs(4)) });
+            // Only listening for the wake phrase: partials (and the final
+            // transcript, unless it has the phrase) need just the start. The
+            // rest of a held sentence is ours however long it takes.
+            pipeline.set_partial_window(if woke_now || awaiting_until.is_some() || held.is_some() { None } else { Some(Duration::from_secs(4)) });
             for e in pipeline.push(&chunk) {
                 match e {
                     VoiceEvent::SpeechStart { .. } => {
@@ -2377,9 +2383,8 @@ pub async fn live_until(
                             }
                         }
                     }
-                    VoiceEvent::Final { text, .. } => {
+                    VoiceEvent::Final { text, speech_end, decode, .. } => {
                         speaking = false;
-                        let speech_end = Instant::now();
                         let stripped = crate::wake::strip_wake(&text);
                         if stripped.is_some() && !woke_now && awaiting_until.is_none() {
                             emit(AgentEvent::Woke);
@@ -2424,6 +2429,7 @@ pub async fn live_until(
                                     }
                                     None => {
                                         awaiting_until = None;
+                                        log!("[voice] final transcript: {} ms decode, {} ms after speech ended", decode.as_millis(), speech_end.elapsed().as_millis());
                                         send(Voice::Final { text: command, speech_end, addressed });
                                     }
                                 }
