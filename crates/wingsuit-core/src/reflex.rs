@@ -554,55 +554,6 @@ fn stem_parts(w: &str) -> (usize, bool) {
     (len, y)
 }
 
-/// Edits (insert, delete, substitute, swap neighbours) between two words, if
-/// at most `max`. Words over 31 letters aren't compared.
-fn edits_within(a: &str, b: &str, max: usize) -> Option<usize> {
-    const N: usize = 32;
-    let mut ab = ['\0'; N];
-    let mut bb = ['\0'; N];
-    let (mut la, mut lb) = (0, 0);
-    for c in a.chars() {
-        if la == N - 1 {
-            return None;
-        }
-        ab[la] = c;
-        la += 1;
-    }
-    for c in b.chars() {
-        if lb == N - 1 {
-            return None;
-        }
-        bb[lb] = c;
-        lb += 1;
-    }
-    if la.abs_diff(lb) > max {
-        return None;
-    }
-    // Three rolling rows (two back for swaps).
-    let mut prev2 = [0usize; N];
-    let mut prev: [usize; N] = std::array::from_fn(|j| j);
-    let mut cur = [0usize; N];
-    for i in 1..=la {
-        cur[0] = i;
-        let mut row_min = cur[0];
-        for j in 1..=lb {
-            let cost = usize::from(ab[i - 1] != bb[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
-            if i > 1 && j > 1 && ab[i - 1] == bb[j - 2] && ab[i - 2] == bb[j - 1] {
-                cur[j] = cur[j].min(prev2[j - 2] + 1);
-            }
-            row_min = row_min.min(cur[j]);
-        }
-        if row_min > max + 1 {
-            return None;
-        }
-        prev2 = prev;
-        prev = cur;
-    }
-    let n = prev[lb];
-    (n <= max).then_some(n)
-}
-
 /// A slice of [`Index::text`].
 #[derive(Debug, Clone, Copy, Default)]
 struct Span(u32, u32);
@@ -803,7 +754,7 @@ fn token_quality(q: &QTok, name: &str, name_stem: &str) -> f32 {
     let shorter = ql.min(nl);
     if shorter >= 6 && q.text.chars().next() == name.chars().next() {
         let max = if shorter >= 10 { 2 } else { 1 };
-        if let Some(n) = edits_within(&q.text, name, max) {
+        if let Some(n) = crate::fuzzy::word_edits_within(&q.text, name, max) {
             return match (shorter, n) {
                 (8.., 1) | (10.., 2) => 0.8,
                 // 6-7 letters: only helps inside a longer phrase (a lone

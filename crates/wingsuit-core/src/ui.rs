@@ -324,7 +324,7 @@ impl Snapshot {
         let close: Vec<&UiNode> = nodes
             .iter()
             .copied()
-            .filter(|n| role_ok(n) && !n.name.is_empty() && edit_distance(&normalize(&n.name), &name) <= max_edits)
+            .filter(|n| role_ok(n) && !n.name.is_empty() && crate::fuzzy::edits_within(&normalize(&n.name), &name, max_edits).is_some())
             .collect();
         if let Some(r) = pick(close, "fuzzy match") {
             return r;
@@ -356,30 +356,6 @@ pub fn label(n: &UiNode) -> String {
 
 fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-}
-
-/// Edits (insert, delete, substitute, or swap two neighbouring letters)
-/// between two strings.
-fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for (i, row) in d.iter_mut().enumerate() {
-        row[0] = i;
-    }
-    for (j, cell) in d[0].iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=a.len() {
-        for j in 1..=b.len() {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
-            }
-        }
-    }
-    d[a.len()][b.len()]
 }
 
 fn node_text(node: &UiNode, opts: &RenderOptions) -> String {
