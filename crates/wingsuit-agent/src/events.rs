@@ -20,6 +20,9 @@ pub enum AgentEvent {
     Acting(String),
     /// The agent asks the user something and waits for the answer.
     Asking(String),
+    /// The user's answer to a question or confirmation (final transcript;
+    /// its live transcript comes as [`AgentEvent::Partial`]).
+    Answered(String),
     /// A risky action waits for the user's OK.
     Confirm(String),
     /// A message for the user.

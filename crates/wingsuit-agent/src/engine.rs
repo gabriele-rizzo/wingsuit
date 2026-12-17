@@ -81,6 +81,8 @@ const WATCHER_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How long after a command you can keep talking without "Hey Wingsuit"
 /// (renewed whenever you start talking again).
 const FOLLOW_UP: Duration = Duration::from_secs(30);
+/// How long a question waits for its spoken (or typed) answer.
+const ANSWER_WINDOW: Duration = Duration::from_secs(60);
 
 /// A sentence that sounds unfinished when the silence starts ("select the
 /// square above", "open Chrome and") waits this long for the rest...
@@ -516,6 +518,9 @@ pub(crate) struct Engine<'a> {
     /// UI events of the last target window, kept (paused) across commands:
     /// subscribing costs ~150 ms (see [`Engine::watch`]).
     watcher: Option<Watcher>,
+    /// How to answer a question, shown with it ("just say it, or hold Right
+    /// Option"): names the configured push-to-talk keys.
+    answer_hint: String,
 }
 
 impl<'a> Engine<'a> {
@@ -550,7 +555,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None, answer_hint: "type it".into() })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -1031,6 +1036,8 @@ impl<'a> Engine<'a> {
         self.drop_vision_ahead().await;
         self.count_backup_loser();
         self.last_command_end = Some(Instant::now());
+        // (A question asked mid-reply, then interrupted, left it set.)
+        EXPECT_REPLY.store(false, std::sync::atomic::Ordering::SeqCst);
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         // Keep the conversation open for a follow-up without the wake phrase,
         // unless what we heard wasn't for us: then a video talking on can't
@@ -1487,6 +1494,9 @@ impl<'a> Engine<'a> {
             let mut ignored: Vec<String> = Vec::new();
             let mut points: Vec<(f32, f32)> = Vec::new();
             let mut typed: Vec<String> = Vec::new();
+            // The answer to a question (or confirmation) said while the rest of
+            // the reply was still streaming.
+            let mut early_answer: Option<String> = None;
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
                 let chunk = if let Some(c) = prefetched.take() {
@@ -1505,6 +1515,18 @@ impl<'a> Engine<'a> {
                                     interrupted = true;
                                     let brain = self.brain(smart, heavy);
                                     brain.interrupter.interrupt().await;
+                                    continue;
+                                }
+                                // Asked something: what's said now is the answer.
+                                if question.is_some() || pending_confirm.is_some() {
+                                    match v {
+                                        Voice::Partial(t, _) => emit(AgentEvent::Partial(t)),
+                                        Voice::Final { text, .. } if !text.trim().is_empty() && early_answer.is_none() => {
+                                            emit(AgentEvent::Answered(text.clone()));
+                                            early_answer = Some(text);
+                                        }
+                                        _ => {}
+                                    }
                                     continue;
                                 }
                                 if let Voice::Final { text, .. } = &v {
@@ -1687,7 +1709,11 @@ impl<'a> Engine<'a> {
                 log!("\n  ⚠  about to {reason}. Say or type \"yes\" to continue, anything else to cancel.");
                 emit(AgentEvent::Confirm(reason.clone()));
                 let answer = if self.interactive {
-                    listen_answer(&mut voice, Duration::from_secs(30)).await
+                    let again = AgentEvent::Confirm(reason.clone());
+                    match early_answer.take() {
+                        Some(a) => Some(a),
+                        None => listen_answer(&mut voice, Duration::from_secs(30), &again).await,
+                    }
                 } else {
                     blocked = Some(format!("confirmation: {reason}"));
                     None
@@ -1737,20 +1763,28 @@ impl<'a> Engine<'a> {
                 }
             }
             // The model asked something: get the answer and keep going.
+            // (Already shown and listened for since the ask line streamed in.)
             if let Some(q) = question.take() {
-                log!("\nwingsuit asks: {q}");
-                emit(AgentEvent::Asking(q.clone()));
-                log!("  (answer by voice: hold Right Ctrl; or type it)");
+                log!("  (answer: {})", self.answer_hint);
                 let answer = if self.interactive {
-                    listen_answer(&mut voice, Duration::from_secs(60)).await
+                    let again = AgentEvent::Asking(q.clone());
+                    match early_answer.take() {
+                        Some(a) => Some(a),
+                        None => listen_answer(&mut voice, ANSWER_WINDOW, &again).await,
+                    }
                 } else {
                     blocked = Some(format!("question: {q}"));
                     None
                 };
                 match answer {
                     Some(a) => {
-                        log!("  you answered: {a}");
+                        log!("[end+{:>4} ms]   you answered: {a}", ms(Instant::now()));
                         step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\""));
+                        // Asking was this step's progress: the same brain goes
+                        // on with the answer (it escalated every time before,
+                        // costing the smart brain's ~1.5 s start).
+                        vision_stalled = false;
+                        fast_progress = true;
                     }
                     None => {
                         log!("  no answer: stopping");
@@ -1966,6 +2000,9 @@ impl<'a> Engine<'a> {
             if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
                 self.look(n.rect);
             }
+            if self.interactive {
+                EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             *st.pending_confirm = Some((action, id, reason));
             *st.halted = true;
             return;
@@ -2029,6 +2066,13 @@ impl<'a> Engine<'a> {
             }
             Ok(Outcome::Escalate) => *st.escalate = true,
             Ok(Outcome::Ask(q)) => {
+                // Show the question and listen for the answer now, not when the
+                // whole reply has streamed in.
+                log!("\n[end+{:>4} ms] wingsuit asks: {q}", ms(at));
+                emit(AgentEvent::Asking(q.clone()));
+                if self.interactive {
+                    EXPECT_REPLY.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 *st.question = Some(q);
                 *st.halted = true;
             }
@@ -2088,7 +2132,10 @@ struct StepState<'s> {
 
 /// Wait for the user's answer: the next spoken utterance in live mode, or a
 /// typed line otherwise. `None` on timeout.
-async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration) -> Option<String> {
+/// While waiting, the answer's live transcript and then the final one go to
+/// the caption like a command's; noise that transcribes to nothing puts
+/// `question` back on screen.
+async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>, timeout: Duration, question: &AgentEvent) -> Option<String> {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -2101,9 +2148,14 @@ async fn listen_answer(voice: &mut Option<(&mut mpsc::UnboundedReceiver<Voice>, 
     match voice {
         Some((rx, _)) => loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(Voice::Final { text, .. })) if !text.trim().is_empty() => return Some(text),
+                Ok(Some(Voice::Final { text, .. })) if !text.trim().is_empty() => {
+                    emit(AgentEvent::Answered(text.clone()));
+                    return Some(text);
+                }
+                Ok(Some(Voice::Final { .. })) => emit(question.clone()),
+                Ok(Some(Voice::Partial(t, _))) => emit(AgentEvent::Partial(t)),
                 Ok(Some(Voice::End)) | Ok(None) | Err(_) => return None,
-                Ok(Some(_)) => continue,
+                Ok(Some(Voice::SpeechStart)) => continue,
             }
         },
         None => {
@@ -2193,6 +2245,14 @@ pub async fn live_until(
     let prime = activation.prime;
     let ptt_keys = activation.ptt_keys.clone();
     let mut engine = Engine::start(agent, target).await?;
+    let keys = crate::keys::shortcut_label(&ptt_keys);
+    engine.answer_hint = if !files.is_empty() {
+        "the next recording".into()
+    } else if activation.wake_word {
+        format!("just say it, no wake phrase needed; or hold {keys}")
+    } else {
+        format!("hold {keys} and say it")
+    };
 
     // Voice worker.
     let (voice_tx, mut voice_rx) = mpsc::unbounded_channel::<Voice>();

@@ -221,6 +221,15 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                         s.question = Some(q.clone());
                         None
                     }
+                    AgentEvent::Answered(t) => {
+                        // Shown like a command while the agent goes on with it.
+                        cap(&|c| c.show(t, CaptionKind::Working));
+                        s.state = State::Working;
+                        s.question = None;
+                        s.partial = None;
+                        s.log.push_back(format!("you: {t}"));
+                        None
+                    }
                     AgentEvent::Say(t) => {
                         s.log.push_back(format!("wingsuit: {t}"));
                         None
