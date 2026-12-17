@@ -2598,7 +2598,36 @@ pub async fn live_until(
         // (Recordings go through voice activity detection too, like the mic
         // with the wake word: same partials and endpointing to test.)
         if wake_word || !files.is_empty() { voice::pipeline(Mode::Vad, 250, 500, language)? } else { voice::pipeline(Mode::PushToTalk, 400, 300, language)? };
+    // Names the recognizer should expect (macOS): set now, then kept up to
+    // date off the voice path, every 10 s and after each command; the voice
+    // worker hands a new list to the recognizer between chunks (it applies
+    // from the next utterance).
+    let vocab_slot: std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>> = Default::default();
+    let (vocab_poke, vocab_rx) = std::sync::mpsc::channel::<()>();
+    if pipeline.wants_vocabulary() {
+        let first = crate::helpers::vocabulary(Some(&engine.backend));
+        pipeline.set_vocabulary(&first);
+        let (slot, stop_vocab) = (vocab_slot.clone(), stop_worker.clone());
+        std::thread::Builder::new().name("wingsuit-vocab".into()).spawn(move || {
+            let backend = crate::platform::Backend::new().ok();
+            let mut last = first;
+            loop {
+                match vocab_rx.recv_timeout(Duration::from_secs(10)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ if stop_vocab.load(std::sync::atomic::Ordering::SeqCst) => return,
+                    _ => {}
+                }
+                let v = crate::helpers::vocabulary(backend.as_ref());
+                if v != last {
+                    *slot.lock().unwrap() = Some(v.clone());
+                    last = v;
+                }
+            }
+        })?;
+    }
+    let vocab_worker = vocab_slot.clone();
     std::thread::Builder::new().name("wingsuit-voice".into()).spawn(move || {
+        let vocab_slot = vocab_worker;
         let send = |v: Voice| {
             let _ = voice_tx.send(v);
         };
@@ -2656,6 +2685,9 @@ pub async fn live_until(
             if stop_worker.load(std::sync::atomic::Ordering::SeqCst) {
                 send(Voice::End);
                 return;
+            }
+            if let Some(v) = vocab_slot.lock().unwrap().take() {
+                pipeline.set_vocabulary(&v);
             }
             let Ok(mut chunk) = mic.rx.recv_timeout(Duration::from_millis(30)) else { continue };
             // Never work on stale audio: if transcription fell behind the
@@ -2942,6 +2974,8 @@ pub async fn live_until(
                 }
                 engine.heard_unaddressed = false;
                 let _ = next_tx.send(());
+                // Windows may have changed (a site opened): new names to expect.
+                let _ = vocab_poke.send(());
             }
         }
     }

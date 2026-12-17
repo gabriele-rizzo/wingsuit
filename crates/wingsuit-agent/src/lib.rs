@@ -13,6 +13,7 @@ pub mod keys;
 pub mod memory;
 pub mod prompt;
 pub mod settings;
+pub mod vocab;
 pub mod wake;
 
 pub mod audio;

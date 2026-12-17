@@ -1471,6 +1471,20 @@ mod voice {
         let mut p = pipeline(mode, partial_ms, silence_ms, language)?;
         #[cfg(target_os = "macos")]
         eprintln!("language: {}", p.language());
+        // The names the live agent would have the recognizer expect
+        // (WINGSUIT_NO_VOCABULARY=1: without, to compare).
+        if p.wants_vocabulary() && std::env::var_os("WINGSUIT_NO_VOCABULARY").is_none() {
+            // Window titles only with Accessibility already on (Backend::new
+            // would ask for it: no permission dialog for a listening test).
+            #[cfg(target_os = "macos")]
+            let can_read = wingsuit_macos::permissions::granted(wingsuit_macos::permissions::Permission::Accessibility);
+            #[cfg(not(target_os = "macos"))]
+            let can_read = true;
+            let backend = if can_read { wingsuit_agent::platform::Backend::new().ok() } else { None };
+            let v = wingsuit_agent::helpers::vocabulary(backend.as_ref());
+            eprintln!("vocabulary: {} names ({}…)", v.len(), v.iter().take(6).cloned().collect::<Vec<_>>().join(", "));
+            p.set_vocabulary(&v);
+        }
         let origin = Instant::now();
         match file {
             Some(path) => {

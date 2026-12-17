@@ -264,6 +264,16 @@ fn title_has_word(title: &str, words: &[String]) -> bool {
     words.iter().any(|w| title_words.contains(&w.as_str()))
 }
 
+/// What the speech recognizer should expect now: sites in Wingsuit's
+/// memory, open window titles, popular web apps, installed apps (see
+/// [`crate::vocab`]). Tens of ms (window titles); run it off the voice path.
+pub fn vocabulary(backend: Option<&Backend>) -> Vec<String> {
+    let titles = backend.map(|b| b.window_titles()).unwrap_or_default();
+    let apps: Vec<String> = crate::platform::apps::list().into_iter().map(|a| a.name).collect();
+    let keys = crate::vocab::memory_keys(crate::memory::Memory::default().dir());
+    crate::vocab::build(&keys, &titles, &apps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::app_launch_target as t;
