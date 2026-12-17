@@ -9,6 +9,7 @@
 
 mod art;
 mod checks;
+mod instance;
 mod service;
 mod settings;
 mod tray;
@@ -36,6 +37,8 @@ struct Shared {
     window: Option<AnyWindowHandle>,
     /// `--preview <page>` (development): open on this page, no service, no tray.
     preview: Option<Page>,
+    /// The single-instance lock (none in preview).
+    instance: Option<instance::Instance>,
 }
 
 /// `--preview home` or `--preview 0`..`6` (an onboarding step).
@@ -51,13 +54,23 @@ fn preview_arg() -> Option<Page> {
 impl Global for Shared {}
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+    // Already running: it opens its window, this launch ends here.
+    let single = if preview_arg().is_some() {
+        None
+    } else {
+        match instance::claim() {
+            Some(i) => Some(i),
+            None => return,
+        }
+    };
+    let mut single = single;
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let settings = AppSettings::load();
         let preview = preview_arg();
         if preview.is_some() {
-            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: true, window: None, preview });
+            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: true, window: None, preview, instance: None });
             open_main_window(cx);
             return;
         }
@@ -66,7 +79,8 @@ fn main() {
             service.start(settings.activation.clone(), settings.agent.clone());
         }
         let onboarded = settings.onboarded;
-        cx.set_global(Shared { settings, service, tray: tray::Tray::new().ok(), paused: false, window: None, preview: None });
+        let tray = tray::Tray::new(toggles(&settings)).ok();
+        cx.set_global(Shared { settings, service, tray, paused: false, window: None, preview: None, instance: single.take() });
 
         // Tray menu clicks.
         cx.spawn(async move |cx| {
@@ -74,12 +88,25 @@ fn main() {
                 cx.background_executor().timer(Duration::from_millis(120)).await;
                 let quit = cx
                     .update(|cx| {
+                        refresh_tray(cx);
                         let actions = cx.global::<Shared>().tray.as_ref().map(|t| t.poll()).unwrap_or_default();
                         let mut quit = false;
+                        // Launched again: show the window.
+                        if cx.global::<Shared>().instance.as_ref().is_some_and(|i| i.open_requested()) {
+                            open_main_window(cx);
+                        }
                         for a in actions {
                             match a {
                                 tray::TrayAction::Open => open_main_window(cx),
                                 tray::TrayAction::TogglePause => toggle_pause(cx),
+                                tray::TrayAction::StopTask => wingsuit_windows::stop::request(),
+                                tray::TrayAction::WakeWord(on) => change_settings(cx, |s| s.activation.wake_word = on),
+                                tray::TrayAction::AgentCursor(on) => change_settings(cx, |s| s.agent.no_overlay = !on),
+                                tray::TrayAction::ConfirmRisky(on) => change_settings(cx, |s| s.agent.yes = !on),
+                                tray::TrayAction::OpenLog => {
+                                    use std::os::windows::process::CommandExt;
+                                    let _ = std::process::Command::new("notepad.exe").arg(service::log_path()).creation_flags(0x0800_0000).spawn();
+                                }
                                 tray::TrayAction::Quit => quit = true,
                             }
                         }
@@ -102,6 +129,59 @@ fn main() {
     });
 }
 
+/// The tray's check items, from the settings.
+fn toggles(s: &AppSettings) -> tray::Toggles {
+    tray::Toggles { wake_word: s.activation.wake_word, agent_cursor: !s.agent.no_overlay, confirm_risky: !s.agent.yes }
+}
+
+/// Change a setting from the tray: save it, and restart listening so the
+/// running agent uses it.
+fn change_settings(cx: &mut App, f: impl FnOnce(&mut AppSettings)) {
+    let s = cx.global_mut::<Shared>();
+    f(&mut s.settings);
+    s.settings.save();
+    if !s.paused {
+        let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
+        s.service.start(a, g);
+    }
+    cx.refresh_windows();
+}
+
+/// The tray icon and its status line, from what the service is doing.
+fn refresh_tray(cx: &mut App) {
+    let s = cx.global_mut::<Shared>();
+    let status = s.service.status.lock().unwrap().clone();
+    let keys = checks::shortcut_label(&s.settings.activation.ptt_keys);
+    let short = |t: &str| -> String {
+        let t = t.trim();
+        if t.chars().count() > 48 { format!("{}…", t.chars().take(47).collect::<String>()) } else { t.to_string() }
+    };
+    let (state, text) = if let Some(e) = &status.error {
+        (tray::TrayState::Error, format!("Problem: {}", short(e)))
+    } else if s.paused {
+        (tray::TrayState::Paused, "Paused".to_string())
+    } else if !s.service.running() && s.settings.onboarded {
+        (tray::TrayState::Error, "Not listening: it stopped (see the log)".to_string())
+    } else {
+        match status.state {
+            State::Listening => (tray::TrayState::Listening, match &status.partial {
+                Some(p) => format!("Hearing: {}", short(p)),
+                None => "Listening…".to_string(),
+            }),
+            State::Working => (tray::TrayState::Working, format!("Working: {}", short(status.heard.as_deref().unwrap_or("…")))),
+            State::Asking => (tray::TrayState::Working, format!("Asking: {}", short(status.question.as_deref().unwrap_or("")))),
+            State::Idle | State::Stopped => (
+                tray::TrayState::Idle,
+                if s.settings.activation.wake_word { format!("Ready: say \"Hey Wingsuit\" or hold {keys}") } else { format!("Ready: hold {keys} to talk") },
+            ),
+        }
+    };
+    let t = toggles(&s.settings);
+    if let Some(tray) = s.tray.as_mut() {
+        tray.update(state, &text, t);
+    }
+}
+
 fn toggle_pause(cx: &mut App) {
     let s = cx.global_mut::<Shared>();
     s.paused = !s.paused;
@@ -110,9 +190,6 @@ fn toggle_pause(cx: &mut App) {
     } else {
         let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
         s.service.start(a, g);
-    }
-    if let Some(t) = &s.tray {
-        t.set_paused(s.paused);
     }
 }
 

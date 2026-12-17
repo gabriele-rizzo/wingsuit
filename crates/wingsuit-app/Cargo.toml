@@ -21,4 +21,4 @@ tokio = { workspace = true }
 wingsuit-windows = { path = "../wingsuit-windows" }
 wingsuit-voice = { path = "../wingsuit-voice" }
 tray-icon = "0.28"
-windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse"] }
+windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }

@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, MSG, OCR_APPSTARTING,
     OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE,
     OCR_UP, OCR_WAIT, PM_REMOVE, PeekMessageW, RegisterClassW, SPI_SETCURSORS, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetSystemCursor, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, ShowWindow, SystemParametersInfoW, TranslateMessage,
     ULW_ALPHA, UpdateLayeredWindow, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -552,6 +552,12 @@ impl RippleLayer {
 
 struct Painter {
     dot: Layer,
+    /// What's under the dot, for its difference blend.
+    dot_grab: Grabber,
+    /// The latest capture under the dot, and where it was taken.
+    dot_bg: Vec<u32>,
+    dot_bg_at: (i32, i32),
+    dot_bg_seq: u64,
     ripples: Vec<RippleLayer>,
     /// Debug: dump ripple frames as BMPs into this directory (WINGSUIT_OVERLAY_DUMP).
     dump: Option<std::path::PathBuf>,
@@ -574,10 +580,14 @@ impl Painter {
             for _ in 0..RIPPLE_POOL {
                 ripples.push(RippleLayer::new(hinstance)?);
             }
-            // Created last so it starts above the ripple windows.
-            let dot = Layer::new(hinstance, DOT_BASE, false)?;
+            // Created last so it starts above the ripple windows. Always out of
+            // screen capture: it reads the screen under itself (difference
+            // blend), and the vision brain's screenshots shouldn't show it.
+            let dot = Layer::new(hinstance, DOT_BASE, true)?;
+            let dot_grab = Grabber::start(dot.size);
+            let n = (dot.size * dot.size) as usize;
             let dump = std::env::var_os("WINGSUIT_OVERLAY_DUMP").map(std::path::PathBuf::from);
-            Ok(Self { dot, ripples, dump })
+            Ok(Self { dot, dot_grab, dot_bg: vec![0; n], dot_bg_at: (i32::MIN, i32::MIN), dot_bg_seq: 0, ripples, dump })
         }
     }
 
@@ -595,7 +605,6 @@ impl Painter {
         let start = Instant::now();
         let mut prev = Instant::now();
         let mut quitting = false;
-        let mut dot_excluded = false;
         let mut last_raise = Instant::now() - Duration::from_secs(1);
         let mut frame_no = 0u32;
         // WINGSUIT_OVERLAY_STATS=1 prints frame pacing and paint cost on exit.
@@ -700,17 +709,9 @@ impl Painter {
                     }
                 }
             }
-            // While any ripple is grabbing the screen, keep the dot out of the capture.
-            let grabbing = self.ripples.iter().any(|r| r.state != Ripple::Idle);
-            if grabbing != dot_excluded {
-                dot_excluded = grabbing;
-                unsafe {
-                    let _ = SetWindowDisplayAffinity(self.dot.hwnd, if grabbing { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
-                }
-            }
-
             // The dot.
             if alpha <= 0.0 {
+                *self.dot_grab.want.lock().unwrap() = None;
                 if self.dot.shown {
                     self.dot.hide();
                     restore_system_cursor();
@@ -721,8 +722,20 @@ impl Painter {
                 let since = last_ripple.map(|s| now.duration_since(s).as_secs_f32() / RIPPLE).unwrap_or(1.0);
                 let flash = if (0.0..0.4).contains(&since) { (since / 0.4 * std::f32::consts::PI).sin() * 0.25 } else { 0.0 };
                 let center = (pos.0.floor(), pos.1.floor());
+                // Capture under where the dot is now; paint with the newest capture.
+                let half = self.dot.size / 2;
+                let top_left = (center.0 as i32 - half, center.1 as i32 - half);
+                *self.dot_grab.want.lock().unwrap() = Some(top_left);
+                {
+                    let g = self.dot_grab.latest.lock().unwrap();
+                    if g.1 != self.dot_bg_seq {
+                        self.dot_bg.copy_from_slice(&g.0);
+                        self.dot_bg_seq = g.1;
+                        self.dot_bg_at = g.2;
+                    }
+                }
                 // Sub-pixel glide: the window moves in whole pixels, the fraction is drawn.
-                self.paint_dot(t, flash, (pos.0 - center.0, pos.1 - center.1));
+                self.paint_dot(t, flash, (pos.0 - center.0, pos.1 - center.1), top_left);
                 self.dot.present((center.0 as i32, center.1 as i32), alpha);
                 // Stay above the taskbar and other topmost windows.
                 if last_raise.elapsed() > Duration::from_millis(250) {
@@ -775,9 +788,12 @@ impl Painter {
         restore_system_cursor();
     }
 
-    /// The dot: a borderless white disc with a crisp, ~1 px anti-aliased edge
-    /// that breathes slightly. `offset` is the sub-pixel position in its window.
-    fn paint_dot(&mut self, t: f32, flash: f32, offset: (f32, f32)) {
+    /// The dot: a borderless disc with a crisp, ~1 px anti-aliased edge that
+    /// breathes slightly, in "difference" colour: white minus what's under
+    /// each pixel, so it reads on dark and light things alike (and inverts
+    /// colours). `offset` is the sub-pixel position in its window; `top_left`
+    /// where the window is on screen.
+    fn paint_dot(&mut self, t: f32, flash: f32, offset: (f32, f32), top_left: (i32, i32)) {
         let n = self.dot.size as usize;
         let s = n as f32;
         let scale = s / DOT_BASE as f32;
@@ -785,16 +801,29 @@ impl Painter {
         let breathe = (t * 3.0).sin() * 0.5 + 0.5;
         let r = (8.0 + breathe * 0.6) * scale;
         let aa = 0.75 * scale;
-        let alpha = (0.6 + flash).min(1.0);
+        let alpha = (0.92 + flash).min(1.0);
+        // The capture may be a frame behind the window: shift into it.
+        let have_bg = self.dot_bg_seq > 0;
+        let (sx, sy) = (top_left.0 - self.dot_bg_at.0, top_left.1 - self.dot_bg_at.1);
+        let bg = std::mem::take(&mut self.dot_bg);
         let out = self.dot.pixels_mut();
         for y in 0..n {
             for x in 0..n {
                 let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
                 let a = ((r - d) / (2.0 * aa) + 0.5).clamp(0.0, 1.0) * alpha;
+                if a <= 0.0 {
+                    out[y * n + x] = 0;
+                    continue;
+                }
+                let (bx, by) = (x as i32 + sx, y as i32 + sy);
+                let under = if have_bg && bx >= 0 && by >= 0 && (bx as usize) < n && (by as usize) < n { bg[by as usize * n + bx as usize] } else { 0 };
+                let (r8, g8, b8) = (255 - ((under >> 16) & 0xFF), 255 - ((under >> 8) & 0xFF), 255 - (under & 0xFF));
                 let a8 = (a * 255.0).round() as u32;
-                out[y * n + x] = (a8 << 24) | (a8 << 16) | (a8 << 8) | a8;
+                let p = |c: u32| (c * a8 + 127) / 255;
+                out[y * n + x] = (a8 << 24) | (p(r8) << 16) | (p(g8) << 8) | p(b8);
             }
         }
+        self.dot_bg = bg;
     }
 }
 

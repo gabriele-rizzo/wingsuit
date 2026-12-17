@@ -375,15 +375,25 @@ impl Painter {
             (2.0 * w + h + (h - gy)) / p
         };
         let depth = self.depth;
-        // A ripple: one bright band running in from the edge, fading as it
-        // goes, with a faint wake behind it.
+        // A ripple: only at the top, centred, about a third of the screen wide
+        // (it will sit behind the live status there). One band runs down
+        // from the top edge, fading as it goes, with a faint wake behind it.
         if let Some(p) = ripple {
+            let half_width = w * 0.17;
+            let across = (gx - w / 2.0) / half_width;
+            if across.abs() >= 1.6 {
+                return (0.0, u);
+            }
+            let mask = (-across * across * 1.4).exp();
             let ease = 1.0 - (1.0 - p).powi(3);
-            let r = depth * (0.06 + 0.9 * ease);
+            // Shallower towards its sides: a dome hanging from the top.
+            let reach = depth * (1.0 - 0.35 * across.abs().min(1.0));
+            let r = reach * (0.06 + 0.9 * ease);
             let fade = 1.0 - p * p;
-            let band = (-((d - r) / (depth * 0.26)).powi(2)).exp();
-            let wake = if d < r { 0.55 * (-d / (depth * 0.45)).exp() * (1.0 - p) } else { 0.0 };
-            return (((band * 1.1 + wake) * fade).min(1.0), u);
+            let band = (-((dt - r) / (depth * 0.34)).powi(2)).exp();
+            let wake = if dt < r { 0.85 * (-dt / (depth * 0.5)).exp() * (1.0 - p * 0.7) } else { 0.0 };
+            // Hue across the dome, like the tray icon's halo around its dot.
+            return (((band * 1.25 + wake) * fade * mask).min(1.0), 0.5 + across * 0.18);
         }
         // Sweep in from the edges: the reachable depth grows, with a brighter front.
         let reach = depth * (0.25 + 0.75 * sweep);
@@ -424,12 +434,21 @@ impl Painter {
                     let (gcx, gcy) = (cx0 + c as i32, cy0 + r as i32);
                     let (gx, gy) = (gcx as f32 * cell as f32 + half, gcy as f32 * cell as f32 + half);
                     let (i, u) = self.intensity(gx, gy, t, sweep, energy, ripple);
+                    if ripple.is_some() && i <= 0.0 {
+                        cells[r * cols + c] = (0.0, 0);
+                        continue;
+                    }
                     // Dither: jitter each dot a little so the field shimmers like film grain.
                     let i = (i * (0.82 + 0.36 * hash(gcx, gcy + (t * 6.0) as i32))).min(1.0);
                     // Skinny dots: at most ~55% of the cell, so the grid stays airy.
-                    let radius = half * 0.55 * i.sqrt();
+                    // The ripple's dots match the tray icon's halo: small, and
+                    // at least half opaque where they show at all.
+                    let (radius, a) = if ripple.is_some() {
+                        (half * 0.5 * i.sqrt(), (0.55 + 0.45 * i).min(1.0))
+                    } else {
+                        (half * 0.55 * i.sqrt(), (0.35 + 0.65 * i).min(1.0))
+                    };
                     let (rr, gg, bb) = palette(u * 2.0 + hue_shift + (gcy as f32) * 0.002);
-                    let a = (0.35 + 0.65 * i).min(1.0);
                     let col = ((a * 255.0) as u32) << 24 | (((rr * a) as u32) << 16) | (((gg * a) as u32) << 8) | (bb * a) as u32;
                     cells[r * cols + c] = (radius, col);
                 }
