@@ -147,6 +147,16 @@ fn has_quit_confirmation(n: &UiNode) -> bool {
     (n.role == "Button" && matches!(name.as_str(), "force quit" | "end process" | "forza uscita" | "termina processo")) || n.children.iter().any(has_quit_confirmation)
 }
 
+/// An open "quit / end this process?" confirmation that names one of
+/// Wingsuit's processes ("Do you really want to quit “wingsuit”?"): its
+/// window has no selected rows to read, so the text is the evidence.
+pub fn confirmation_names_wingsuit(root: &UiNode) -> bool {
+    fn names(n: &UiNode) -> bool {
+        (n.role != "Button" && names_wingsuit(&n.name)) || n.children.iter().any(names)
+    }
+    has_quit_confirmation(root) && names(root)
+}
+
 /// Whether a spoken or typed answer means yes.
 pub fn is_yes(answer: &str) -> bool {
     let a = answer.trim().to_lowercase();
@@ -221,6 +231,13 @@ mod tests {
         assert_eq!(self_risk(&key(&["enter"]), None, &root), None);
         let sheet = UiNode { children: vec![btn("Cancel"), btn("Force Quit"), btn("Quit")], ..Default::default() };
         assert_eq!(self_risk(&key(&["return"]), None, &sheet), Some(SelfRisk::Quits));
+        // Activity Monitor's confirmation names the process in its text.
+        let text = |s: &str| UiNode { role: "Text".into(), name: s.into(), ..Default::default() };
+        let alert = |who: &str| UiNode { children: vec![text(&format!("Do you really want to quit “{who}”?")), btn("Quit"), btn("Force Quit"), btn("Cancel")], ..Default::default() };
+        assert!(confirmation_names_wingsuit(&alert("wingsuit")));
+        assert!(confirmation_names_wingsuit(&alert("wingsuit-app")));
+        assert!(!confirmation_names_wingsuit(&alert("Safari")));
+        assert!(!confirmation_names_wingsuit(&UiNode { children: vec![text("Wingsuit"), btn("Save")], ..Default::default() }));
         // Buttons and menu items.
         for name in ["Force Quit", "Quit", "End task", "Quit Process…", "Stop"] {
             assert_eq!(self_risk(&click, Some(&btn(name)), &root), Some(SelfRisk::Quits), "{name}");

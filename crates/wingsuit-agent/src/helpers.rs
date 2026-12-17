@@ -46,7 +46,7 @@ pub const REFUSED_SELF: &str = "REFUSED: that would quit Wingsuit, which is you.
 /// the element under the point. Normal actions cost nothing here: the app
 /// name and the selection are read only for quit-like actions.
 pub fn ends_wingsuit(backend: &Backend, snap: &crate::platform::WindowSnapshot, action: &wingsuit_core::Action, id: Option<usize>, frame: Option<&wingsuit_core::vision::Frame>) -> bool {
-    use wingsuit_core::safety::{SelfRisk, is_process_manager, names_wingsuit, self_risk};
+    use wingsuit_core::safety::{SelfRisk, confirmation_names_wingsuit, is_process_manager, names_wingsuit, self_risk};
     let target = id.and_then(|i| snap.snapshot.find(i)).or_else(|| match (action, frame) {
         (wingsuit_core::Action::ClickAt(x, y) | wingsuit_core::Action::DoubleClickAt(x, y), Some(f)) => snap.snapshot.node_at(f.to_screen(*x, *y)),
         _ => None,
@@ -57,6 +57,7 @@ pub fn ends_wingsuit(backend: &Backend, snap: &crate::platform::WindowSnapshot, 
         Some(SelfRisk::Quits) => {
             let app = backend.app_name(snap);
             names_wingsuit(&app)
+                || confirmation_names_wingsuit(&snap.snapshot.root)
                 || is_process_manager(&app, &snap.snapshot.window_title) && backend.selected_items(snap).iter().any(|s| names_wingsuit(s))
         }
     }
