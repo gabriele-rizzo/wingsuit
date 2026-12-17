@@ -225,6 +225,17 @@ impl Snapshot {
         walk(&self.root, id)
     }
 
+    /// The innermost element under a screen point (what a pixel click hits,
+    /// when the tree shows it).
+    pub fn node_at(&self, (x, y): (i32, i32)) -> Option<&UiNode> {
+        fn walk(n: &UiNode, x: i32, y: i32) -> Option<&UiNode> {
+            let inside = !n.rect.is_empty() && (n.rect.left..n.rect.right).contains(&x) && (n.rect.top..n.rect.bottom).contains(&y);
+            // Children can stick out of their parent (menus): look inside all.
+            n.children.iter().rev().find_map(|c| walk(c, x, y)).or(inside.then_some(n))
+        }
+        walk(&self.root, x, y)
+    }
+
     fn all(&self) -> Vec<&UiNode> {
         fn walk<'a>(n: &'a UiNode, out: &mut Vec<&'a UiNode>) {
             out.push(n);
@@ -515,6 +526,19 @@ mod tests {
 
     fn t(name: Option<&str>, id: Option<usize>) -> Target {
         Target { id, name: name.map(Into::into), role: None }
+    }
+
+    #[test]
+    fn finds_the_innermost_element_under_a_point() {
+        let rect = |l, t, r, b| Rect { left: l, top: t, right: r, bottom: b };
+        let mut s = calc();
+        s.root.rect = rect(0, 0, 400, 600);
+        s.root.children[1].rect = rect(0, 100, 400, 300);
+        s.root.children[1].children[0].rect = rect(10, 110, 100, 200);
+        assert_eq!(s.node_at((50, 150)).map(|n| n.id), Some(3));
+        assert_eq!(s.node_at((300, 150)).map(|n| n.id), Some(2));
+        assert_eq!(s.node_at((300, 500)).map(|n| n.id), Some(0));
+        assert!(s.node_at((900, 900)).is_none());
     }
 
     #[test]
