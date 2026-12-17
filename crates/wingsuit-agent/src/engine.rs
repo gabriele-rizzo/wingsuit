@@ -2247,6 +2247,10 @@ pub async fn live_until(
                 // It sounds like a complete instruction: start the first step now
                 // (buffered until the final transcript confirms these words).
                 if plan.is_none()
+                    // Opt-in: the final transcript comes ~0.3-0.5 s after speech
+                    // ends, about when a pause is detected, so it gained ~nothing
+                    // and fired too early on commas (measured Dec 17).
+                    && std::env::var_os("WINGSUIT_PLAN_AHEAD").is_some()
                     && !BUSY.load(std::sync::atomic::Ordering::SeqCst)
                     && planned_this_utterance < 3
                     && !text.starts_with('…')
