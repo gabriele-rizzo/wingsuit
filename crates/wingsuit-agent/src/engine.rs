@@ -1824,7 +1824,11 @@ impl<'a> Engine<'a> {
             }
             // A done that quotes on-screen text ("the title now reads \"X\"") is
             // checked like an expect; a claim that isn't there goes back once.
-            if done && !done_checked && !self.agent.dry_run {
+            // Not after pixel actions: there the tree doesn't show the content
+            // (a chess move list, a canvas) and the quote is read off the
+            // screenshot ("fxe6" was sent back, costing a step). Pixel dones
+            // are still checked by the unchanged-screen and same-reply rules.
+            if done && !done_checked && !pixels && !self.agent.dry_run {
                 done_checked = true;
                 let claims = summary.as_deref().map(quoted_claims).unwrap_or_default();
                 // (What it typed is on screen by definition; field text checks are slow.)
