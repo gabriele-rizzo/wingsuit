@@ -21,7 +21,10 @@ use std::path::PathBuf;
 
 const MAX_TIPS: usize = 30;
 const MAX_RECIPES: usize = 30;
-const BROWSERS: &[&str] = &["chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc"];
+/// Browser process names (Windows) and app names (macOS, lowercase).
+const BROWSERS: &[&str] = &[
+    "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "google chrome", "safari", "microsoft edge", "brave browser", "chromium", "helium", "orion", "zen", "dia",
+];
 
 /// Which app (and, for browsers, which website) a window belongs to.
 pub fn app_key(process: &str, title: &str, address: Option<&str>) -> String {
@@ -305,6 +308,9 @@ mod tests {
         assert_eq!(app_key("chrome", "Solitaire - Google Chrome", None), "chrome - solitaire");
         assert_eq!(app_key("calculatorapp", "Calculator", None), "calculatorapp");
         assert_eq!(app_key("applicationframehost", "Settings", None), "settings");
+        // macOS app names.
+        assert_eq!(app_key("helium", "Play Chess Online - Chess.com - Helium", Some("chess.com/play")), "helium - chess.com");
+        assert_eq!(app_key("google chrome", "Inbox - Gmail", Some("https://mail.google.com/mail/u/0")), "google chrome - mail.google.com");
     }
 
     #[test]
