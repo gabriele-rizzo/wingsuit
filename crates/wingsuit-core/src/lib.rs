@@ -10,6 +10,7 @@ pub mod action;
 pub mod reflex;
 pub mod safety;
 pub mod ui;
+pub mod vision;
 
 pub use action::{Action, Outcome, ParseError, Target, parse_line};
 pub use ui::{FieldText, Rect, Resolved, Snapshot, UiNode};
