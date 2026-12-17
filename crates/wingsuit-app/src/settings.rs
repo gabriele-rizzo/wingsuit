@@ -1,5 +1,6 @@
-//! The app's settings, saved as JSON in %APPDATA%\wingsuit\settings.json
-//! (shared with the CLI, see [`wingsuit_agent::settings`]).
+//! The app's settings, saved as JSON in settings.json in Wingsuit's data
+//! folder (%APPDATA%\wingsuit, ~/Library/Application Support/wingsuit),
+//! shared with the CLI (see [`wingsuit_agent::settings`]).
 
 use std::path::PathBuf;
 

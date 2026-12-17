@@ -9308,12 +9308,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui-kit",
+ "libc",
+ "png",
  "serde",
  "serde_json",
  "tokio",
  "tray-icon",
  "windows 0.101.0",
  "wingsuit-agent",
+ "wingsuit-macos",
  "wingsuit-voice",
  "wingsuit-windows",
 ]

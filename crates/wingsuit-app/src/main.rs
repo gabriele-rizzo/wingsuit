@@ -1,15 +1,18 @@
 //! Wingsuit desktop app.
 //!
-//! Open it once: onboarding checks Claude Code, the microphone and the speech
-//! model, and lets you pick a push-to-talk shortcut and the "Hey Wingsuit"
-//! wake word. After that Wingsuit lives in the tray: closing the window keeps
+//! Open it once: onboarding checks the Claude Agent sign-in, the permissions
+//! (macOS), the microphone and speech recognition, and lets you pick a
+//! push-to-talk shortcut and the "Hey Wingsuit" wake word. After that
+//! Wingsuit lives in the tray (macOS: the menu bar): closing the window keeps
 //! it listening, and the tray menu opens the settings again.
+//!
+//! Windows and macOS share all of this; what differs is in [`platform`].
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod art;
 mod checks;
-mod instance;
+mod platform;
 mod service;
 mod settings;
 mod tray;
@@ -24,7 +27,12 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::base::Disableable;
 use gpui_kit::*;
 
-use checks::{Claude, Download, MicMeter};
+use checks::{Claude, MicMeter};
+#[cfg(not(target_os = "macos"))]
+use checks::Download;
+#[cfg(target_os = "macos")]
+use checks::SpeechCheck;
+use platform::{instance, words};
 use service::{Service, State};
 use settings::AppSettings;
 
@@ -41,7 +49,7 @@ struct Shared {
     instance: Option<instance::Instance>,
 }
 
-/// `--preview home` or `--preview 0`..`6` (an onboarding step).
+/// `--preview home` or `--preview 0`..`7` (an onboarding step).
 fn preview_arg() -> Option<Page> {
     let args: Vec<String> = std::env::args().collect();
     let i = args.iter().position(|a| a == "--preview")?;
@@ -54,6 +62,17 @@ fn preview_arg() -> Option<Page> {
 impl Global for Shared {}
 
 fn main() {
+    // Packaging: write the app icon's PNGs and exit (no window).
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--write-iconset") {
+        let dir = args.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| "Wingsuit.iconset".into());
+        if let Err(e) = art::write_iconset(&dir) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    platform::init();
     // Already running: it opens its window, this launch ends here.
     let single = if preview_arg().is_some() {
         None
@@ -64,7 +83,14 @@ fn main() {
         }
     };
     let mut single = single;
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // macOS: opened again from Finder or the Dock while running.
+    app.on_reopen(|cx| {
+        if cx.has_global::<Shared>() && cx.global::<Shared>().preview.is_none() {
+            open_main_window(cx);
+        }
+    });
+    app.run(move |cx| {
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let settings = AppSettings::load();
@@ -89,6 +115,7 @@ fn main() {
                 let quit = cx
                     .update(|cx| {
                         refresh_tray(cx);
+                        notice_window_closed(cx);
                         let actions = cx.global::<Shared>().tray.as_ref().map(|t| t.poll()).unwrap_or_default();
                         let mut quit = false;
                         // Launched again: show the window.
@@ -99,14 +126,11 @@ fn main() {
                             match a {
                                 tray::TrayAction::Open => open_main_window(cx),
                                 tray::TrayAction::TogglePause => toggle_pause(cx),
-                                tray::TrayAction::StopTask => wingsuit_windows::stop::request(),
+                                tray::TrayAction::StopTask => platform::stop::request(),
                                 tray::TrayAction::WakeWord(on) => change_settings(cx, |s| s.activation.wake_word = on),
                                 tray::TrayAction::AgentCursor(on) => change_settings(cx, |s| s.agent.no_overlay = !on),
                                 tray::TrayAction::ConfirmRisky(on) => change_settings(cx, |s| s.agent.yes = !on),
-                                tray::TrayAction::OpenLog => {
-                                    use std::os::windows::process::CommandExt;
-                                    let _ = std::process::Command::new("notepad.exe").arg(service::log_path()).creation_flags(0x0800_0000).spawn();
-                                }
+                                tray::TrayAction::OpenLog => platform::open_file(&service::log_path()),
                                 tray::TrayAction::Quit => quit = true,
                             }
                         }
@@ -193,7 +217,19 @@ fn toggle_pause(cx: &mut App) {
     }
 }
 
+/// The window was closed (Finish, or its close button): tell the platform
+/// (macOS drops the Dock icon).
+fn notice_window_closed(cx: &mut App) {
+    if let Some(w) = cx.global::<Shared>().window
+        && w.update(cx, |_, _, _| ()).is_err()
+    {
+        cx.global_mut::<Shared>().window = None;
+        platform::window_hidden(cx);
+    }
+}
+
 fn open_main_window(cx: &mut App) {
+    platform::window_shown(cx);
     if let Some(w) = cx.global::<Shared>().window
         && w.update(cx, |_, window, _| window.activate_window()).is_ok()
     {
@@ -220,13 +256,61 @@ enum Page {
     Home,
 }
 
-const STEPS: [&str; 7] = ["Welcome", "Claude", "Microphone", "Speech", "Activation", "Try it", "Done"];
+/// An onboarding step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    Welcome,
+    Claude,
+    /// macOS: Accessibility, Screen Recording, Input Monitoring.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Access,
+    Microphone,
+    Speech,
+    Activation,
+    TryIt,
+    Done,
+}
+
+impl Step {
+    fn name(self) -> &'static str {
+        match self {
+            Step::Welcome => "Welcome",
+            Step::Claude => "Claude",
+            Step::Access => "Access",
+            Step::Microphone => "Microphone",
+            Step::Speech => "Speech",
+            Step::Activation => "Activation",
+            Step::TryIt => "Try it",
+            Step::Done => "Done",
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+const STEPS: &[Step] = &[Step::Welcome, Step::Claude, Step::Microphone, Step::Speech, Step::Activation, Step::TryIt, Step::Done];
+#[cfg(target_os = "macos")]
+const STEPS: &[Step] = &[Step::Welcome, Step::Claude, Step::Access, Step::Microphone, Step::Speech, Step::Activation, Step::TryIt, Step::Done];
+
+fn step_index(step: Step) -> usize {
+    STEPS.iter().position(|s| *s == step).unwrap_or(0)
+}
 
 struct MainView {
     page: Page,
     claude: Arc<Mutex<Claude>>,
     mic: Option<MicMeter>,
+    #[cfg(not(target_os = "macos"))]
     download: Arc<Mutex<Download>>,
+    /// macOS: the on-device recognizer check.
+    #[cfg(target_os = "macos")]
+    speech: Arc<Mutex<SpeechCheck>>,
+    /// macOS: permissions whose prompt was already shown from here (the next
+    /// click opens System Settings instead).
+    #[cfg(target_os = "macos")]
+    asked: Vec<platform::permissions::Permission>,
+    /// macOS: the microphone permission as last seen (the meter restarts when it's granted).
+    #[cfg(target_os = "macos")]
+    mic_granted: bool,
     recording: Arc<Mutex<Option<Vec<u16>>>>,
     is_recording: bool,
 }
@@ -239,7 +323,14 @@ impl MainView {
             page: preview.unwrap_or(if onboarded { Page::Home } else { Page::Onboarding(0) }),
             claude: Arc::new(Mutex::new(Claude::Checking)),
             mic: None,
+            #[cfg(not(target_os = "macos"))]
             download: Arc::new(Mutex::new(Download { finished: checks::models_installed(), ..Default::default() })),
+            #[cfg(target_os = "macos")]
+            speech: Arc::new(Mutex::new(SpeechCheck::NotRun)),
+            #[cfg(target_os = "macos")]
+            asked: Vec::new(),
+            #[cfg(target_os = "macos")]
+            mic_granted: false,
             recording: Arc::new(Mutex::new(None)),
             is_recording: false,
         };
@@ -286,8 +377,8 @@ impl MainView {
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
         // The mic meter only runs on the microphone step.
-        self.mic = if page == Page::Onboarding(2) { Some(MicMeter::start()) } else { None };
-        if page == Page::Onboarding(5) {
+        self.mic = if page == Page::Onboarding(step_index(Step::Microphone)) { Some(MicMeter::start()) } else { None };
+        if page == Page::Onboarding(step_index(Step::TryIt)) {
             // "Try it": start listening with the chosen settings.
             let s = cx.global_mut::<Shared>();
             let (a, g) = (s.settings.activation.clone(), s.settings.agent.clone());
@@ -447,7 +538,7 @@ impl MainView {
 
     fn stepper(step: usize) -> Div {
         let mut row = div().flex().gap_2().items_center();
-        for (i, name) in STEPS.iter().enumerate() {
+        for (i, name) in STEPS.iter().map(|s| s.name()).enumerate() {
             let active = i == step;
             let done = i < step;
             row = row.child(
@@ -491,23 +582,29 @@ impl MainView {
             )
         };
 
-        let panel = match step {
-            0 => card()
+        let panel = match STEPS[step] {
+            Step::Welcome => card()
                 .child(title("Talk to your computer"))
-                .child(body("Wingsuit lets you control any app by voice. It sees the screen, clicks and types for you, and stays out of the way in the tray."))
-                .child(body("Speech is transcribed on this PC; nothing you say leaves it unless you're giving Wingsuit an instruction."))
+                .child(body(&format!(
+                    "Wingsuit lets you control any app by voice. It sees the screen, clicks and types for you, and stays out of the way in the {}.",
+                    words::TRAY
+                )))
+                .child(body(&format!(
+                    "Speech is transcribed on this {}; nothing you say leaves it unless you're giving Wingsuit an instruction.",
+                    words::COMPUTER
+                )))
                 .child(nav(false, "Get started", true, cx)),
-            1 => {
+            Step::Claude => {
                 let claude = self.claude.lock().unwrap().clone();
                 let (line, ok) = match &claude {
-                    Claude::Checking => ("Checking Claude Code…".to_string(), false),
-                    Claude::Missing => ("Claude Code isn't installed.".to_string(), false),
-                    Claude::SignedOut { version } => (format!("Claude Code {version} found, but you're not signed in."), false),
-                    Claude::SignedIn { version, method } => (format!("Claude Code {version}, signed in ({method})."), true),
+                    Claude::Checking => ("Checking the Claude Agent…".to_string(), false),
+                    Claude::Missing => ("The Claude Agent isn't installed.".to_string(), false),
+                    Claude::SignedOut { version } => (format!("Claude Agent {version} found, but you're not signed in."), false),
+                    Claude::SignedIn { version, method } => (format!("Claude Agent {version}, signed in ({method})."), true),
                 };
                 let mut c = card()
                     .child(title("Your Claude"))
-                    .child(body("Wingsuit uses your own Claude subscription through the official Claude Code app. You sign in with Anthropic; Wingsuit never sees your password or token."))
+                    .child(body("Wingsuit uses your own Claude subscription through Anthropic's official Claude Agent (the claude command). You sign in with Anthropic; Wingsuit never sees your password or token."))
                     .child(div().flex().gap_2().items_center().child(pill(if ok { "Ready" } else { "Not ready" }, ok)).child(div().text_sm().child(line)));
                 let mut actions = div().flex().gap_2();
                 if matches!(claude, Claude::SignedOut { .. }) {
@@ -523,7 +620,34 @@ impl MainView {
                 c = c.child(actions);
                 c.child(nav(true, "Next", ok, cx))
             }
-            2 => {
+            #[cfg(target_os = "macos")]
+            Step::Access => {
+                use platform::permissions::Permission;
+                let ax = platform::permissions::granted(Permission::Accessibility);
+                card()
+                    .child(title("Access"))
+                    .child(body("macOS asks you to allow what Wingsuit does for you. Turn each one on in System Settings; the status updates here by itself."))
+                    .child(self.permission_row(Permission::Accessibility, "Accessibility", "Read the controls of other apps, click and type for you. Needed.", cx))
+                    .child(self.permission_row(Permission::ScreenRecording, "Screen Recording", "See the screen when the controls aren't enough. macOS may ask you to quit and reopen Wingsuit afterwards.", cx))
+                    .child(self.permission_row(Permission::InputMonitoring, "Input Monitoring", "Notice your push-to-talk keys and Esc while another app is in front.", cx))
+                    .child(nav(true, "Next", ax, cx))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Step::Access => card().child(nav(true, "Next", true, cx)),
+            Step::Microphone => {
+                #[cfg(target_os = "macos")]
+                let permission = {
+                    use platform::permissions::Permission;
+                    // Granted while the meter ran: start it again, it heard nothing before.
+                    let granted = platform::permissions::granted(Permission::Microphone);
+                    if granted && !self.mic_granted {
+                        self.mic = Some(MicMeter::start());
+                    }
+                    self.mic_granted = granted;
+                    self.permission_row(Permission::Microphone, "Microphone", "Hear your voice commands.", cx)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let permission = div();
                 let (level, device) = self
                     .mic
                     .as_ref()
@@ -532,11 +656,49 @@ impl MainView {
                 card()
                     .child(title("Microphone"))
                     .child(body("Say something: the bar should move. Wingsuit uses your default input device."))
+                    .child(permission)
                     .child(div().text_sm().child(device))
                     .child(Progress::new("mic-level").value(level))
                     .child(nav(true, "Next", true, cx))
             }
-            3 => {
+            #[cfg(target_os = "macos")]
+            Step::Speech => {
+                use platform::permissions::Permission;
+                let allowed = platform::permissions::granted(Permission::SpeechRecognition);
+                if allowed && *self.speech.lock().unwrap() == SpeechCheck::NotRun {
+                    checks::start_speech_check(self.speech.clone());
+                }
+                let check = self.speech.lock().unwrap().clone();
+                let mut c = card()
+                    .child(title("Speech recognition"))
+                    .child(body("Wingsuit transcribes speech on this Mac with Apple's on-device recognizer: nothing to download, and audio never leaves the Mac."))
+                    .child(self.permission_row(Permission::SpeechRecognition, "Speech Recognition", "Turn what you say into text, on this Mac.", cx));
+                match &check {
+                    SpeechCheck::NotRun => {}
+                    SpeechCheck::Checking => c = c.child(div().flex().gap_2().items_center().child(pill("Checking", false)).child(body("Loading the recognizer…"))),
+                    SpeechCheck::Ready(lang) => c = c.child(div().flex().gap_2().items_center().child(pill("Installed", true)).child(body(&format!("Ready ({lang})")))),
+                    SpeechCheck::Failed(e) => {
+                        let slot = self.speech.clone();
+                        c = c
+                            .child(div().text_sm().text_color(rgb(0xfca5a5)).child(e.clone()))
+                            .child(body("Recognition needs Dictation turned on for your language (System Settings > Keyboard > Dictation): that installs the on-device model."))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .child(Button::new("dictation").label("Open Keyboard settings").on_click(cx.listener(|_, _, _, _| platform::permissions::open_dictation_settings())))
+                                    .child(Button::new("speech-again").label("Check again").on_click(cx.listener(move |_, _, _, cx| {
+                                        checks::start_speech_check(slot.clone());
+                                        cx.notify();
+                                    }))),
+                            );
+                    }
+                }
+                let ready = allowed && matches!(check, SpeechCheck::Ready(_));
+                c.child(nav(true, "Next", ready, cx))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Step::Speech => {
                 let d = self.download.lock().unwrap().clone();
                 let installed = d.finished && d.error.is_none();
                 let mut c = card()
@@ -562,7 +724,7 @@ impl MainView {
                 }
                 c.child(nav(true, "Next", installed, cx))
             }
-            4 => {
+            Step::Activation => {
                 let act = cx.global::<Shared>().settings.activation.clone();
                 card()
                     .child(title("How you start talking"))
@@ -594,18 +756,22 @@ impl MainView {
                     )
                     .child(nav(true, "Next", true, cx))
             }
-            5 => {
+            Step::TryIt => {
                 let status = cx.global::<Shared>().service.status.lock().unwrap().clone();
                 let keys = checks::shortcut_label(&cx.global::<Shared>().settings.activation.ptt_keys);
                 card()
                     .child(title("Try it"))
-                    .child(body(&format!("Hold {keys}, say \"open the start menu\" or \"press clear\" in Calculator, and let go. The screen edges glow while Wingsuit listens.")))
+                    .child(body(&format!("Hold {keys}, say {}, and let go. The screen edges glow while Wingsuit listens.", words::TRY_SAYING)))
                     .child(self.status_view(&status))
                     .child(nav(true, "Next", true, cx))
             }
-            _ => card()
+            Step::Done => card()
                 .child(title("You're set"))
-                .child(body("Wingsuit now lives in the tray (bottom-right, the white dot). It keeps listening when you close this window. Open it from the tray to change settings."))
+                .child(body(&format!(
+                    "Wingsuit now lives in the {tray} ({}). It keeps listening when you close this window. Open it from the {tray} to change settings.",
+                    words::TRAY_WHERE,
+                    tray = words::TRAY
+                )))
                 .child(body("Press Esc or move the mouse to stop Wingsuit at any time."))
                 .child(nav(true, "Finish", true, cx)),
         };
@@ -618,6 +784,41 @@ impl MainView {
             .gap_6()
             .child(div().flex().justify_between().items_center().child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Wingsuit")).child(Self::stepper(step)))
             .child(panel)
+    }
+
+    /// macOS: one permission with its live status, and a button that shows
+    /// macOS's prompt the first time and opens System Settings after that.
+    #[cfg(target_os = "macos")]
+    fn permission_row(&mut self, p: platform::permissions::Permission, name: &str, why: &str, cx: &mut Context<Self>) -> Div {
+        use platform::permissions as perm;
+        let granted = perm::granted(p);
+        let mut row = div()
+            .flex()
+            .gap_3()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().flex().gap_2().items_center().child(pill(if granted { "Allowed" } else { "Not allowed" }, granted)).child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name.to_string())))
+                    .child(body(why)),
+            );
+        if !granted {
+            let prompt = perm::undecided(p) || !self.asked.contains(&p);
+            let id = SharedString::from(format!("perm-{name}"));
+            row = row.child(Button::new(id).label(if prompt { "Allow" } else { "Open System Settings" }).on_click(cx.listener(move |v, _, _, cx| {
+                if prompt {
+                    perm::request(p);
+                    v.asked.push(p);
+                } else {
+                    perm::open_settings(p);
+                }
+                cx.notify();
+            })));
+        }
+        row
     }
 
     fn status_view(&self, s: &service::Status) -> Div {
@@ -681,10 +882,7 @@ impl MainView {
                                 cx.notify();
                             })))
                             .child(Button::new("onboard").label("Setup again").on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(0), cx))))
-                            .child(Button::new("openlog").label("Open log").on_click(cx.listener(|_, _, _, _| {
-                                use std::os::windows::process::CommandExt;
-                                let _ = std::process::Command::new("notepad.exe").arg(service::log_path()).creation_flags(0x0800_0000).spawn();
-                            }))),
+                            .child(Button::new("openlog").label("Open log").on_click(cx.listener(|_, _, _, _| platform::open_file(&service::log_path())))),
                     ),
             )
             .child(card().child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Status")).child(self.status_view(&status)))
@@ -756,10 +954,9 @@ impl MainView {
                             .flex()
                             .gap_2()
                             .child(Button::new("memdir").label("Open memory folder").on_click(cx.listener(|_, _, _, _| {
-                                use std::os::windows::process::CommandExt;
                                 let dir = wingsuit_agent::memory::Memory::default().dir().clone();
                                 let _ = std::fs::create_dir_all(&dir);
-                                let _ = std::process::Command::new("explorer.exe").arg(dir).creation_flags(0x0800_0000).spawn();
+                                platform::open_folder(&dir);
                             })))
                             .child(Button::new("forget").label("Forget everything").on_click(cx.listener(|_, _, _, cx| {
                                 wingsuit_agent::memory::Memory::default().forget_all();

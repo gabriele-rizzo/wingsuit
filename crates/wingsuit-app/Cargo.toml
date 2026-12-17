@@ -1,6 +1,6 @@
 [package]
 name = "wingsuit-app"
-description = "Wingsuit desktop app: onboarding, settings, tray, push-to-talk and wake word."
+description = "Wingsuit desktop app: onboarding, settings, tray or menu-bar item, push-to-talk and wake word."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,10 @@ path = "src/main.rs"
 
 [dependencies]
 wingsuit-agent = { path = "../wingsuit-agent" }
+wingsuit-voice = { path = "../wingsuit-voice" }
 gpui-kit = "1"
+tray-icon = "0.28"
+png = "0.18"
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -19,6 +22,8 @@ tokio = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 wingsuit-windows = { path = "../wingsuit-windows" }
-wingsuit-voice = { path = "../wingsuit-voice" }
-tray-icon = "0.28"
 windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wingsuit-macos = { path = "../wingsuit-macos" }
+libc = "0.2"

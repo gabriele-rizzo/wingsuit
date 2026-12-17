@@ -1,18 +1,21 @@
-//! The tray icon and its menu.
+//! The tray icon (macOS: menu-bar item) and its menu.
 //!
 //! The icon shows what Wingsuit is doing: a dot when idle, the glow's
 //! iridescent halftone coming in from the icon's edges while it listens
 //! (livelier while it works), a hollow ring when paused, amber when something
 //! is wrong. The dot is drawn in "difference" colour against the taskbar
-//! (sampled from the screen), so it reads on dark, light and accent-coloured
-//! taskbars. Left click opens the window; right click the menu, whose first
-//! line says what's going on.
+//! (sampled from the screen) or menu bar (its appearance), so it reads on
+//! dark, light and accent-coloured bars; on macOS the idle and paused icons
+//! are template images, tinted by the system. Left click opens the window;
+//! right click the menu, whose first line says what's going on.
 
 use std::time::Instant;
 
 use anyhow::Result;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+use crate::platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
@@ -155,38 +158,27 @@ pub fn render(state: TrayState, t: f32, bg: (u8, u8, u8)) -> Vec<u8> {
     rgba
 }
 
-/// The taskbar's colour, sampled from the screen at its empty ends.
-fn taskbar_color() -> (u8, u8, u8) {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
-    unsafe {
-        let Ok(tray) = FindWindowW(windows::core::w!("Shell_TrayWnd"), None) else { return (32, 32, 32) };
-        let mut r = RECT::default();
-        if GetWindowRect(tray, &mut r).is_err() {
-            return (32, 32, 32);
-        }
-        let dc = GetDC(None);
-        let mid = (r.top + r.bottom) / 2;
-        let mut sum = (0u32, 0u32, 0u32);
-        let mut n = 0u32;
-        // The far right (show-desktop sliver) and a few px in from the left.
-        for (x, y) in [(r.right - 2, mid), (r.right - 2, r.top + 3), (r.left + 3, r.bottom - 3)] {
-            let c = GetPixel(dc, x, y).0;
-            if c == 0xFFFF_FFFF {
-                continue;
-            }
-            sum.0 += c & 0xFF;
-            sum.1 += (c >> 8) & 0xFF;
-            sum.2 += (c >> 16) & 0xFF;
-            n += 1;
-        }
-        ReleaseDC(None, dc);
-        if n == 0 {
-            return (32, 32, 32);
-        }
-        ((sum.0 / n) as u8, (sum.1 / n) as u8, (sum.2 / n) as u8)
+/// Drawn as a template image: the system tints it (macOS idle and paused).
+fn template(state: TrayState) -> bool {
+    platform::TEMPLATE_ICONS && matches!(state, TrayState::Idle | TrayState::Paused)
+}
+
+/// The icon for `state` as it's handed to the system.
+fn icon(state: TrayState, t: f32, bar: (u8, u8, u8)) -> Result<Icon> {
+    // A template's colour doesn't matter, only its alpha: draw it black.
+    let bg = if template(state) { (255, 255, 255) } else { bar };
+    Ok(Icon::from_rgba(render(state, t, bg), 32, 32)?)
+}
+
+/// Show `icon` on the tray, as a template image where that applies.
+fn set_icon(tray: &TrayIcon, icon: Icon, template: bool) {
+    #[cfg(target_os = "macos")]
+    if template {
+        let _ = tray.set_icon_templated(Some(icon));
+        return;
     }
+    let _ = template;
+    let _ = tray.set_icon(Some(icon));
 }
 
 // ---- the tray -------------------------------------------------------------------
@@ -215,8 +207,8 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&log)?;
         menu.append(&quit)?;
-        let taskbar = taskbar_color();
-        let first = Icon::from_rgba(render(TrayState::Idle, 0.0, taskbar), 32, 32)?;
+        let taskbar = platform::bar_color();
+        let first = icon(TrayState::Idle, 0.0, taskbar)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             // Left click opens the window; the menu is on the right button.
@@ -224,6 +216,8 @@ impl Tray {
             .with_tooltip("Wingsuit")
             .with_icon(first)
             .build()?;
+        // (macOS) As a template image.
+        set_icon(&icon, self::icon(TrayState::Idle, 0.0, taskbar)?, template(TrayState::Idle));
         Ok(Self {
             icon,
             status,
@@ -247,7 +241,7 @@ impl Tray {
     /// listening and working animate).
     pub fn update(&mut self, state: TrayState, text: &str, toggles: Toggles) {
         if self.taskbar_checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
-            self.taskbar = taskbar_color();
+            self.taskbar = platform::bar_color();
             self.taskbar_checked = Some(Instant::now());
         }
         let t = self.start.elapsed().as_secs_f32();
@@ -255,8 +249,8 @@ impl Tray {
         let frame = if animated { (t * 8.0) as u32 } else { 0 };
         let key = (state, self.taskbar, frame);
         if self.shown != Some(key) {
-            if let Ok(icon) = Icon::from_rgba(render(state, t, self.taskbar), 32, 32) {
-                let _ = self.icon.set_icon(Some(icon));
+            if let Ok(i) = icon(state, t, self.taskbar) {
+                set_icon(&self.icon, i, template(state));
             }
             self.shown = Some(key);
         }

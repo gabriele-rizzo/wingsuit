@@ -1,9 +1,10 @@
-//! Onboarding checks and helpers: Claude Code, microphone, speech model,
-//! and recording a push-to-talk shortcut.
+//! Onboarding checks and helpers: the Claude Agent sign-in, microphone,
+//! speech model (Windows) or on-device recognizer (macOS).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+
+use crate::platform;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claude {
@@ -13,12 +14,10 @@ pub enum Claude {
     SignedIn { version: String, method: String },
 }
 
-/// Is the official Claude Code installed and signed in? (Only reads the
+/// Is Anthropic's official `claude` installed and signed in? (Only reads the
 /// sign-in state; Wingsuit never touches credentials.)
 pub fn check_claude() -> Claude {
-    use std::os::windows::process::CommandExt;
-    // CREATE_NO_WINDOW: no console flashing up from the desktop app.
-    let run = |args: &[&str]| std::process::Command::new("claude").args(args).creation_flags(0x0800_0000).output().ok();
+    let run = |args: &[&str]| platform::claude_command().args(args).output().ok();
     let Some(v) = run(&["--version"]).filter(|o| o.status.success()) else { return Claude::Missing };
     let version = String::from_utf8_lossy(&v.stdout).trim().to_string();
     let status = run(&["auth", "status"]).map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
@@ -30,10 +29,7 @@ pub fn check_claude() -> Claude {
     }
 }
 
-/// Opens a terminal running `claude auth login` (the user signs in there).
-pub fn open_claude_login() {
-    let _ = std::process::Command::new("cmd").args(["/c", "start", "Sign in to Claude", "cmd", "/k", "claude auth login"]).spawn();
-}
+pub use platform::open_claude_login;
 
 /// Live microphone level (0..1000 = -60..0 dB) and device name.
 pub struct MicMeter {
@@ -76,6 +72,7 @@ impl MicMeter {
 }
 
 /// Model download progress (bytes) shared with the UI.
+#[cfg(not(target_os = "macos"))]
 #[derive(Debug, Clone, Default)]
 pub struct Download {
     pub done: u64,
@@ -84,10 +81,12 @@ pub struct Download {
     pub error: Option<String>,
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn models_installed() -> bool {
     wingsuit_voice::models::paths().installed()
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn start_download(progress: Arc<Mutex<Download>>) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build();
@@ -104,31 +103,29 @@ pub fn start_download(progress: Arc<Mutex<Download>>) {
     });
 }
 
-/// Record a shortcut: waits for keys to be pressed, returns the largest set
-/// held at once after all are released (or after a timeout).
-pub fn record_shortcut(timeout: Duration) -> Vec<u16> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    let start = Instant::now();
-    let mut best: Vec<u16> = Vec::new();
-    let mut seen_any = false;
-    // Ignore keys already held when recording starts (e.g. the mouse button).
-    std::thread::sleep(Duration::from_millis(200));
-    while start.elapsed() < timeout {
-        let held: Vec<u16> = (0x08u16..=0xFE)
-            .filter(|vk| !matches!(vk, 0x10..=0x12)) // generic Shift/Ctrl/Alt: keep left/right ones
-            .filter(|vk| unsafe { GetAsyncKeyState(*vk as i32) as u16 & 0x8000 != 0 })
-            .collect();
-        if !held.is_empty() {
-            seen_any = true;
-            if held.len() >= best.len() {
-                best = held;
-            }
-        } else if seen_any {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    best
+/// macOS: whether on-device speech recognition works for the system language.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeechCheck {
+    NotRun,
+    Checking,
+    /// Ready, in this language ("en-US").
+    Ready(String),
+    Failed(String),
 }
 
+/// Load the recognizer and run a moment of silence through it, in the background.
+#[cfg(target_os = "macos")]
+pub fn start_speech_check(slot: Arc<Mutex<SpeechCheck>>) {
+    *slot.lock().unwrap() = SpeechCheck::Checking;
+    std::thread::spawn(move || {
+        let r = match platform::permissions::check_speech() {
+            Ok(lang) => SpeechCheck::Ready(lang),
+            Err(e) => SpeechCheck::Failed(format!("{e:#}")),
+        };
+        *slot.lock().unwrap() = r;
+    });
+}
+
+pub use platform::record_shortcut;
 pub use wingsuit_agent::keys::{key_name, shortcut_label};

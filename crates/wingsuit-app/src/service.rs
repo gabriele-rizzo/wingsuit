@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use wingsuit_agent::{Activation, AgentConfig, AgentEvent, Target};
 
+use crate::platform;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Stopped,
@@ -45,10 +47,10 @@ impl Default for Status {
     }
 }
 
-/// %APPDATA%\wingsuit\wingsuit.log
+/// `wingsuit.log` in Wingsuit's data folder (%APPDATA%\wingsuit,
+/// ~/Library/Application Support/wingsuit).
 pub fn log_path() -> std::path::PathBuf {
-    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("wingsuit").join("wingsuit.log")
+    wingsuit_agent::settings::dir().join("wingsuit.log")
 }
 
 /// Append a line to the log file (trimmed to the last ~1 MB past 2 MB).
@@ -125,16 +127,16 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     wingsuit_agent::events::install(Some(tx), false);
-    let glow = wingsuit_windows::glow::Glow::start().ok();
+    let glow = platform::glow::Glow::start().ok();
     // What's being heard, at the top centre of the screen.
-    let caption = wingsuit_windows::caption::Caption::start().ok();
+    let caption = platform::caption::Caption::start().ok();
     let status_end = status.clone();
     rt.block_on(async move {
         let st = status.clone();
         let events = tokio::spawn(async move {
-            use wingsuit_windows::caption::CaptionKind;
-            use wingsuit_windows::glow::GlowMode;
-            let cap = |f: &dyn Fn(&wingsuit_windows::caption::Caption)| {
+            use platform::caption::CaptionKind;
+            use platform::glow::GlowMode;
+            let cap = |f: &dyn Fn(&platform::caption::Caption)| {
                 if let Some(c) = &caption {
                     f(c);
                 }
@@ -257,8 +259,8 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
             }
         });
         append_log(&format!("listening (wake word: {}, push-to-talk keys: {:?})", activation.wake_word, activation.ptt_keys));
-        // Warm the Start-menu app list so "open Chrome" is instant.
-        std::thread::spawn(wingsuit_windows::apps::refresh);
+        // Warm the app list so "open Chrome" is instant.
+        std::thread::spawn(platform::apps::refresh);
         let r = wingsuit_agent::engine::live_until(Vec::new(), &activation, &Target::default(), &agent, stop).await;
         if let Err(e) = r {
             append_log(&format!("error: {e:#}"));
