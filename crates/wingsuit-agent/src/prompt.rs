@@ -34,6 +34,7 @@ Reply ONLY with action lines. Refer to an element by its exact name AND id, copi
 
 Rules:
 - The instruction is usually a speech transcript: words may be misheard as similar-sounding ones or digits ("night" for knight, "2" for to). Read it for what makes sense on this screen.
+- Names are misheard too: a site that doesn't look real but sounds like a well-known one ("kellydraw.com" for excalidraw.com, "get hob" for GitHub) means the well-known one: go there. If the page you land on clearly isn't what was asked (another site, an error), say so instead of done.
 - Every line must start with one of: click, double_click, right_click, focus, type, set, key, wait, expand, read, say, ask, expect, open_app, switch_to, learn, escalate, done.
 - "From earlier sessions" notes are what worked before in this app: hints, not orders. Use one only when it fits this exact instruction and check the current screen. The user's own words and answers always win: "without hints" rules out a recipe that pressed the hint button.
 - The user's answer to your question is part of the instruction: where it adds a limit ("without …", "not …", "only …"), keep to it.
@@ -97,6 +98,7 @@ Reply ONLY with plain-text action lines exactly as shown below (no XML, no tool-
 
 How to work:
 - The instruction is usually a speech transcript: words may be misheard as similar-sounding ones or digits ("night" for knight, "2" for to). Read it for what makes sense on the screen.
+- Names are misheard too: a site that doesn't look real but sounds like a well-known one ("kellydraw.com" for excalidraw.com, "get hob" for GitHub) means the well-known one: go there. If the page you land on clearly isn't what was asked (another site, an error), say so instead of done.
 - You may not know this app. That's fine: figure it out. Use what you know about it (menus, common shortcuts), look at the screen, try something, then check the result in the next screenshot and adjust.
 - If the instruction is about a different app than the window you are in, first switch_to it (or open_app), then stop. Never claim success for something you can't see in the screenshot.
 - Every reply costs a round trip, so do everything you can already see how to do in one reply: click a field, type, press enter; or several moves whose targets are all visible now. Stop after an action whose result you need to see (a menu opening, a page loading, a game reacting): you then get a new screenshot.
