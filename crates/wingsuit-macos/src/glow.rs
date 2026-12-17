@@ -6,6 +6,8 @@
 //! intensity, palette and dither below are ported from it; keep them in step.
 //! Drawn by the overlay host process (see [`crate::overlay`]).
 
+use std::time::Duration;
+
 use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +19,13 @@ pub enum GlowMode {
     Working,
     /// Still listening for a follow-up: a faint, slow glow.
     Ready,
+    /// One wave in from the edges ("Hey Wingsuit" was heard), then off by
+    /// itself after [`RIPPLE`].
+    Ripple,
 }
+
+/// How long a ripple takes to travel in and fade.
+pub const RIPPLE: Duration = Duration::from_millis(950);
 
 impl GlowMode {
     pub(crate) fn word(self) -> &'static str {
@@ -26,6 +34,7 @@ impl GlowMode {
             GlowMode::Listening => "listening",
             GlowMode::Working => "working",
             GlowMode::Ready => "ready",
+            GlowMode::Ripple => "ripple",
         }
     }
 
@@ -35,6 +44,7 @@ impl GlowMode {
             "listening" => GlowMode::Listening,
             "working" => GlowMode::Working,
             "ready" => GlowMode::Ready,
+            "ripple" => GlowMode::Ripple,
             _ => return None,
         })
     }
@@ -93,24 +103,45 @@ pub(crate) struct GlowState {
     pub alpha: f32,
     energy: f32,
     activated_at: f64,
+    /// When the running ripple started (seconds on the host clock).
+    ripple_at: Option<f64>,
 }
 
 impl GlowState {
     pub fn new() -> Self {
-        Self { mode: GlowMode::Off, alpha: 0.0, energy: 0.0, activated_at: 0.0 }
+        Self { mode: GlowMode::Off, alpha: 0.0, energy: 0.0, activated_at: 0.0, ripple_at: None }
     }
 
     pub fn set(&mut self, mode: GlowMode, now: f64) {
         if self.mode == GlowMode::Off && mode != GlowMode::Off && self.alpha <= 0.01 {
             self.activated_at = now;
         }
+        if mode == GlowMode::Ripple {
+            self.ripple_at = Some(now);
+        }
         self.mode = mode;
     }
 
-    /// Advance by `dt` seconds. Returns (alpha, sweep, energy) to paint with.
-    pub fn step(&mut self, dt: f32, now: f64) -> (f32, f32, f32) {
+    /// Advance by `dt` seconds. Returns (alpha, sweep, energy, ripple
+    /// progress 0..1 while one runs) to paint with.
+    pub fn step(&mut self, dt: f32, now: f64) -> (f32, f32, f32, Option<f32>) {
+        // A ripple ends by itself: hide at once (it has already faded).
+        let ripple = match (self.mode, self.ripple_at) {
+            (GlowMode::Ripple, Some(at)) if now - at < RIPPLE.as_secs_f64() => Some(((now - at) / RIPPLE.as_secs_f64()) as f32),
+            (GlowMode::Ripple, _) => {
+                self.mode = GlowMode::Off;
+                self.ripple_at = None;
+                self.alpha = 0.0;
+                None
+            }
+            _ => None,
+        };
         let target_alpha = match self.mode {
             GlowMode::Off => 0.0,
+            GlowMode::Ripple => {
+                self.alpha = 1.0;
+                1.0
+            }
             GlowMode::Ready => 0.4,
             _ => 1.0,
         };
@@ -123,7 +154,7 @@ impl GlowState {
         let target_energy = if self.mode == GlowMode::Working { 1.0 } else { 0.0 };
         self.energy += (target_energy - self.energy) * (1.0 - (-dt * 3.0).exp());
         let sweep = (((now - self.activated_at) as f32) / 0.55).clamp(0.0, 1.0);
-        (self.alpha, sweep, self.energy)
+        (self.alpha, sweep, self.energy, ripple)
     }
 }
 
@@ -178,7 +209,7 @@ impl Painter {
 
     /// Intensity (0..1) of the glow at a screen point, and its position
     /// around the perimeter (0..1).
-    fn intensity(&self, gx: f32, gy: f32, t: f32, sweep: f32, energy: f32) -> (f32, f32) {
+    fn intensity(&self, gx: f32, gy: f32, t: f32, sweep: f32, energy: f32, ripple: Option<f32>) -> (f32, f32) {
         let (w, h) = (self.sw as f32, self.sh as f32);
         let (dt, db, dl, dr) = (gy, h - 1.0 - gy, gx, w - 1.0 - gx);
         let d = dt.min(db).min(dl).min(dr);
@@ -194,6 +225,26 @@ impl Painter {
             (2.0 * w + h + (h - gy)) / p
         };
         let depth = self.depth;
+        // A ripple: only at the top, centred, about a third of the screen wide
+        // (it sits behind the live caption there). One band runs down from
+        // the top edge, fading as it goes, with a faint wake behind it.
+        if let Some(p) = ripple {
+            let half_width = w * 0.17;
+            let across = (gx - w / 2.0) / half_width;
+            if across.abs() >= 1.6 {
+                return (0.0, u);
+            }
+            let mask = (-across * across * 1.4).exp();
+            let ease = 1.0 - (1.0 - p).powi(3);
+            // Shallower towards its sides: a dome hanging from the top.
+            let reach = depth * (1.0 - 0.35 * across.abs().min(1.0));
+            let r = reach * (0.06 + 0.9 * ease);
+            let fade = 1.0 - p * p;
+            let band = (-((dt - r) / (depth * 0.34)).powi(2)).exp();
+            let wake = if dt < r { 0.85 * (-dt / (depth * 0.5)).exp() * (1.0 - p * 0.7) } else { 0.0 };
+            // Hue across the dome, like the tray icon's halo around its dot.
+            return (((band * 1.25 + wake) * fade * mask).min(1.0), 0.5 + across * 0.18);
+        }
         // Sweep in from the edges: the reachable depth grows, with a brighter front.
         let reach = depth * (0.25 + 0.75 * sweep);
         let front = if sweep < 1.0 { (-((d - reach) / (depth * 0.15)).powi(2)).exp() * (1.0 - sweep) * 0.8 } else { 0.0 };
@@ -205,8 +256,8 @@ impl Painter {
         ((falloff * wave + front).min(1.0), u)
     }
 
-    /// Paint one strip for time `t`.
-    pub fn paint(&self, s: &mut Strip, t: f32, sweep: f32, energy: f32) {
+    /// Paint one strip for time `t` (`ripple`: its progress while one runs).
+    pub fn paint(&self, s: &mut Strip, t: f32, sweep: f32, energy: f32, ripple: Option<f32>) {
         let cell = self.cell;
         let half = cell as f32 * 0.5;
         let hue_shift = t * 0.05;
@@ -222,13 +273,22 @@ impl Painter {
             for c in 0..cols {
                 let (gcx, gcy) = (cx0 + c as i32, cy0 + r as i32);
                 let (gx, gy) = (gcx as f32 * cell as f32 + half, gcy as f32 * cell as f32 + half);
-                let (i, u) = self.intensity(gx, gy, t, sweep, energy);
+                let (i, u) = self.intensity(gx, gy, t, sweep, energy, ripple);
+                if ripple.is_some() && i <= 0.0 {
+                    cells[r * cols + c] = (0.0, 0);
+                    continue;
+                }
                 // Dither: jitter each dot a little so the field shimmers like film grain.
                 let i = (i * (0.82 + 0.36 * hash(gcx, gcy + (t * 6.0) as i32))).min(1.0);
                 // Skinny dots: at most ~55% of the cell, so the grid stays airy.
-                let radius = half * 0.55 * i.sqrt();
+                // The ripple's dots match the tray icon's halo: small, and at
+                // least half opaque where they show at all.
+                let (radius, a) = if ripple.is_some() {
+                    (half * 0.5 * i.sqrt(), (0.55 + 0.45 * i).min(1.0))
+                } else {
+                    (half * 0.55 * i.sqrt(), (0.35 + 0.65 * i).min(1.0))
+                };
                 let (rr, gg, bb) = palette(u * 2.0 + hue_shift + (gcy as f32) * 0.002);
-                let a = (0.35 + 0.65 * i).min(1.0);
                 let col = ((a * 255.0) as u32) << 24 | (((rr * a) as u32) << 16) | (((gg * a) as u32) << 8) | (bb * a) as u32;
                 cells[r * cols + c] = (radius, col);
             }
@@ -271,7 +331,7 @@ mod tests {
 
     #[test]
     fn modes_round_trip() {
-        for m in [GlowMode::Off, GlowMode::Listening, GlowMode::Working, GlowMode::Ready] {
+        for m in [GlowMode::Off, GlowMode::Listening, GlowMode::Working, GlowMode::Ready, GlowMode::Ripple] {
             assert_eq!(GlowMode::parse(m.word()), Some(m));
         }
     }
@@ -283,7 +343,7 @@ mod tests {
         assert_eq!(strips.len(), 4);
         let area: i32 = strips.iter().map(|s| s.w * s.h).sum();
         assert_eq!(area, 400 * 64 * 2 + 64 * (300 - 128) * 2);
-        p.paint(&mut strips[0], 1.0, 1.0, 0.0);
+        p.paint(&mut strips[0], 1.0, 1.0, 0.0, None);
         // Something is drawn along the top edge, and it's premultiplied (rgb <= alpha).
         let lit: Vec<u32> = strips[0].pixels.iter().copied().filter(|p| *p != 0).collect();
         assert!(!lit.is_empty());
@@ -302,6 +362,23 @@ mod tests {
         for i in 0..300 {
             g.step(1.0 / 60.0, 2.0 + i as f64 / 60.0);
         }
+        assert_eq!(g.alpha, 0.0);
+    }
+
+    #[test]
+    fn a_ripple_runs_at_the_top_centre_then_turns_itself_off() {
+        let p = Painter::new(1200, 800, 1.0);
+        let mut strips = p.strips();
+        p.paint(&mut strips[0], 0.0, 1.0, 0.0, Some(0.3));
+        let lit = |s: &Strip, x0: i32, x1: i32| (0..s.h).any(|y| (x0..x1).any(|x| s.pixels[(y * s.w + x) as usize] != 0));
+        assert!(lit(&strips[0], 560, 640), "lit at the top centre");
+        assert!(!lit(&strips[0], 0, 100), "dark at the top-left corner");
+        let mut g = GlowState::new();
+        g.set(GlowMode::Ripple, 0.0);
+        assert!(g.step(1.0 / 60.0, 0.1).3.is_some());
+        let after = RIPPLE.as_secs_f64() + 0.05;
+        assert_eq!(g.step(1.0 / 60.0, after).3, None);
+        assert_eq!(g.mode, GlowMode::Off);
         assert_eq!(g.alpha, 0.0);
     }
 }

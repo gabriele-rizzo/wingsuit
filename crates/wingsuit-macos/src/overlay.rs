@@ -7,7 +7,7 @@
 //! back and stops the agent. The hide belongs to the host process, so macOS
 //! restores the pointer by itself if the host ever dies.
 //!
-//! The cursor and the glow ([`crate::glow`]) are drawn by a small helper
+//! The cursor, the glow ([`crate::glow`]) and the caption ([`crate::caption`]) are drawn by a small helper
 //! process: AppKit windows need the main thread, which the CLI's runtime and
 //! the desktop app already use. The helper is the same executable started
 //! with [`HOST_ARG`]; it reads commands from stdin and exits when the pipe
@@ -121,15 +121,23 @@ enum Cmd {
     Look(f64, f64),
     Idle,
     Glow(crate::glow::GlowMode),
+    Caption(crate::caption::CaptionKind, String),
+    CaptionHide(u64),
     Quit,
 }
 
 fn parse(line: &str) -> Option<Cmd> {
+    // "caption <kind> <text…>": the text runs to the end of the line.
+    if let Some(rest) = line.strip_prefix("caption ") {
+        let (kind, text) = rest.split_once(' ').unwrap_or((rest, ""));
+        return crate::caption::CaptionKind::parse(kind).map(|k| Cmd::Caption(k, text.trim().to_string()));
+    }
     let mut w = line.split_whitespace();
     match w.next()? {
         "look" => Some(Cmd::Look(w.next()?.parse().ok()?, w.next()?.parse().ok()?)),
         "idle" => Some(Cmd::Idle),
         "glow" => crate::glow::GlowMode::parse(w.next()?).map(Cmd::Glow),
+        "caption-hide" => Some(Cmd::CaptionHide(w.next()?.parse().ok()?)),
         "quit" => Some(Cmd::Quit),
         _ => None,
     }
@@ -157,6 +165,7 @@ mod host {
     use objc2_quartz_core::{CALayer, CATransaction};
 
     use super::{Cmd, parse};
+    use crate::caption::CaptionView;
     use crate::glow::{GlowState, Painter, Strip};
 
     // Sizes are Windows' pixels at 96 DPI, taken as points here.
@@ -236,6 +245,8 @@ mod host {
         /// The user's pointer is hidden by us.
         pointer_hidden: bool,
         last_mouse: (f64, f64),
+        /// The live caption, at the top of the main screen.
+        caption: Option<CaptionView>,
     }
 
     /// Hide or show the user's pointer (one pointer on screen at a time).
@@ -283,6 +294,7 @@ mod host {
         let main_height = screens_arr.iter().next().map(|s| s.frame().size.height).unwrap_or(0.0);
         let capture_ok = std::env::var_os("WINGSUIT_OVERLAY_CAPTURE").is_some_and(|v| v == "1");
         let mut screens = Vec::new();
+        let mut caption = None;
         for screen in screens_arr.iter() {
             let frame = screen.frame();
             let scale = screen.backingScaleFactor();
@@ -319,6 +331,10 @@ mod host {
             // Created last so it sits above the ripples. A plain white disc: no border, no shadow.
             let dot = layer(&root, scale);
             dot.setBackgroundColor(Some(&CGColor::new_srgb(1.0, 1.0, 1.0, 1.0)));
+            // The caption sits on top of everything, on the main screen.
+            if screens.is_empty() {
+                caption = Some(CaptionView::new(&root, frame, screen.visibleFrame(), scale));
+            }
 
             screens.push(Screen { frame, scale, window, painter, strips, strip_layers, dot, ripple_layers, glow_shown: false });
         }
@@ -342,6 +358,7 @@ mod host {
             prev: now,
             pointer_hidden: false,
             last_mouse: (0.0, 0.0),
+            caption,
         }));
         let tick = RcBlock::new(move |_t: NonNull<NSTimer>| state.borrow_mut().tick());
         let _timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.0 / 60.0, true, &tick) };
@@ -392,6 +409,16 @@ mod host {
                     }
                     Cmd::Idle => self.want_visible = false,
                     Cmd::Glow(m) => self.glow.set(m, clock),
+                    Cmd::Caption(kind, text) => {
+                        if let Some(c) = self.caption.as_mut() {
+                            c.show(text, kind);
+                        }
+                    }
+                    Cmd::CaptionHide(ms) => {
+                        if let Some(c) = self.caption.as_mut() {
+                            c.hide_after(Duration::from_millis(ms), now);
+                        }
+                    }
                     Cmd::Quit => {
                         if self.pointer_hidden {
                             set_pointer_hidden(false);
@@ -456,13 +483,16 @@ mod host {
                 set_pointer_hidden(false);
                 self.pointer_hidden = false;
             }
-            let (galpha, sweep, energy) = self.glow.step(dt as f32, clock);
+            let (galpha, sweep, energy, ripple) = self.glow.step(dt as f32, clock);
 
             CATransaction::begin();
             CATransaction::setDisableActions(true);
             self.draw_dot(now, clock as f32);
             self.draw_ripples(now);
-            self.draw_glow(clock as f32, galpha, sweep, energy);
+            self.draw_glow(clock as f32, galpha, sweep, energy, ripple);
+            if let Some(c) = self.caption.as_mut() {
+                c.tick(dt as f32, clock as f32, now);
+            }
             CATransaction::commit();
         }
 
@@ -543,9 +573,10 @@ mod host {
             }
         }
 
-        fn draw_glow(&mut self, t: f32, galpha: f32, sweep: f32, energy: f32) {
-            for s in &mut self.screens {
-                if galpha <= 0.0 {
+        fn draw_glow(&mut self, t: f32, galpha: f32, sweep: f32, energy: f32, ripple: Option<f32>) {
+            for (i, s) in self.screens.iter_mut().enumerate() {
+                // The ripple plays on the main screen only, behind the caption.
+                if galpha <= 0.0 || (ripple.is_some() && i != 0) {
                     if s.glow_shown {
                         for l in &s.strip_layers {
                             l.setOpacity(0.0);
@@ -558,7 +589,7 @@ mod host {
                 s.glow_shown = true;
                 let height_pt = s.frame.size.height;
                 for (strip, l) in s.strips.iter_mut().zip(&s.strip_layers) {
-                    s.painter.paint(strip, t, sweep, energy);
+                    s.painter.paint(strip, t, sweep, energy, ripple);
                     let Some(img) = image(&strip.pixels, strip.w, strip.h) else { continue };
                     let (x, y, w, h) = (strip.x as f64 / s.scale, strip.y as f64 / s.scale, strip.w as f64 / s.scale, strip.h as f64 / s.scale);
                     l.setFrame(CGRect { origin: CGPoint { x, y: height_pt - y - h }, size: CGSize { width: w, height: h } });
@@ -662,6 +693,7 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caption::CaptionKind;
     use crate::glow::GlowMode;
 
     #[test]
@@ -670,6 +702,11 @@ mod tests {
         assert_eq!(parse("idle"), Some(Cmd::Idle));
         assert_eq!(parse("glow working"), Some(Cmd::Glow(GlowMode::Working)));
         assert_eq!(parse("glow sparkly"), None);
+        assert_eq!(parse("glow ripple"), Some(Cmd::Glow(GlowMode::Ripple)));
+        assert_eq!(parse("caption partial open  safari"), Some(Cmd::Caption(CaptionKind::Partial, "open  safari".into())));
+        assert_eq!(parse("caption asking"), Some(Cmd::Caption(CaptionKind::Asking, String::new())));
+        assert_eq!(parse("caption loud hi"), None);
+        assert_eq!(parse("caption-hide 1500"), Some(Cmd::CaptionHide(1500)));
         assert_eq!(parse("look 1"), None);
         assert_eq!(parse(""), None);
     }

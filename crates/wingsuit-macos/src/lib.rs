@@ -9,6 +9,7 @@
 
 pub mod apps;
 pub mod ax;
+pub mod caption;
 pub mod events;
 pub mod glow;
 pub mod input;
