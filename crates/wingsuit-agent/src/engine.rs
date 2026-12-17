@@ -291,11 +291,24 @@ fn grid_note() -> String {
     s
 }
 
-/// Text a done summary quotes as visible ("the title now reads \"X\""):
-/// quoted runs of at least 3 characters.
+/// Text a done summary quotes as visible: a quote of 3+ characters right
+/// after "reads", "shows", "says", "displays", "title" or "now" ("the title
+/// now reads \"X\""). Other quotes name things ("replaced \"cat\" with
+/// \"dog\"", "fixed \"youre\"") and aren't claims.
 fn quoted_claims(summary: &str) -> Vec<String> {
+    const CUES: &[&str] = &["reads", "read", "shows", "show", "showing", "says", "say", "displays", "display", "title", "now", "is"];
     let s = summary.replace(['\u{201c}', '\u{201d}'], "\"");
-    s.split('"').skip(1).step_by(2).map(str::trim).filter(|q| q.chars().count() >= 3).map(String::from).collect()
+    let parts: Vec<&str> = s.split('"').collect();
+    let mut out = Vec::new();
+    for k in (1..parts.len()).step_by(2) {
+        let before = parts[k - 1].trim_end().trim_end_matches(':').to_lowercase();
+        let last = before.split_whitespace().last().unwrap_or("");
+        let q = parts[k].trim();
+        if CUES.contains(&last) && q.chars().count() >= 3 && !q.contains('↵') {
+            out.push(q.to_string());
+        }
+    }
+    out
 }
 
 /// Speech heard without the wake phrase longer than this is narration (a
@@ -1162,6 +1175,8 @@ impl<'a> Engine<'a> {
         let mut blocked: Option<String> = None;
         // A done's quoted claims were checked once already this command.
         let mut done_checked = false;
+        // Everything typed in this command (earlier steps).
+        let mut typed_all: Vec<String> = Vec::new();
         // Did the last fast step get anything done?
         let mut fast_progress = true;
         // The fast brain gets one retry after a garbage reply; `fast_fresh`
@@ -1472,7 +1487,10 @@ impl<'a> Engine<'a> {
                 // "click"s, 140 "<br>"s): cut it off, at once when the same
                 // stray line repeats.
                 let repeating = ignored.len() >= 3 && ignored[ignored.len() - 3..].iter().all(|l| *l == ignored[ignored.len() - 1]);
-                if !rambled && !interrupted && !done && (repeating || step_log.iter().filter(|l| l.contains(" -> invalid (")).count() + ignored.len() >= MAX_INVALID_LINES) {
+                // The fast brain writing prose instead of acting (seen: five ": ..."
+                // notes over 18 s): three such lines before any action is enough.
+                let fast_prose = !smart && step_log.is_empty() && ignored.len() >= 3;
+                if !rambled && !interrupted && !done && (repeating || fast_prose || step_log.iter().filter(|l| l.contains(" -> invalid (")).count() + ignored.len() >= MAX_INVALID_LINES) {
                     rambled = true;
                     log!("[end+{:>4} ms]   {brain_name} keeps writing invalid lines: cutting it off", ms(Instant::now()));
                     let brain = self.brain(smart, heavy);
@@ -1705,12 +1723,13 @@ impl<'a> Engine<'a> {
             // checked like an expect; a claim that isn't there goes back once.
             if done && !done_checked && !self.agent.dry_run {
                 done_checked = true;
-                let since = last_action.unwrap_or_else(Instant::now);
                 let claims = summary.as_deref().map(quoted_claims).unwrap_or_default();
+                // (What it typed is on screen by definition; field text checks are slow.)
+                let lower = |s: &str| s.to_lowercase();
                 let missing: Vec<String> = claims
                     .into_iter()
-                    .filter(|c| !typed.iter().any(|t| t.contains(c.as_str())))
-                    .filter(|c| win::verify(c, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since).is_none())
+                    .filter(|c| !typed_all.iter().chain(typed.iter()).any(|t| lower(t).contains(&lower(c))))
+                    .filter(|c| !win::on_screen(c, &self.backend, &window))
                     .collect();
                 if let Some(c) = missing.first() {
                     log!("[end+{:>4} ms]   done says \"{c}\" is on screen, but it isn't: sending it back", ms(Instant::now()));
@@ -1756,6 +1775,7 @@ impl<'a> Engine<'a> {
             if self.agent.dry_run {
                 break;
             }
+            typed_all.extend(typed.iter().cloned());
             // (A confirmed click or a window switch may have run since the check above.)
             nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
             // Let the UI settle after pixel actions (animations, page loads).
@@ -2493,8 +2513,11 @@ mod tests {
     #[test]
     fn a_done_summary_quotes_what_should_be_on_screen() {
         assert_eq!(quoted_claims("Clicked it; the title now reads \"Canvas: blue clicked\"."), ["Canvas: blue clicked"]);
-        assert_eq!(quoted_claims("Typed \u{201c}BANANA\u{201d} and \"ok\""), ["BANANA"]);
+        assert_eq!(quoted_claims("The page shows \u{201c}Account created\u{201d}"), ["Account created"]);
         assert!(quoted_claims("Clicked the blue square.").is_empty());
+        assert!(quoted_claims("Replaced \"cat\" with \"dog\" in the document.").is_empty());
+        assert!(quoted_claims("Fixed the typo \"youre\" to \"your\".").is_empty());
+        assert!(quoted_claims("The document now reads \"milk ↵ eggs ↵ bread\"").is_empty());
     }
 
     #[test]

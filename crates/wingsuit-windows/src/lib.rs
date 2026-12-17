@@ -277,7 +277,15 @@ impl Backend {
         // fetched and dropped here). build_node still drops any that slip by.
         let on_screen = self.automation.create_property_condition(UIProperty::IsOffscreen, uiautomation::variants::Variant::from(false), None)?;
         req.set_tree_filter(self.automation.create_and_condition(self.automation.get_control_view_condition()?, on_screen)?)?;
-        let root = window.build_updated_cache(&req).context("caching window subtree")?;
+        // Chrome sometimes answers mid-update with a malformed cache response:
+        // once more after a moment.
+        let root = match window.build_updated_cache(&req) {
+            Ok(r) => r,
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                window.build_updated_cache(&req).context("caching window subtree")?
+            }
+        };
 
         let mut elements = std::collections::HashMap::new();
         let mut ids = self.ids.borrow_mut();

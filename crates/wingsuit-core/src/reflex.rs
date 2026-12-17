@@ -595,6 +595,11 @@ fn describes_text(object: &str) -> bool {
         " about ", " on the topic ", " saying ", " that says ", " which says ", " telling ", " asking ", " explaining ", " sul ", " sulla ",
         " su ", " dicendo ", " che dice ", " per dire ",
     ];
+    // "7 in the empty cell right of the 6", "hello into the search box": where
+    // to type it, which the model has to work out.
+    if [" in the ", " into the ", " in cell ", " nella ", " nel ", " in row "].iter().any(|c| o.contains(c)) {
+        return true;
+    }
     let starts_a = ["a ", "an ", "un ", "una ", "uno "].iter().any(|a| o.trim_start().starts_with(a));
     if starts_a && COMPOSE.iter().any(|c| o.contains(c)) {
         return true;
@@ -676,6 +681,8 @@ mod tests {
         assert!(plan("scrivi una poesia sul mare", &snap()).is_none());
         assert_eq!(ok("type I'm about to leave"), ["type#9:I'm about to leave"]);
         assert_eq!(ok("type she kept saying no"), ["type#9:she kept saying no"]);
+        assert!(plan("write 7 in the empty cell just right of the 6 in the second row", &snap()).is_none());
+        assert!(plan("type hello into the search box", &snap()).is_none());
     }
 
     #[test]

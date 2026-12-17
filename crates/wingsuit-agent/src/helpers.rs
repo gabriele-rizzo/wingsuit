@@ -37,6 +37,42 @@ pub fn tree_contains(n: &wingsuit_core::UiNode, needle: &str) -> bool {
     norm(&n.name).contains(needle) || (!n.secret && norm(&n.value).contains(needle)) || n.children.iter().any(|c| tree_contains(c, needle))
 }
 
+/// Menu and list options: the text showing up there is an option to pick, not
+/// a result ("expect Standard" was "verified" by the navigation menu opening
+/// on its "Standard Calculator" entry).
+fn is_option(role: &str) -> bool {
+    matches!(role, "MenuItem" | "ListItem")
+}
+
+/// [`tree_contains`] without menu and list options.
+fn proof_in(n: &wingsuit_core::UiNode, needle: &str) -> bool {
+    !is_option(&n.role) && (norm(&n.name).contains(needle) || (!n.secret && norm(&n.value).contains(needle)) || n.children.iter().any(|c| proof_in(c, needle)))
+}
+
+/// Whether `text` is on screen now in the window (or its app's window in
+/// front): a title, element or field value, menu and list options aside.
+/// For checking a done summary's claims.
+pub fn on_screen(text: &str, backend: &Backend, window: &crate::platform::Window) -> bool {
+    let needle = norm(text);
+    if needle.is_empty() {
+        return true;
+    }
+    let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+    let Ok(s) = backend.snapshot(&target) else { return true };
+    if norm(&s.snapshot.window_title).contains(&needle) || proof_in(&s.snapshot.root, &needle) {
+        return true;
+    }
+    // Field text isn't all in the snapshot (only the focused field's).
+    let mut stack = vec![&s.snapshot.root];
+    while let Some(n) = stack.pop() {
+        stack.extend(n.children.iter());
+        if n.editable && !n.secret && backend.element_value(&s, n.id).is_some_and(|v| norm(&v).contains(&needle)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Check that `expect` became visible after the last action. Live UI events
 /// usually prove it within ~10-20 ms; a fresh snapshot is the fallback.
 /// Text that was already on screen before acting only counts if an event
@@ -53,7 +89,7 @@ pub fn verify(
     if needle.is_empty() {
         return None;
     }
-    let already = tree_contains(&before.root, &needle);
+    let already = proof_in(&before.root, &needle);
     let deadline = since + std::time::Duration::from_millis(1500);
     let mut next_snapshot = Instant::now() + std::time::Duration::from_millis(250);
     loop {
@@ -65,7 +101,7 @@ pub fn verify(
                 if already && is_state_event(&ev.text) {
                     continue;
                 }
-                if ev.at >= since && norm(&ev.text).contains(&needle) {
+                if ev.at >= since && !ev.text.contains("MenuItem \"") && !ev.text.contains("ListItem \"") && norm(&ev.text).contains(&needle) {
                     return Some(format!("from a UI event ({})", ev.text));
                 }
             }
@@ -74,7 +110,7 @@ pub fn verify(
         if !already && (now >= next_snapshot || watcher.is_none() || now >= deadline) {
             let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
             if let Ok(s) = backend.snapshot(&target)
-                && tree_contains(&s.snapshot.root, &needle)
+                && proof_in(&s.snapshot.root, &needle)
             {
                 return Some("in a fresh snapshot".to_string());
             }
