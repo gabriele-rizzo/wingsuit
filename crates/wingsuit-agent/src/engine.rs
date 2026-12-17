@@ -232,6 +232,10 @@ const SMART_THINKING_CAP: u64 = 1500;
 /// The vision brain (fast model with screenshots) thinks a little more than
 /// the fast one: it reads an image.
 const VISION_THINKING_CAP: u64 = 400;
+
+/// No first token from the fast brain after this long (usually ~1 s; seen:
+/// 9-10 s on a slow request): ask the backup session too.
+const BACKUP_AFTER: Duration = Duration::from_millis(2500);
 /// The agent cursor dot (18 px) around a pixel action, in screen pixels: left
 /// out when comparing screenshots. Only the dot: what a click highlights next
 /// to it (a selected cell) must count.
@@ -379,6 +383,12 @@ pub(crate) struct Engine<'a> {
     /// When the last command ended: within the follow-up window the vision
     /// brain keeps its session (it remembers what it just did and saw).
     last_command_end: Option<Instant>,
+    /// A warm, always-fresh second fast session: when the fast brain's first
+    /// token is late, it gets the same message and whichever answers first
+    /// carries on (see [`Engine::first_chunk`]).
+    backup: Option<Brain>,
+    /// The losing turn of a raced step, to count its tokens.
+    backup_loser: Option<oneshot::Receiver<Result<TurnResult>>>,
     /// Someone can answer confirmations and questions (false in the eval:
     /// the command stops instead of waiting).
     interactive: bool,
@@ -391,7 +401,16 @@ impl<'a> Engine<'a> {
 
     pub(crate) async fn start_with(agent: &'a AgentArgs, target: &'a Target, memory: crate::memory::Memory, interactive: bool) -> Result<Engine<'a>> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
-        let fast = Brain::start("fast", fast_model, format!("{}{}{SESSION_RULES}", prompt::SYSTEM, prompt::PLATFORM), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await?;
+        let fast_system = format!("{}{}{SESSION_RULES}", prompt::SYSTEM, prompt::PLATFORM);
+        let fast = Brain::start("fast", fast_model.clone(), fast_system.clone(), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP);
+        let backup = async {
+            if std::env::var_os("WINGSUIT_NO_BACKUP").is_some() {
+                return None;
+            }
+            Brain::start("fast", fast_model, fast_system, Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await.ok()
+        };
+        let (fast, backup) = tokio::join!(fast, backup);
+        let fast = fast?;
         // The smart brain starts fresh for every command (old screenshots would
         // be re-read on every step) and mid-command past 30k tokens; recent
         // commands are recapped in text instead.
@@ -408,7 +427,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_loser: None, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -581,6 +600,94 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Count the tokens of a raced step's losing turn once it has stopped.
+    fn count_backup_loser(&mut self) {
+        let Some(mut d) = self.backup_loser.take() else { return };
+        match d.try_recv() {
+            Ok(Ok(r)) => self.total.add(&r.usage),
+            Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => {}
+            Err(oneshot::error::TryRecvError::Empty) => self.backup_loser = Some(d),
+        }
+    }
+
+    /// Wait for the fast brain's first chunk. If it's late, send `message` to
+    /// the backup session too (both are fresh, so it has the same context) and
+    /// go on with whichever answers first; the loser is stopped and restarted
+    /// fresh as the next backup. Returns the stream to read and its first chunk.
+    async fn first_chunk(
+        &mut self,
+        mut rx: mpsc::UnboundedReceiver<String>,
+        done: oneshot::Receiver<Result<TurnResult>>,
+        message: String,
+        t0: Instant,
+    ) -> (mpsc::UnboundedReceiver<String>, oneshot::Receiver<Result<TurnResult>>, Option<String>) {
+        let ms = || Instant::now().saturating_duration_since(t0).as_millis();
+        // (WINGSUIT_BACKUP_AFTER_MS overrides it, e.g. to test the race.)
+        let after = std::env::var("WINGSUIT_BACKUP_AFTER_MS").ok().and_then(|v| v.parse().ok()).map_or(BACKUP_AFTER, Duration::from_millis);
+        let late = tokio::time::sleep(after);
+        tokio::pin!(late);
+        loop {
+            tokio::select! {
+                c = rx.recv() => return (rx, done, c),
+                _ = &mut late => break,
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if crate::platform::stop::requested() {
+                        return (rx, done, None);
+                    }
+                }
+            }
+        }
+        let Some(backup) = self.backup.as_ref() else { return (rx, done, None) };
+        log!("[end+{:>4} ms]   fast: no first token after {} ms: asking the backup session too", ms(), after.as_millis());
+        let (mut rx2, done2) = backup.send(message, None);
+        let (mut main_open, mut backup_open) = (true, true);
+        let winner = loop {
+            tokio::select! {
+                c = rx.recv(), if main_open => match c {
+                    Some(c) => break Some((false, c)),
+                    None => main_open = false,
+                },
+                c = rx2.recv(), if backup_open => match c {
+                    Some(c) => break Some((true, c)),
+                    None => backup_open = false,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if crate::platform::stop::requested() {
+                        break None;
+                    }
+                }
+            }
+            if !main_open && !backup_open {
+                break None;
+            }
+        };
+        // The loser's half-finished turn is in its history: start it over.
+        let restart = |b: &Brain| {
+            let (d, _) = oneshot::channel();
+            let _ = b.tx.send(Req::Rotate(d));
+        };
+        self.count_backup_loser();
+        match winner {
+            Some((true, c)) => {
+                log!("[end+{:>4} ms]   fast: the backup session answered first and takes over", ms());
+                self.fast.interrupter.interrupt().await;
+                let b = self.backup.as_mut().expect("backup");
+                std::mem::swap(&mut self.fast.tx, &mut b.tx);
+                std::mem::swap(&mut self.fast.interrupter, &mut b.interrupter);
+                restart(b);
+                self.backup_loser = Some(done);
+                (rx2, done2, Some(c))
+            }
+            other => {
+                let b = self.backup.as_ref().expect("backup");
+                b.interrupter.interrupt().await;
+                restart(b);
+                self.backup_loser = Some(done2);
+                (rx, done, other.map(|(_, c)| c))
+            }
+        }
+    }
+
     /// Start the fast brain's first step on a live transcript that sounds
     /// complete, before the user has finished (the final transcript is ~0.5-
     /// 1.5 s away). The reply is buffered; [`Engine::command`] uses it if the
@@ -665,6 +772,7 @@ impl<'a> Engine<'a> {
         let r = self.command_inner(text, t0, voice).await;
         // Planned ahead but not used (a reflex did it, or it didn't match).
         self.drop_speculation().await;
+        self.count_backup_loser();
         self.last_command_end = Some(Instant::now());
         BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
         // Keep the conversation open for a follow-up without the wake phrase,
@@ -1029,7 +1137,10 @@ impl<'a> Engine<'a> {
             want_look = false;
             step_log.clear();
 
-            let (mut rx, done_rx) = match planned {
+            // Raced against the backup session if late: only a fresh session's
+            // first message (the backup has no history).
+            let race = (!smart && planned.is_none() && fresh_session && self.backup.is_some()).then(|| message.clone());
+            let (rx, done_rx) = match planned {
                 Some(p) => {
                     log!("[end+{:>4} ms]   using the first step planned ahead (started {} ms ago, before you finished)", ms(Instant::now()), p.started.elapsed().as_millis());
                     (p.rx, p.done)
@@ -1046,6 +1157,10 @@ impl<'a> Engine<'a> {
             } else {
                 fast_steps += 1;
             }
+            let (mut rx, done_rx, mut prefetched) = match race {
+                Some(m) => self.first_chunk(rx, done_rx, m, t0).await,
+                None => (rx, done_rx, None),
+            };
 
             // Stream actions; the user can interrupt by talking.
             let mut pending = String::new();
@@ -1070,34 +1185,38 @@ impl<'a> Engine<'a> {
             let mut typed: Vec<String> = Vec::new();
             loop {
                 let tick = tokio::time::sleep(Duration::from_millis(50));
-                let chunk = match voice.as_mut() {
-                    Some((vrx, stash)) => tokio::select! {
-                        c = rx.recv() => c,
-                        Some(v) = vrx.recv() => {
-                            // Talking while it works queues the next instruction;
-                            // only "stop"/"cancel"/"fermati" (or Esc) interrupts.
-                            if let Voice::Final { text, .. } = &v
-                                && is_stop(text)
-                            {
-                                log!("[end+{:>4} ms]   \"{text}\": stopping", ms(Instant::now()));
-                                interrupted = true;
-                                let brain = self.brain(smart, heavy);
-                                brain.interrupter.interrupt().await;
+                let chunk = if let Some(c) = prefetched.take() {
+                    Some(c)
+                } else {
+                    match voice.as_mut() {
+                        Some((vrx, stash)) => tokio::select! {
+                            c = rx.recv() => c,
+                            Some(v) = vrx.recv() => {
+                                // Talking while it works queues the next instruction;
+                                // only "stop"/"cancel"/"fermati" (or Esc) interrupts.
+                                if let Voice::Final { text, .. } = &v
+                                    && is_stop(text)
+                                {
+                                    log!("[end+{:>4} ms]   \"{text}\": stopping", ms(Instant::now()));
+                                    interrupted = true;
+                                    let brain = self.brain(smart, heavy);
+                                    brain.interrupter.interrupt().await;
+                                    continue;
+                                }
+                                if let Voice::Final { text, .. } = &v {
+                                    log!("[end+{:>4} ms]   queued: \"{text}\"", ms(Instant::now()));
+                                }
+                                stash.push_back(v);
                                 continue;
                             }
-                            if let Voice::Final { text, .. } = &v {
-                                log!("[end+{:>4} ms]   queued: \"{text}\"", ms(Instant::now()));
-                            }
-                            stash.push_back(v);
-                            continue;
-                        }
-                        // Wake up regularly to check the stop button.
-                        _ = tick => Some(TICK.into()),
-                    },
-                    None => tokio::select! {
-                        c = rx.recv() => c,
-                        _ = tick => Some(TICK.into()),
-                    },
+                            // Wake up regularly to check the stop button.
+                            _ = tick => Some(TICK.into()),
+                        },
+                        None => tokio::select! {
+                            c = rx.recv() => c,
+                            _ = tick => Some(TICK.into()),
+                        },
+                    }
                 };
                 if crate::platform::stop::requested() && !interrupted {
                     log!("[end+{:>4} ms]   stopped by you", ms(Instant::now()));
