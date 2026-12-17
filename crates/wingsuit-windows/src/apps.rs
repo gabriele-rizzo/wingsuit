@@ -107,7 +107,13 @@ fn chrome_command() -> Option<std::process::Command> {
         .map(|base| std::path::Path::new(&base).join("Google").join("Chrome").join("Application").join("chrome.exe"))
         .find(|p| p.exists())?;
     let mut c = std::process::Command::new(exe);
-    c.arg(format!("--profile-directory={profile}")).creation_flags(CREATE_NO_WINDOW);
+    // No inherited stdio: Chrome outlives us, and holding our output handles
+    // it kept whoever reads them (an eval's log redirect) waiting until it quit.
+    c.arg(format!("--profile-directory={profile}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     Some(c)
 }
 
