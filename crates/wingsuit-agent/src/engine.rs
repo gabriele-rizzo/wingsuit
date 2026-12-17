@@ -75,6 +75,8 @@ static EXPECT_REPLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static FOLLOW_UP_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// A command is running (speech meanwhile is queued, not dropped).
 static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A watcher kept between commands is dropped after this long without one.
+const WATCHER_IDLE: Duration = Duration::from_secs(10 * 60);
 /// How long after a command you can keep talking without "Hey Wingsuit"
 /// (renewed whenever you start talking again).
 const FOLLOW_UP: Duration = Duration::from_secs(30);
@@ -510,6 +512,9 @@ pub(crate) struct Engine<'a> {
     /// Someone can answer confirmations and questions (false in the eval:
     /// the command stops instead of waiting).
     interactive: bool,
+    /// UI events of the last target window, kept (paused) across commands:
+    /// subscribing costs ~150 ms (see [`Engine::watch`]).
+    watcher: Option<Watcher>,
 }
 
 impl<'a> Engine<'a> {
@@ -544,7 +549,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -678,7 +683,7 @@ impl<'a> Engine<'a> {
 
     /// The start of a brain's first message for an instruction: what to do,
     /// notes from memory, and which windows are open.
-    fn intro(&mut self, text: &str, snap: &Snapshot, open_windows: &[(String, crate::platform::Window)], app: &str) -> String {
+    fn intro(&mut self, text: &str, snap: &Snapshot, open_windows: &[String], app: &str) -> String {
         let mut m = String::new();
         if std::mem::take(&mut self.spec_discarded) {
             m.push_str("(Your previous Instruction was an unfinished live transcript: it was NOT carried out. Ignore it; this is the real one.)\n");
@@ -687,12 +692,12 @@ impl<'a> Engine<'a> {
         if self.heard_unaddressed {
             m.push_str("(Heard WITHOUT the wake phrase while listening for a follow-up: it may be a video, the TV or someone else talking. Unless it is clearly an instruction for you about this computer, reply only: ignore)\n");
         }
-        let me = std::process::id();
+        // (Wingsuit's own windows aren't in the list.)
         let others: Vec<String> = open_windows
             .iter()
-            .filter(|(t, el)| t != &snap.window_title && el.get_process_id().unwrap_or(me) != me && !t.is_empty())
-            .map(|(t, _)| t.clone())
+            .filter(|t| *t != &snap.window_title && !t.is_empty())
             .take(15)
+            .cloned()
             .collect();
         if self.agent.memory
             && let Some(recall) = self.memory.recall(app, text)
@@ -732,7 +737,7 @@ impl<'a> Engine<'a> {
     /// Start the vision brain on the instruction alongside the fast brain's
     /// first step (see [`VisionAhead`]). Same first message as a handover
     /// without a quicker assistant's notes.
-    async fn start_vision_ahead(&mut self, text: &str, snap: &Snapshot, open_windows: &[(String, crate::platform::Window)], app: &str, read_all: bool, t0: Instant) {
+    async fn start_vision_ahead(&mut self, text: &str, snap: &Snapshot, open_windows: &[String], app: &str, read_all: bool, t0: Instant) {
         if self.vision.is_none() || self.agent.dry_run {
             return;
         }
@@ -804,6 +809,34 @@ impl<'a> Engine<'a> {
         if self.backup.is_some() && self.last_activity.elapsed() > backup_idle_after() {
             self.backup = None;
             log!("(backup session off: idle for {} min)", self.last_activity.elapsed().as_secs() / 60);
+        }
+        // A paused watcher still makes the app raise events: let it go too.
+        if self.watcher.is_some() && self.last_activity.elapsed() > WATCHER_IDLE {
+            self.watcher = None;
+        }
+    }
+
+    /// Make sure UI events of `window` are coming in: reuse the watcher kept
+    /// from an earlier command (dropping what queued up), or subscribe anew
+    /// (~150 ms) if the window changed or closed.
+    fn watch(&mut self, window: &crate::platform::Window, t0: Instant) {
+        let ms = Instant::now().saturating_duration_since(t0).as_millis();
+        if let Some(w) = self.watcher.as_ref().filter(|w| w.watches(window)) {
+            if !w.is_active() {
+                let stale = w.resume();
+                log!("[end+{ms:>4} ms]   events: reused the window's subscription (0 ms, {stale} stale dropped)");
+            }
+            return;
+        }
+        // (The old one goes first: its handlers are removed on drop.)
+        self.watcher = None;
+        let started = Instant::now();
+        match Watcher::start(window) {
+            Ok(w) => {
+                self.watcher = Some(w);
+                log!("[end+{ms:>4} ms]   events: subscribed in {} ms", started.elapsed().as_millis());
+            }
+            Err(e) => log!("[end+{ms:>4} ms]   events: unavailable ({e:#}, {} ms)", started.elapsed().as_millis()),
         }
     }
 
@@ -915,7 +948,7 @@ impl<'a> Engine<'a> {
             log!("[plan ahead] not needed: {app} uses vision, or this is replayed from memory");
             return;
         }
-        let open_windows = self.backend.top_level_windows().unwrap_or_default();
+        let open_windows = self.backend.window_titles();
         let read_all = self.reads_all(text);
         let mut m = self.intro(text, &snap.snapshot, &open_windows, &app);
         let opts = RenderOptions { field_text: if read_all { wingsuit_core::FieldText::All } else { wingsuit_core::FieldText::Focused }, ..Default::default() };
@@ -978,6 +1011,10 @@ impl<'a> Engine<'a> {
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
         self.backup_wake().await;
         let r = self.command_inner(text, t0, voice).await;
+        // Kept for the next command in this window, quiet until then.
+        if let Some(w) = &self.watcher {
+            w.pause();
+        }
         self.last_activity = Instant::now();
         // Planned ahead but not used (a reflex did it, or it didn't match).
         self.drop_speculation().await;
@@ -1015,13 +1052,16 @@ impl<'a> Engine<'a> {
         let phase = Instant::now();
         let mut window = win::pick_window(&self.backend, &self.target)?;
         let t_pick = phase.elapsed().as_millis();
-        // One scan of the open windows per command (it costs ~100-300 ms).
-        let open_windows = self.backend.top_level_windows().unwrap_or_default();
+        // The open windows' titles, from Win32 (~1 ms). Reading the windows
+        // themselves (a UI Automation call each, 12 ms median but 400+ ms when
+        // an app is slow) only happens when the instruction names one.
+        let open_windows = self.backend.window_titles();
         let t_scan = phase.elapsed().as_millis() - t_pick;
         // "Open a new Chrome tab" while another app is in front: go to Chrome first.
         if self.target.window.is_none() {
             let current = window.get_name().unwrap_or_default();
-            if let Some(w) = win::mentioned_window(text, &current, &open_windows)
+            if win::mentions_window_title(text, &current, &open_windows)
+                && let Some(w) = win::mentioned_window(text, &current, &self.backend.top_level_windows().unwrap_or_default())
                 && self.backend.activate(&w).is_ok()
             {
                 log!("[end+{:>4} ms] switched to \"{}\" (named in the instruction)", ms(Instant::now()), w.get_name().unwrap_or_default());
@@ -1032,12 +1072,13 @@ impl<'a> Engine<'a> {
         let t_snap0 = phase.elapsed().as_millis();
         let mut snap = self.backend.snapshot(&window)?;
         let t_snap = phase.elapsed().as_millis() - t_snap0;
-        let mut watcher = Watcher::start(&window).ok();
-        let t_events = phase.elapsed().as_millis() - t_snap0 - t_snap;
+        // UI events are only needed to verify a model's steps: subscribed (or
+        // the kept subscription resumed) once the model is asked, so the
+        // no-model paths below never wait for it (see `watch`).
         // Which app (or website) this is, for app memory.
         let app = self.app_key(&window, &snap);
         log!(
-            "[end+{:>4} ms]   ready to plan (window {t_pick} ms, window scan {t_scan} ms, snapshot of {} elements {t_snap} ms, events {t_events} ms)",
+            "[end+{:>4} ms]   ready to plan (window {t_pick} ms, window titles {t_scan} ms, snapshot of {} elements {t_snap} ms, events later)",
             ms(Instant::now()),
             snap.snapshot.node_count
         );
@@ -1392,6 +1433,11 @@ impl<'a> Engine<'a> {
                 }
                 None => self.brain(smart, heavy).send(message, zoom_png.or_else(|| frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))),
             };
+            // While the model thinks (no action runs before its first line).
+            // Once per command; a window switch below subscribes again.
+            if fast_steps + smart_steps == 0 {
+                self.watch(&window, t0);
+            }
             if smart {
                 smart_steps += 1;
                 if heavy {
@@ -1662,7 +1708,7 @@ impl<'a> Engine<'a> {
                         step_log.push(format!("{} {name} -> ok", if open { "open_app" } else { "switch_to" }));
                         step_log.push(format!("(now in the window \"{title}\")"));
                         window = w;
-                        watcher = Watcher::start(&window).ok();
+                        self.watch(&window, t0);
                         // Getting to the right app is progress (it's checked
                         // before the switch runs).
                         fast_progress = true;
@@ -1764,7 +1810,7 @@ impl<'a> Engine<'a> {
             });
             if let (Some(exp), false) = (expectation, self.agent.dry_run) {
                 let since = last_action.unwrap_or_else(Instant::now);
-                if let Some(how) = win::verify(&exp, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since) {
+                if let Some(how) = win::verify(&exp, &snap.snapshot, self.watcher.as_ref(), &self.backend, &window, since) {
                     log!("[end+{:>4} ms]   verified \"{exp}\" {how}", ms(Instant::now()));
                     summary.get_or_insert(format!("done, \"{exp}\" appeared"));
                     finished = true;

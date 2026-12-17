@@ -121,14 +121,19 @@ impl Backend {
         p.get_value().ok()
     }
 
-    /// Titles of the open app windows (for the model's context).
+    /// Titles of the open app windows (for the model's context), front to
+    /// back. Win32 only, no UI Automation call per window: ~1 ms, where
+    /// [`Backend::top_level_windows`] can take hundreds when an app is slow.
     pub fn window_titles(&self) -> Vec<String> {
-        let me = std::process::id();
-        self.top_level_windows()
-            .unwrap_or_default()
+        use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+        desktop_windows(false)
             .into_iter()
-            .filter(|(_, el)| el.get_process_id().unwrap_or(me) != me && !matches!(el.get_classname().unwrap_or_default().as_str(), "Shell_TrayWnd" | "Progman"))
-            .map(|(t, _)| t)
+            .filter(|(hwnd, _)| {
+                let mut buf = [0u16; 64];
+                let n = unsafe { GetClassNameW(*hwnd, &mut buf) };
+                !matches!(String::from_utf16_lossy(&buf[..n.max(0) as usize]).as_str(), "Shell_TrayWnd" | "Progman")
+            })
+            .map(|(_, t)| t)
             .collect()
     }
 

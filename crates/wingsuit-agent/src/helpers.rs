@@ -195,25 +195,33 @@ fn app_words(text: &str) -> Vec<String> {
 /// If the instruction names an app that isn't the current window but is open
 /// (e.g. "open a new Chrome tab" while OpenCode is in front), that window.
 pub fn mentioned_window(text: &str, current_title: &str, windows: &[(String, crate::platform::Window)]) -> Option<crate::platform::Window> {
+    let words = other_app_words(text, current_title)?;
+    let me = std::process::id();
+    windows
+        .iter()
+        .find(|(title, el)| el.get_process_id().unwrap_or(me) != me && title_has_word(title, &words))
+        .map(|(_, el)| el.clone())
+}
+
+/// Whether [`mentioned_window`] could find a window among these titles:
+/// checked on the cheap title list first, so the windows (one UI Automation
+/// call each) are only read when switching is likely.
+pub fn mentions_window_title(text: &str, current_title: &str, titles: &[String]) -> bool {
+    other_app_words(text, current_title).is_some_and(|words| titles.iter().any(|t| title_has_word(t, &words)))
+}
+
+/// The instruction's app words, or `None` if the current window already is
+/// the app the user means.
+fn other_app_words(text: &str, current_title: &str) -> Option<Vec<String>> {
     let current = current_title.to_lowercase();
     let words = app_words(text);
-    let me = std::process::id();
-    for w in &words {
-        if current.contains(w.as_str()) {
-            return None; // already in the app the user means
-        }
-    }
-    for (title, el) in windows {
-        if el.get_process_id().unwrap_or(me) == me {
-            continue;
-        }
-        let t = title.to_lowercase();
-        let title_words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
-        if words.iter().any(|w| title_words.contains(&w.as_str())) {
-            return Some(el.clone());
-        }
-    }
-    None
+    (!words.iter().any(|w| current.contains(w.as_str()))).then_some(words)
+}
+
+fn title_has_word(title: &str, words: &[String]) -> bool {
+    let t = title.to_lowercase();
+    let title_words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric()).collect();
+    words.iter().any(|w| title_words.contains(&w.as_str()))
 }
 
 #[cfg(test)]
@@ -226,6 +234,15 @@ mod tests {
         assert!(super::is_state_event("focus -> Edit \"Search\""));
         assert!(!super::is_state_event("changed Text \"Display is 56\""));
         assert!(!super::is_state_event("appeared in Text \"Account created\""));
+    }
+
+    #[test]
+    fn mentioned_titles_without_reading_windows() {
+        let titles = vec!["New Tab - Google Chrome".to_string(), "Calculator".to_string()];
+        assert!(super::mentions_window_title("open a new Chrome tab", "Notepad", &titles));
+        // Already in Chrome: nothing to switch to.
+        assert!(!super::mentions_window_title("open a new Chrome tab", "Inbox - Google Chrome", &titles));
+        assert!(!super::mentions_window_title("open a new Firefox tab", "Notepad", &titles));
     }
 
     #[test]

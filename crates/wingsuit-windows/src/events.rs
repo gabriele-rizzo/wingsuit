@@ -7,6 +7,7 @@
 //! fraction of the tokens of a video stream and names elements exactly.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,9 +26,18 @@ pub struct UiEvent {
 }
 
 /// Subscribes to a window's UI Automation events until dropped.
+///
+/// Subscribing costs ~150 ms, so the engine keeps one per window across
+/// commands: [`Watcher::pause`] between commands (handlers return at once,
+/// nothing queues up), [`Watcher::resume`] at the next one.
 pub struct Watcher {
     automation: UIAutomation,
     pub rx: Receiver<UiEvent>,
+    /// The watched window (native handle) and its process.
+    hwnd: isize,
+    pid: u32,
+    /// Off while paused: handlers drop events without reading the element.
+    active: Arc<AtomicBool>,
 }
 
 fn label(el: &UIElement) -> String {
@@ -44,6 +54,8 @@ impl Watcher {
         let automation = crate::new_automation()?;
         let (tx, rx) = channel::<UiEvent>();
         let pid = window.get_process_id().unwrap_or(0);
+        let hwnd = window.get_native_window_handle().ok().map(isize::from).unwrap_or(0);
+        let active = Arc::new(AtomicBool::new(true));
         // Apps often raise the same event several times in a row; forward a line
         // only if it differs from the previous one or 150 ms have passed.
         let last: Arc<Mutex<(String, Instant)>> = Arc::new(Mutex::new((String::new(), Instant::now())));
@@ -60,8 +72,9 @@ impl Watcher {
         // Focus is global; keep only the target app's.
         let t = tx.clone();
         let send_focus = send.clone();
+        let on = active.clone();
         let focus: Box<uiautomation::events::CustomFocusChangedEventHandlerFn> = Box::new(move |el| {
-            if el.get_process_id().unwrap_or(0) == pid {
+            if on.load(Ordering::Relaxed) && el.get_process_id().unwrap_or(0) == pid {
                 send_focus(&t, format!("focus -> {}", label(el)));
             }
             Ok(())
@@ -71,8 +84,12 @@ impl Watcher {
         // Names, values and states changing anywhere in the window.
         let t = tx.clone();
         let send_props = send.clone();
+        let on = active.clone();
         let props: Box<uiautomation::events::CustomPropertyChangedEventHandlerFn> =
             Box::new(move |el, prop: UIProperty, value: Variant| {
+                if !on.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let what = match prop {
                     UIProperty::Name => "changed".to_string(),
                     UIProperty::ValueValue if el.is_password().unwrap_or(false) => "value changed".to_string(),
@@ -104,8 +121,12 @@ impl Watcher {
         // Elements appearing / disappearing.
         let t = tx.clone();
         let send_structure = send.clone();
+        let on = active.clone();
         let structure: Box<uiautomation::events::CustomStructureChangedEventHandlerFn> =
             Box::new(move |el, kind: StructureChangeType, _| {
+                if !on.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let what = match kind {
                     StructureChangeType::ChildAdded | StructureChangeType::ChildrenBulkAdded => "appeared in",
                     StructureChangeType::ChildRemoved | StructureChangeType::ChildrenBulkRemoved => "removed from",
@@ -141,8 +162,9 @@ impl Watcher {
         ] {
             let t = tx.clone();
             let send_h = send.clone();
+            let on = active.clone();
             let h: Box<uiautomation::events::CustomEventHandlerFn> = Box::new(move |el, ev| {
-                if el.get_process_id().unwrap_or(0) != pid {
+                if !on.load(Ordering::Relaxed) || el.get_process_id().unwrap_or(0) != pid {
                     return Ok(());
                 }
                 let what = match ev {
@@ -157,7 +179,43 @@ impl Watcher {
             });
             automation.add_automation_event_handler(event, &scope_el, scope, None, &UIEventHandler::from(h))?;
         }
-        Ok(Self { automation, rx })
+        Ok(Self { automation, rx, hwnd, pid, active })
+    }
+
+    /// Whether this watcher is subscribed to `window` and that window is
+    /// still open (a closed window's handle can be reused by another app).
+    pub fn watches(&self, window: &UIElement) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+        if self.hwnd == 0 || window.get_native_window_handle().ok().map(isize::from) != Some(self.hwnd) {
+            return false;
+        }
+        let h = HWND(self.hwnd as *mut _);
+        let mut pid = 0u32;
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return false;
+            }
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        pid == self.pid
+    }
+
+    /// Stop forwarding events (between commands).
+    pub fn pause(&self) {
+        self.active.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether events are being forwarded (not paused).
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Relaxed)
+    }
+
+    /// Forward events again, after dropping any still queued. Returns how
+    /// many were dropped.
+    pub fn resume(&self) -> usize {
+        self.active.store(true, Ordering::Relaxed);
+        self.rx.try_iter().count()
     }
 }
 
