@@ -162,9 +162,10 @@ pub fn verify(
 }
 
 /// An event line about an element's state, not its text appearing:
-/// "enabled = true Button "Create account"", "focus -> ...", "toggle = ...".
+/// "enabled = true Button "Create account"", "focus -> ...", "toggle = ...",
+/// "menu closed: ..." (macOS).
 pub fn is_state_event(line: &str) -> bool {
-    ["enabled =", "toggle =", "selected =", "expanded state =", "focus ->"].iter().any(|p| line.starts_with(p))
+    ["enabled =", "toggle =", "selected =", "expanded state =", "focus ->", "menu closed:"].iter().any(|p| line.starts_with(p))
 }
 
 pub fn focused_rect(n: &wingsuit_core::UiNode) -> Option<wingsuit_core::Rect> {
@@ -272,6 +273,7 @@ mod tests {
         assert!(super::is_state_event("focus -> Edit \"Search\""));
         assert!(!super::is_state_event("changed Text \"Display is 56\""));
         assert!(!super::is_state_event("appeared in Text \"Account created\""));
+        assert!(super::is_state_event("menu closed: Menu \"File\""));
     }
 
     #[test]
