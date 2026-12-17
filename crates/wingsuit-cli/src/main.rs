@@ -49,6 +49,9 @@ enum Command {
         /// PNG file to write.
         #[arg(long, default_value = "shot.png")]
         out: std::path::PathBuf,
+        /// Save the close-up `zoom X Y` would send instead (screenshot pixels).
+        #[arg(long, num_args = 2, value_names = ["X", "Y"])]
+        zoom: Option<Vec<f32>>,
     },
     /// Show the agent cursor touring a window's controls (no model calls).
     Demo {
@@ -461,7 +464,7 @@ async fn main() -> Result<()> {
     #[cfg(windows)]
     match cli.command {
         Command::Tree { target } => win::tree(&target),
-        Command::Shot { target, out } => win::shot(&target, &out),
+        Command::Shot { target, out, zoom } => win::shot(&target, &out, zoom.as_deref()),
         Command::Bench { runs } => win::bench(runs),
         Command::Demo { target, interval } => win::demo(&target, interval),
         Command::Act { line, target } => win::act(&line, &target),
@@ -718,13 +721,16 @@ mod win {
         Ok(())
     }
 
-    pub fn shot(target: &Target, out: &std::path::Path) -> Result<()> {
+    pub fn shot(target: &Target, out: &std::path::Path, zoom: Option<&[f32]>) -> Result<()> {
         let backend = Backend::new()?;
         let window = pick_window(&backend, target)?;
         let snap = backend.snapshot(&window)?;
         let f = wingsuit_agent::engine::screenshot(&snap.snapshot)?;
-        std::fs::write(out, &f.png)?;
-        eprintln!("{}x{} px -> {}", f.width, f.height, out.display());
+        match zoom {
+            Some([x, y]) => std::fs::write(out, wingsuit_windows::vision::zoom(&f, *x, *y)?)?,
+            _ => std::fs::write(out, &f.png)?,
+        }
+        eprintln!("{}x{} px screenshot -> {}", f.width, f.height, out.display());
         Ok(())
     }
 

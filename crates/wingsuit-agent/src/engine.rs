@@ -460,6 +460,9 @@ pub(crate) struct Engine<'a> {
     /// Where (screen px) the last action in this conversation landed: what
     /// "it" / "above it" / "there" refer to in the next instruction.
     last_point: std::cell::Cell<Option<(i32, i32)>>,
+    /// `zoom x y` asked for a close-up of the last screenshot around this
+    /// point: the next step sends it instead of a new screenshot.
+    zoom_at: std::cell::Cell<Option<(f32, f32)>>,
     /// A first fast step started on the live transcript before the user
     /// finished (see [`Engine::speculate`]).
     spec: Option<Speculation>,
@@ -521,7 +524,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -1208,6 +1211,9 @@ impl<'a> Engine<'a> {
             }
             let mut frame: Option<Frame> = None;
             let mut send_image = false;
+            // A close-up sent instead of the screenshot (frame stays the last
+            // screenshot: pixel actions use its coordinates).
+            let mut zoom_png: Option<Vec<u8>> = None;
             // The fast brain's first step may already be under way: started on
             // the live transcript before the user finished (same words) .
             let planned = if !smart && fast_steps == 0 {
@@ -1283,6 +1289,20 @@ impl<'a> Engine<'a> {
                 if smart && !first_for_brain && nothing_done && !want_look && last_frame.is_some() {
                     frame = last_frame.clone();
                     m.push_str("\nNothing was done, so the screen is as in the last screenshot (no new one attached; pixel actions still use its coordinates). Reply with action lines now.");
+                } else if let Some((zx, zy)) = self.zoom_at.take().filter(|_| want_look && last_frame.is_some()) {
+                    let lf = last_frame.clone().expect("last frame");
+                    match vision::zoom(&lf, zx, zy) {
+                        Ok(png) => {
+                            m.push_str(&format!(
+                                "\nAttached: a close-up of the last screenshot around ({zx:.0}, {zy:.0}), at full screen resolution. Its fine grid (every {} px) is labelled in the LAST SCREENSHOT's coordinates: pixel actions still use those (read the exact position off the labels).",
+                                vision::ZOOM_GRID_STEP
+                            ));
+                            frame = Some(lf);
+                            zoom_png = Some(png);
+                            send_image = true;
+                        }
+                        Err(e) => m.push_str(&format!("\n(No close-up: {e:#})")),
+                    }
                 } else if smart || want_look {
                     match screenshot(&snap.snapshot) {
                         Ok(f) => {
@@ -1346,7 +1366,7 @@ impl<'a> Engine<'a> {
                     last_frame = Some(a.frame);
                     (a.rx, a.done)
                 }
-                None => self.brain(smart, heavy).send(message, frame.as_ref().filter(|_| send_image).map(|f| f.png.clone())),
+                None => self.brain(smart, heavy).send(message, zoom_png.or_else(|| frame.as_ref().filter(|_| send_image).map(|f| f.png.clone()))),
             };
             if smart {
                 smart_steps += 1;
@@ -1801,6 +1821,13 @@ impl<'a> Engine<'a> {
             }
         };
         let at = Instant::now();
+        if let Action::Zoom(x, y) = action {
+            log!("[end+{:>4} ms]   > zoom {x:.0} {y:.0} (close-up next step)", ms(at));
+            self.zoom_at.set(Some((x, y)));
+            *st.want_look = true;
+            st.step_log.push(format!("{line} -> close-up attached next"));
+            return;
+        }
         let id = match action.target() {
             Some(t) => match snap.snapshot.resolve(t) {
                 Ok(r) => Some(r.id),

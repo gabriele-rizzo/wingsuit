@@ -80,6 +80,8 @@ pub enum Action {
     Read(Option<Target>),
     /// Ask for a screenshot next step.
     Look,
+    /// Ask for a sharp close-up around this screenshot point next step.
+    Zoom(f32, f32),
     ClickAt(f32, f32),
     DoubleClickAt(f32, f32),
     RightClickAt(f32, f32),
@@ -154,7 +156,7 @@ pub enum ParseError {
 }
 
 const VERBS: &[&str] = &[
-    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "click_at",
+    "click", "double_click", "doubleclick", "right_click", "rightclick", "focus", "type", "set", "key", "keys", "press", "expand", "look", "zoom", "click_at",
     "double_click_at", "right_click_at", "hover", "drag", "scroll", "type_text", "escalate", "ask", "open_app", "switch_to", "learn",
     "wait", "say", "expect", "done", "read", "ignore",
 ];
@@ -223,6 +225,11 @@ fn parse_verb(verb: &str, rest: &str) -> Result<Action, ParseError> {
         "read" if rest.is_empty() || rest.eq_ignore_ascii_case("all") => Ok(Action::Read(None)),
         "read" => Ok(Action::Read(Some(target_only(rest)?))),
         "look" | "screenshot" => Ok(Action::Look),
+        "zoom" => {
+            let n = numbers(rest);
+            let [x, y] = n[..] else { return Err(ParseError::MissingArg(verb.into())) };
+            Ok(Action::Zoom(x, y))
+        }
         "escalate" => Ok(Action::Escalate),
         "ask" if !rest.is_empty() => Ok(Action::Ask(unquote(rest))),
         "ask" => Err(ParseError::MissingArg(verb.into())),
@@ -390,6 +397,7 @@ mod tests {
         assert_eq!(p("scroll 5 6 -3"), Action::Scroll(5.0, 6.0, -3));
         assert_eq!(p("type_text 7"), Action::TypeText("7".into()));
         assert_eq!(p("look"), Action::Look);
+        assert_eq!(p("zoom 412 230"), Action::Zoom(412.0, 230.0));
         assert_eq!(p("click_at(412, 230)"), Action::ClickAt(412.0, 230.0));
         assert_eq!(p("key: ctrl+z"), Action::Key(vec!["ctrl".into(), "z".into()]));
         assert_eq!(p("<invoke name=\"click_at\">660 229</invoke>"), Action::ClickAt(660.0, 229.0));

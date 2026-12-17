@@ -94,25 +94,43 @@ pub fn marks(rgb: &mut [u8], w: u32, h: u32, marks: &[([i32; 4], usize)]) {
 
 /// Paint the grid on an RGB image (`w` x `h`, row-major, 3 bytes a pixel).
 pub fn draw(rgb: &mut [u8], w: u32, h: u32, step: u32) {
-    if step == 0 || rgb.len() < (w * h * 3) as usize {
+    draw_mapped(rgb, w, h, (0.0, 0.0), 1.0, step);
+}
+
+/// A grid for a close-up: image pixel (x, y) is coordinate `origin + (x, y) /
+/// scale` of another image; lines every `step` of those coordinates, labelled
+/// with them (so a zoomed view reads in the full screenshot's coordinates).
+pub fn draw_mapped(rgb: &mut [u8], w: u32, h: u32, origin: (f32, f32), scale: f32, step: u32) {
+    if step == 0 || scale <= 0.0 || rgb.len() < (w * h * 3) as usize {
         return;
     }
-    for x in (step..w).step_by(step as usize) {
+    // Image positions of the lines, with the coordinate each one stands for.
+    let lines = |o: f32, len: u32| {
+        let first = (o / step as f32).floor() as i64 + 1;
+        (first..)
+            .map(move |k| ((k * step as i64) as f32, k))
+            .map(move |(c, _)| (((c - o) * scale).round() as i64, c as usize))
+            .take_while(move |(p, _)| *p < len as i64)
+            .filter(|(p, c)| *p > 0 && *c > 0)
+            .collect::<Vec<_>>()
+    };
+    let (xs, ys) = (lines(origin.0, w), lines(origin.1, h));
+    for &(x, _) in &xs {
         for y in 0..h {
-            blend(rgb, w, h, x, y, LINE, 0.35);
+            blend(rgb, w, h, x as u32, y, LINE, 0.35);
         }
     }
-    for y in (step..h).step_by(step as usize) {
+    for &(y, _) in &ys {
         for x in 0..w {
-            blend(rgb, w, h, x, y, LINE, 0.35);
+            blend(rgb, w, h, x, y as u32, LINE, 0.35);
         }
     }
     // Labels: "300" just right of the line at the top, just below it on the left.
-    for x in (step..w).step_by(step as usize) {
-        tag(rgb, w, h, x + 2, 2, x as usize, (LINE, [255, 255, 255], 0.85));
+    for &(x, c) in &xs {
+        tag(rgb, w, h, x as u32 + 2, 2, c, (LINE, [255, 255, 255], 0.85));
     }
-    for y in (step..h).step_by(step as usize) {
-        tag(rgb, w, h, 2, y + 2, y as usize, (LINE, [255, 255, 255], 0.85));
+    for &(y, c) in &ys {
+        tag(rgb, w, h, 2, y as u32 + 2, c, (LINE, [255, 255, 255], 0.85));
     }
 }
 
@@ -127,6 +145,18 @@ mod tests {
         assert!(px(100, 60) > 0 && px(200, 110) > 0 && px(50, 100) > 0);
         assert_eq!(px(150, 60), 0);
         assert_eq!(px(50, 50), 0);
+    }
+
+    #[test]
+    fn a_close_up_grid_is_labelled_in_the_full_images_coordinates() {
+        // A 4x close-up whose top-left is (195, 95) of the full screenshot:
+        // the line for x = 200 is 20 px in, the next (210) 60 px in.
+        let (w, h) = (100u32, 60u32);
+        let mut img = vec![0u8; (w * h * 3) as usize];
+        super::draw_mapped(&mut img, w, h, (195.0, 95.0), 4.0, 10);
+        let px = |x: u32, y: u32| img[((y * w + x) * 3) as usize];
+        assert!(px(20, 50) > 0 && px(60, 50) > 0 && px(50, 20) > 0);
+        assert_eq!(px(40, 50), 0);
     }
 
     #[test]

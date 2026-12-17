@@ -65,43 +65,7 @@ pub fn capture(rect: Rect) -> Result<Frame> {
 /// with their ids.
 pub fn capture_marked(rect: Rect, marks: &[(Rect, usize)]) -> Result<Frame> {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    if w <= 0 || h <= 0 {
-        bail!("window has no visible area");
-    }
-    let raw = unsafe {
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
-        let result = match dib {
-            Ok(dib) => {
-                let obj: HGDIOBJ = dib.into();
-                let old = SelectObject(dc, obj);
-                let ok = BitBlt(dc, 0, 0, w, h, Some(screen), rect.left, rect.top, SRCCOPY).is_ok();
-                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
-                SelectObject(dc, old);
-                let _ = DeleteObject(obj);
-                ok.then_some(px)
-            }
-            Err(_) => None,
-        };
-        let _ = DeleteDC(dc);
-        ReleaseDC(None, screen);
-        result.context("capturing the screen")?
-    };
-
+    let raw = grab(rect)?;
     // Downscale (box filter) to fit max_side(), BGRA -> RGB.
     let scale = (w.max(h) as f32 / max_side() as f32).max(1.0);
     let (ow, oh) = (((w as f32) / scale).round().max(1.0) as u32, ((h as f32) / scale).round().max(1.0) as u32);
@@ -142,16 +106,108 @@ pub fn capture_marked(rect: Rect, marks: &[(Rect, usize)]) -> Result<Frame> {
     if grid() {
         wingsuit_core::grid::draw(&mut rgb, ow, oh, GRID_STEP);
     }
+    Ok(Frame { png: encode(&rgb, ow, oh)?, width: ow, height: oh, screen: rect })
+}
+
+/// How much of the screenshot a zoom shows (screenshot pixels), and the
+/// close-up's longest side.
+const ZOOM_SPAN: f32 = 200.0;
+const ZOOM_SIDE: u32 = 800;
+
+/// A sharp close-up of `frame` around its pixel (x, y): that part of the
+/// screen at full resolution, enlarged, with a fine grid labelled in
+/// `frame`'s coordinates (pixel actions keep using those).
+pub fn zoom(frame: &Frame, x: f32, y: f32) -> Result<Vec<u8>> {
+    let (sw, sh) = ((frame.screen.right - frame.screen.left) as f32, (frame.screen.bottom - frame.screen.top) as f32);
+    let (fx, fy) = (sw / frame.width as f32, sh / frame.height as f32);
+    // The span in screenshot pixels, kept inside the screenshot.
+    let half = ZOOM_SPAN / 2.0;
+    let x0 = (x - half).clamp(0.0, (frame.width as f32 - ZOOM_SPAN).max(0.0));
+    let y0 = (y - half * 0.75).clamp(0.0, (frame.height as f32 - ZOOM_SPAN * 0.75).max(0.0));
+    let (x1, y1) = ((x0 + ZOOM_SPAN).min(frame.width as f32), (y0 + ZOOM_SPAN * 0.75).min(frame.height as f32));
+    let rect = Rect {
+        left: frame.screen.left + (x0 * fx) as i32,
+        top: frame.screen.top + (y0 * fy) as i32,
+        right: frame.screen.left + (x1 * fx) as i32,
+        bottom: frame.screen.top + (y1 * fy) as i32,
+    };
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let raw = grab(rect)?;
+    // Enlarge (nearest pixel) to about ZOOM_SIDE.
+    let k = (ZOOM_SIDE / w.max(h).max(1) as u32).max(1);
+    let (ow, oh) = (w as u32 * k, h as u32 * k);
+    let mut rgb = vec![0u8; (ow * oh * 3) as usize];
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let i = (((oy / k) as i32 * w + (ox / k) as i32) * 4) as usize;
+            let o = ((oy * ow + ox) * 3) as usize;
+            rgb[o] = raw[i + 2];
+            rgb[o + 1] = raw[i + 1];
+            rgb[o + 2] = raw[i];
+        }
+    }
+    // Close-up pixels per screenshot pixel.
+    let scale = ow as f32 / (x1 - x0);
+    wingsuit_core::grid::draw_mapped(&mut rgb, ow, oh, (x0, y0), scale, ZOOM_GRID_STEP);
+    encode(&rgb, ow, oh)
+}
+
+/// Grid spacing on a close-up, in screenshot pixels.
+pub const ZOOM_GRID_STEP: u32 = 10;
+
+fn encode(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
     let mut png = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut png, ow, oh);
+        let mut enc = png::Encoder::new(&mut png, w, h);
         enc.set_color(png::ColorType::Rgb);
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header()?;
-        writer.write_image_data(&rgb)?;
+        writer.write_image_data(rgb)?;
     }
-    Ok(Frame { png, width: ow, height: oh, screen: rect })
+    Ok(png)
+}
+
+/// The screen's pixels in `rect` (BGRA, row-major).
+fn grab(rect: Rect) -> Result<Vec<u8>> {
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        bail!("window has no visible area");
+    }
+    let raw = unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let result = match dib {
+            Ok(dib) => {
+                let obj: HGDIOBJ = dib.into();
+                let old = SelectObject(dc, obj);
+                let ok = BitBlt(dc, 0, 0, w, h, Some(screen), rect.left, rect.top, SRCCOPY).is_ok();
+                let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(obj);
+                ok.then_some(px)
+            }
+            Err(_) => None,
+        };
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        result.context("capturing the screen")?
+    };
+    Ok(raw)
 }
 
 /// Mouse wheel at a screen point: positive = scroll up, negative = down (notches).

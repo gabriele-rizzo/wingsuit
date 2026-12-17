@@ -356,7 +356,8 @@ impl Backend {
             Action::Expect(text) => return Ok(Outcome::Expect(text.clone())),
             Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
             Action::Read(t) => return Ok(Outcome::Read(t.as_ref().and(target))),
-            Action::Look => return Ok(Outcome::Look),
+            // (The engine answers zoom with a close-up itself.)
+            Action::Look | Action::Zoom(..) => return Ok(Outcome::Look),
             Action::Escalate => return Ok(Outcome::Escalate),
             Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
             Action::OpenApp(n) => return Ok(Outcome::OpenApp(n.clone())),

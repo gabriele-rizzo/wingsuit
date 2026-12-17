@@ -44,6 +44,14 @@ pub fn grid() -> bool {
     false
 }
 
+/// Grid spacing on a close-up, in screenshot pixels (see the Windows backend).
+pub const ZOOM_GRID_STEP: u32 = 10;
+
+/// Close-ups (`zoom`) aren't available on macOS yet.
+pub fn zoom(_frame: &Frame, _x: f32, _y: f32) -> Result<Vec<u8>> {
+    anyhow::bail!("zoom isn't available on macOS yet")
+}
+
 /// Element marks aren't painted on macOS yet: a plain [`capture`].
 pub fn capture_marked(rect: Rect, _marks: &[(Rect, usize)]) -> Result<Frame> {
     capture(rect)
