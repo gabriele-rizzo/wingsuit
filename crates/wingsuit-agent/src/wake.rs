@@ -15,19 +15,6 @@ fn norm(w: &str) -> String {
     w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[b.len()]
-}
-
 /// If `text` starts with the wake phrase, the rest of it (original casing,
 /// leading punctuation removed; empty if the user only said the phrase).
 pub fn strip_wake(text: &str) -> Option<String> {
@@ -57,7 +44,7 @@ fn wake_at(words: &[&str], i: usize) -> Option<usize> {
         let joined: String = words[j..j + take].iter().map(|w| norm(w)).collect();
         // Without a greeting, require the word to start like "wingsuit" (avoid
         // matching ordinary words mid-sentence).
-        if joined.len() >= 6 && edit_distance(&joined, WAKE) <= 2 && (greeted || joined.starts_with("win")) {
+        if joined.len() >= 6 && wingsuit_core::fuzzy::edits_within(&joined, WAKE, 2).is_some() && (greeted || joined.starts_with("win")) {
             // A bare mid-sentence match only counts at the start or after a greeting.
             if !greeted && i > 0 {
                 return None;

@@ -24,6 +24,12 @@ pub fn pick_window(backend: &Backend, target: &Target) -> Result<crate::platform
     }
 }
 
+/// The window to read for `window`'s app: its foreground window if that's the
+/// same app (a dialog or new window it opened), else `window` itself.
+pub fn front_of_app(backend: &Backend, window: &crate::platform::Window) -> crate::platform::Window {
+    backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone())
+}
+
 pub fn norm(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
@@ -57,7 +63,7 @@ pub fn on_screen(text: &str, backend: &Backend, window: &crate::platform::Window
     if needle.is_empty() {
         return true;
     }
-    let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+    let target = front_of_app(backend, window);
     let Ok(s) = backend.snapshot(&target) else { return true };
     if norm(&s.snapshot.window_title).contains(&needle) || proof_in(&s.snapshot.root, &needle) {
         return true;
@@ -108,7 +114,7 @@ pub fn verify(
         }
         let now = Instant::now();
         if !already && (now >= next_snapshot || watcher.is_none() || now >= deadline) {
-            let target = backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+            let target = front_of_app(backend, window);
             if let Ok(s) = backend.snapshot(&target)
                 && proof_in(&s.snapshot.root, &needle)
             {

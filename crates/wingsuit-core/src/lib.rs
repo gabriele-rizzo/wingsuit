@@ -7,8 +7,10 @@
 
 pub mod grid;
 pub mod action;
+pub mod fuzzy;
 pub mod reflex;
 pub mod safety;
+pub mod stop;
 pub mod ui;
 
 pub use action::{Action, Outcome, ParseError, Target, parse_line};

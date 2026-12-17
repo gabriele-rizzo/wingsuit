@@ -144,6 +144,28 @@ pub enum Outcome {
     Done(String),
 }
 
+impl Outcome {
+    /// The outcome of an action that only talks to the engine (say, done,
+    /// look, read...), the same on every platform. `target` is the element id
+    /// resolved from the action's target. `None`: the backend has to act.
+    /// Zoom answers Look (the engine takes the close-up itself).
+    pub fn of_meta(action: &Action, target: Option<usize>) -> Option<Result<Outcome, &'static str>> {
+        Some(Ok(match action {
+            Action::Say(t) => Outcome::Say(t.clone()),
+            Action::Expect(t) => Outcome::Expect(t.clone()),
+            Action::Expand(_) => return Some(target.map(Outcome::Expand).ok_or("expand needs a target")),
+            Action::Read(t) => Outcome::Read(t.as_ref().and(target)),
+            Action::Look | Action::Zoom(..) => Outcome::Look,
+            Action::Escalate => Outcome::Escalate,
+            Action::Ask(q) => Outcome::Ask(q.clone()),
+            Action::OpenApp(n) => Outcome::OpenApp(n.clone()),
+            Action::SwitchTo(q) => Outcome::SwitchTo(q.clone()),
+            Action::Learn(t) => Outcome::Learn(t.clone()),
+            Action::Done(t) => Outcome::Done(t.clone()),
+            _ => return None,
+        }))
+    }
+}
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ParseError {
     /// Not an action at all: the model wrote prose. Callers should ignore it.
@@ -338,6 +360,19 @@ fn unquote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn meta_outcomes() {
+        let a = |l: &str| parse_line(l).unwrap().unwrap();
+        assert!(matches!(Outcome::of_meta(&a("say hi"), None), Some(Ok(Outcome::Say(t))) if t == "hi"));
+        assert!(matches!(Outcome::of_meta(&a("zoom 10 20"), None), Some(Ok(Outcome::Look))));
+        assert!(matches!(Outcome::of_meta(&a("expand \"Menu\"#3"), Some(3)), Some(Ok(Outcome::Expand(3)))));
+        assert_eq!(Outcome::of_meta(&a("expand \"Menu\"#3"), None).unwrap().unwrap_err(), "expand needs a target");
+        assert!(matches!(Outcome::of_meta(&a("read"), Some(4)), Some(Ok(Outcome::Read(None)))));
+        assert!(matches!(Outcome::of_meta(&a("read \"Body\"#4"), Some(4)), Some(Ok(Outcome::Read(Some(4))))));
+        assert!(Outcome::of_meta(&a("click \"OK\"#1"), Some(1)).is_none());
+        assert!(Outcome::of_meta(&a("wait 100"), None).is_none());
+    }
+
     #[test]
     fn ignore_is_a_done_that_says_not_for_me() {
         assert_eq!(parse_line("ignore"), Some(Ok(Action::Done(IGNORED.into()))));
