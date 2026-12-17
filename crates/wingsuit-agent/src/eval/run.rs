@@ -103,7 +103,7 @@ pub async fn run(opts: &EvalOptions, agent: &AgentConfig) -> Result<Option<PathB
     });
 
     // Voice: speech-to-text on recordings (synthesized with Windows' own voice when missing).
-    let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300, agent.language.as_deref())?) } else { None };
+    let mut pipeline = if opts.voice { Some(audio::pipeline(Mode::PushToTalk, 400, 300, agent.speech_languages().as_deref())?) } else { None };
     let audio_dir = opts.out_dir.parent().unwrap_or(Path::new(".")).join("audio");
     // The evals folder, for local test pages ({evals_url} in setup lines).
     let evals_dir = match &opts.tasks_file {
