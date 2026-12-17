@@ -48,9 +48,10 @@ pub fn window_shown(cx: &mut gpui_kit::App) {
 /// Cmd+Q quits like the menu-bar item's "Quit Wingsuit": an accessory app
 /// has no menu of its own, so nothing else handles the key. The app menu
 /// (shown while the window is open) carries the same item.
-pub fn bind_quit(cx: &mut gpui_kit::App, quit: impl gpui_kit::Action + Clone) {
-    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", quit.clone(), None)]);
-    cx.set_menus([gpui_kit::Menu::new("Wingsuit").items([gpui_kit::MenuItem::action("Quit Wingsuit", quit)])]);
+/// Cmd+W closes the window (Wingsuit keeps running in the menu bar).
+pub fn bind_keys(cx: &mut gpui_kit::App, quit: impl gpui_kit::Action + Clone, close: impl gpui_kit::Action + Clone) {
+    cx.bind_keys([gpui_kit::KeyBinding::new("cmd-q", quit.clone(), None), gpui_kit::KeyBinding::new("cmd-w", close.clone(), None)]);
+    cx.set_menus([gpui_kit::Menu::new("Wingsuit").items([gpui_kit::MenuItem::action("Close Window", close), gpui_kit::MenuItem::action("Quit Wingsuit", quit)])]);
 }
 
 /// The window was closed: back to just the menu-bar item.

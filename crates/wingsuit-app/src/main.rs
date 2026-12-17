@@ -82,8 +82,18 @@ impl Global for Shared {}
 
 actions!(wingsuit, [
     /// Quit Wingsuit (macOS: Cmd+Q and the app menu), like the tray's Quit.
-    Quit
+    Quit,
+    /// Close the window (Cmd+W / Ctrl+W), like its close button: Wingsuit
+    /// keeps running in the tray.
+    CloseWindow
 ]);
+
+/// Close the main window, if it's open.
+fn close_window(cx: &mut App) {
+    if let Some(w) = cx.global::<Shared>().window {
+        let _ = w.update(cx, |_, window, _| window.remove_window());
+    }
+}
 
 /// Stop listening, then end the app: the tray's "Quit Wingsuit" and Cmd+Q.
 fn quit_app(cx: &mut App) {
@@ -129,7 +139,8 @@ fn main() {
         Theme::change(ThemeMode::Dark, None, cx);
         // macOS: Cmd+Q (and the app menu's Quit) while the window is in front.
         cx.on_action(|_: &Quit, cx| quit_app(cx));
-        platform::bind_quit(cx, Quit);
+        cx.on_action(|_: &CloseWindow, cx| close_window(cx));
+        platform::bind_keys(cx, Quit, CloseWindow);
         let settings = AppSettings::load();
         let preview = preview_arg();
         if preview.is_some() {
