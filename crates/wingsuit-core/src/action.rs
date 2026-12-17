@@ -32,7 +32,9 @@
 //! expect Display is 56     text that will appear when the task worked; checked
 //!                          locally from live UI events instead of another model call
 //! done Saved.              task finished
-//! ignore                   the speech wasn't for Wingsuit (background audio)
+//! ignore                   the speech wasn't for Wingsuit (background audio); offered
+//!                          only in the note on speech heard without the wake phrase,
+//!                          and refused by the engine for anything said to Wingsuit
 //! ```
 
 /// Which element an action refers to, as written by the model.

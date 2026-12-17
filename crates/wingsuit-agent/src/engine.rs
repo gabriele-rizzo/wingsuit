@@ -190,6 +190,60 @@ fn unaddressed_note(last: Option<&str>) -> String {
     )
 }
 
+/// The user's answers to this command's questions, for the first message of a
+/// brain taking over: the escalated brain was told only the original words
+/// ("Ari Demento", answered "open Rudimental", was ignored as not meant for
+/// it; "without using any hints" was lost and the hint clicks repeated).
+fn answers_note(answers: &[(String, String)]) -> String {
+    answers
+        .iter()
+        .map(|(q, a)| format!("You asked: \"{q}\" The user answered: \"{a}\" (part of the instruction: where it changes or limits it, the answer wins)\n"))
+        .collect()
+}
+
+/// Why `ignore` was refused, for the model.
+const IGNORE_REFUSED: &str = "the user said this to you directly (wake phrase, push-to-talk or an answer to your question), so it is meant for you. Carry it out; if you can't, say why or ask what they meant, then done.";
+
+/// What the model hears after open_app found no such app: names are often
+/// misheard ("Ari Demento" was "apri Rendimento", a page in the sidebar), so
+/// a close match on screen comes first, then asking, never a silent end.
+fn open_failed_note(name: &str, snap: &Snapshot) -> String {
+    match wingsuit_core::reflex::closest_named(name, snap) {
+        Some(n) => format!(
+            "(No app is called \"{name}\". On screen there is {} \"{}\"#{}: if that's what the user meant, click it; otherwise ask which app or page they meant, or say you can't find it, then done.)",
+            n.role, n.name, n.id
+        ),
+        None => format!("(No app is called \"{name}\". Don't guess other names: ask the user what they meant (it may be misheard), or say you can't find an app called \"{name}\", then done.)"),
+    }
+}
+
+/// The instruction with the user's answers, for matching notes from memory.
+fn with_answers(text: &str, answers: &[(String, String)]) -> String {
+    answers.iter().fold(text.to_string(), |s, (_, a)| format!("{s} {a}"))
+}
+
+/// The instruction needs reasoning (a puzzle): the vision brain hands such
+/// tasks over at once ("Solve the first number" on sudoku.com: ~1.5 s lost
+/// on its turn, again after the user's answer), so the smart one starts.
+fn needs_reasoning(text: &str) -> bool {
+    const CUES: &[&str] = &["solve", "solves", "solving", "puzzle", "puzzles", "riddle", "risolvi", "risolvere", "enigma"];
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
+}
+
+/// Whether the reflex layer may handle `text`: anything but "open X" where
+/// an app is called X (that's launched; Chrome's menu button is "Chrome").
+fn reflex_before_launch(text: &str, app_exists: impl Fn(&str) -> bool) -> bool {
+    win::app_launch_target(text).is_none_or(|name| !app_exists(&name))
+}
+
+/// A done summary that reports failure ("Could not open Search Console"):
+/// what led there is no recipe.
+fn reports_failure(summary: &str) -> bool {
+    const CUES: &[&str] = &["could not", "couldn't", "couldn’t", "can't", "can’t", "cannot", "unable to", "failed", "not possible", "no app called", "not found", "non riesco", "impossibile"];
+    let s = summary.to_lowercase();
+    CUES.iter().any(|c| s.contains(c))
+}
+
 /// Turns multi-line tool-call XML into one action line:
 /// `<invoke name="wait">` / `<parameter name="ms">2000</parameter>` / `</invoke>`
 /// -> `wait 2000`. Other lines pass through.
@@ -525,8 +579,13 @@ pub(crate) struct Engine<'a> {
     /// Recent commands and how they ended, recapped for the smart brain (its
     /// session starts fresh for every command).
     recent: VecDeque<String>,
-    /// The command being run was heard without the wake phrase (see Voice::Final).
+    /// The command being run was heard without the wake phrase (see Voice::Final),
+    /// and the user hasn't answered a question of ours since: only then may the
+    /// model reply `ignore`.
     pub(crate) heard_unaddressed: bool,
+    /// The user's answers to this command's questions, (question, answer):
+    /// part of the instruction for every brain that takes over.
+    answers: Vec<(String, String)>,
     /// Where (screen px) the last action in this conversation landed: what
     /// "it" / "above it" / "there" refer to in the next instruction.
     last_point: std::cell::Cell<Option<(i32, i32)>>,
@@ -600,7 +659,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None, answer_hint: "type it".into() })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, answers: Vec::new(), last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None, answer_hint: "type it".into() })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -765,6 +824,7 @@ impl<'a> Engine<'a> {
             m.push_str("(Your previous Instruction was an unfinished live transcript: it was NOT carried out. Ignore it; this is the real one.)\n");
         }
         m.push_str(&format!("Instruction: {text}\n"));
+        m.push_str(&answers_note(&self.answers));
         if self.heard_unaddressed {
             m.push_str(&unaddressed_note(self.recent.back().map(String::as_str)));
         }
@@ -776,7 +836,7 @@ impl<'a> Engine<'a> {
             .cloned()
             .collect();
         if self.agent.memory
-            && let Some(recall) = self.memory.recall(app, text)
+            && let Some(recall) = self.memory.recall(app, &with_answers(text, &self.answers))
         {
             m.push_str(&recall);
             m.push('\n');
@@ -1126,6 +1186,7 @@ impl<'a> Engine<'a> {
             ..Default::default()
         };
         crate::platform::stop::reset();
+        self.answers.clear();
         emit(AgentEvent::Working(text.to_string()));
         let phase = Instant::now();
         let mut window = win::pick_window(&self.backend, &self.target)?;
@@ -1181,10 +1242,12 @@ impl<'a> Engine<'a> {
             return Ok(report("launch", Some(Instant::now()), true, "done", Usage::default(), vec![format!("switch_to {name}")]));
         }
 
-        // 1. Reflex layer.
+        // 1. Reflex layer. "Open X" is for launching an app, unless no app is
+        // called X: then it's something on screen ("apri Rendimento", a page
+        // in Search Console's sidebar, went to open_app with a guessed name).
         if !self.agent.no_reflex
             && reflex_ok
-            && win::app_launch_target(text).is_none()
+            && reflex_before_launch(text, |name| crate::platform::apps::find(name).is_some())
             && let Some(plan) = wingsuit_core::reflex::plan(text, &snap.snapshot)
         {
             log!("[end+{:>4} ms] reflex: {} (no model)", ms(Instant::now()), plan.summary);
@@ -1256,7 +1319,15 @@ impl<'a> Engine<'a> {
         }
         // With screenshots: the vision brain first, the smart one when it's
         // stuck, asks for it, or there is no vision brain.
-        let mut heavy = self.vision.is_none();
+        let mut heavy = self.vision.is_none() || needs_reasoning(text);
+        if heavy && self.vision.is_some() && smart {
+            log!("[end+{:>4} ms]   it needs reasoning: the smart brain starts (not the vision one)", ms(Instant::now()));
+        }
+        // An app that wasn't there gets one more turn of the same brain: it
+        // should tell the user (or ask), not hand over to a costlier one.
+        let mut open_failed = false;
+        // Same for a refused ignore: the brain that heard it says what it can't do.
+        let mut ignore_refused = false;
         let (mut vision_steps, mut heavy_steps) = (0usize, 0usize);
         let mut vision_stalled = false;
         // Where the last step's pixel actions hit (only when that step had no
@@ -1530,7 +1601,7 @@ impl<'a> Engine<'a> {
             } else {
                 fast_steps += 1;
             }
-            if !smart && fast_steps == 1 && sounds_visual(text) {
+            if !smart && !heavy && fast_steps == 1 && sounds_visual(text) {
                 self.start_vision_ahead(text, &snap.snapshot, &open_windows, &app, read_all, t0).await;
             }
             let (mut rx, done_rx, mut prefetched) = match race {
@@ -1734,6 +1805,10 @@ impl<'a> Engine<'a> {
             nothing_done = !step_log.iter().any(|l| l.ends_with("-> ok"));
             // The vision brain did nothing useful this step (no action, no look).
             vision_stalled = smart && !heavy && nothing_done && !want_look && !done;
+            if step_log.iter().any(|l| l.starts_with("ignore -> FAILED")) && !std::mem::replace(&mut ignore_refused, true) {
+                fast_progress = true;
+                vision_stalled = false;
+            }
             if rambled {
                 step_log.push("Your last reply was cut off: long prose or repeated invalid lines. Reply ONLY with valid action lines; think silently.".into());
                 if smart {
@@ -1825,7 +1900,13 @@ impl<'a> Engine<'a> {
                     }
                     Err(e) => {
                         log!("[end+{:>4} ms]   x {name}: {e:#}", ms(Instant::now()));
-                        step_log.push(format!("{name} -> FAILED: {e:#}"));
+                        let verb = if open { "open_app" } else { "switch_to" };
+                        step_log.push(format!("{verb} {name} -> FAILED: {e:#}"));
+                        if open && !std::mem::replace(&mut open_failed, true) {
+                            step_log.push(open_failed_note(&name, &snap.snapshot));
+                            fast_progress = true;
+                            vision_stalled = false;
+                        }
                     }
                 }
             }
@@ -1846,7 +1927,11 @@ impl<'a> Engine<'a> {
                 match answer {
                     Some(a) => {
                         log!("[end+{:>4} ms]   you answered: {a}", ms(Instant::now()));
-                        step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\""));
+                        step_log.push(format!("You asked: \"{q}\". The user answered: \"{a}\" (part of the instruction now: keep to any limit it sets)"));
+                        // Answering is talking to us: the speech was meant for
+                        // Wingsuit whatever the first words were.
+                        self.heard_unaddressed = false;
+                        self.answers.push((q, a));
                         // Asking was this step's progress: the same brain goes
                         // on with the answer (it escalated every time before,
                         // costing the smart brain's ~1.5 s start).
@@ -1962,12 +2047,22 @@ impl<'a> Engine<'a> {
         if stopped {
             log!("[end+{:>4} ms]   stopped by you (Esc or mouse)", ms(Instant::now()));
         }
-        // Remember what worked when it took figuring out (several steps or vision).
-        if self.agent.memory && finished && !self.agent.dry_run && (smart_steps > 0 || fast_steps + smart_steps >= 2) {
-            self.memory.record_recipe(&app, text, &history);
+        // Remember what worked when it took figuring out (several steps or
+        // vision). Not when nothing was done for the user (ignored, failed), nor
+        // after a question: the words alone don't say what was done (the
+        // answer may have changed or limited it).
+        let ignored_or_failed = summary.as_deref().is_some_and(|s| s.contains(wingsuit_core::action::IGNORED) || reports_failure(s));
+        if self.agent.memory
+            && finished
+            && !self.agent.dry_run
+            && (smart_steps > 0 || fast_steps + smart_steps >= 2)
+            && !ignored_or_failed
+            && self.answers.is_empty()
+            && self.memory.record_recipe(&app, text, &history)
+        {
             log!("[end+{:>4} ms]   remembered how to do this in {app}", ms(Instant::now()));
         }
-        if self.agent.memory && finished && !self.agent.dry_run && (fast_escalated || (fast_steps > 0 && pixels)) && !self.memory.needs_vision(&app) {
+        if self.agent.memory && finished && !ignored_or_failed && !self.agent.dry_run && (fast_escalated || (fast_steps > 0 && pixels)) && !self.memory.needs_vision(&app) {
             self.memory.mark_vision(&app);
             log!("[end+{:>4} ms]   remembered: {app} needs vision (next time the smart brain starts)", ms(Instant::now()));
         }
@@ -1978,7 +2073,8 @@ impl<'a> Engine<'a> {
             (None, false, false) => "not finished".into(),
         };
         if !outcome.contains(wingsuit_core::action::IGNORED) {
-            self.recent.push_back(format!("\"{text}\" -> {}", win::short(&outcome, 200)));
+            let asked: String = self.answers.iter().map(|(_, a)| format!(" (answered: \"{a}\")")).collect();
+            self.recent.push_back(format!("\"{text}\"{asked} -> {}", win::short(&outcome, 200)));
         }
         if self.recent.len() > 4 {
             self.recent.pop_front();
@@ -2173,6 +2269,12 @@ impl<'a> Engine<'a> {
             Ok(Outcome::Say(t)) => {
                 log!("wingsuit: {t}");
                 emit(AgentEvent::Say(t));
+            }
+            // Said to Wingsuit (wake phrase, push-to-talk, an answer): never
+            // "not meant for me", whatever an earlier note in the session said.
+            Ok(Outcome::Done(t)) if t == wingsuit_core::action::IGNORED && !self.heard_unaddressed => {
+                log!("[end+{:>4} ms]   x ignore (refused: the user said this to Wingsuit)", ms(at));
+                st.step_log.push(format!("ignore -> FAILED: {IGNORE_REFUSED}"));
             }
             Ok(Outcome::Done(t)) => {
                 *st.done = true;
@@ -2708,7 +2810,66 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unaddressed_note, unfinished};
+    use super::{
+        HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, answers_note, is_stop, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        reports_failure, same_words, unaddressed_note, unfinished, with_answers,
+    };
+    use wingsuit_core::{Snapshot, UiNode};
+
+    #[test]
+    fn ignore_is_offered_only_for_speech_heard_without_the_wake_phrase() {
+        // Not in the system prompts (a session keeps them for every
+        // instruction, addressed or not)...
+        for p in [crate::prompt::SYSTEM, crate::prompt::SMART, crate::prompt::VISION_FIRST] {
+            assert!(!p.contains("ignore"));
+        }
+        // ...only in the note that comes with such speech.
+        assert!(unaddressed_note(None).contains("Reply only ignore if"));
+        assert!(super::IGNORE_REFUSED.contains("meant for you"));
+    }
+
+    #[test]
+    fn answers_become_part_of_the_instruction() {
+        let a = vec![("Use another hint, or something else?".to_string(), "Solve the first number without using any hints".to_string())];
+        let n = answers_note(&a);
+        assert!(n.contains("The user answered: \"Solve the first number without using any hints\""));
+        assert!(n.contains("the answer wins"));
+        assert_eq!(answers_note(&[]), "");
+        assert_eq!(with_answers("Ari Demento", &[("What?".into(), "open Rudimental".into())]), "Ari Demento open Rudimental");
+    }
+
+    #[test]
+    fn puzzles_start_with_the_smart_brain() {
+        assert!(needs_reasoning("Solve the first number"));
+        assert!(needs_reasoning("risolvi il puzzle"));
+        assert!(!needs_reasoning("Make a new game"));
+        assert!(!needs_reasoning("click the solver tab"));
+    }
+
+    #[test]
+    fn failed_tasks_are_no_recipes() {
+        assert!(reports_failure("done: Could not open Search Console; the tab is still on \"Introduzione\"."));
+        assert!(reports_failure("done: I can't find an app called Rudimental"));
+        assert!(!reports_failure("done: Started a new Extreme game"));
+    }
+
+    #[test]
+    fn open_x_is_a_click_when_no_app_is_called_x() {
+        let apps = |n: &str| ["google chrome", "chrome", "safari"].contains(&n);
+        assert!(reflex_before_launch("apri Rendimento", apps));
+        assert!(reflex_before_launch("open performance", apps));
+        assert!(!reflex_before_launch("open Chrome", apps));
+        assert!(reflex_before_launch("click save", apps));
+    }
+
+    #[test]
+    fn a_missing_app_points_at_a_close_match_on_screen() {
+        let link = UiNode { id: 7, role: "Link".into(), name: "Rendimento".into(), enabled: true, actionable: true, ..Default::default() };
+        let snap = Snapshot { window_title: "Search Console".into(), root: UiNode { id: 0, role: "Window".into(), children: vec![link], ..Default::default() }, node_count: 2 };
+        assert!(open_failed_note("Rendimenti", &snap).contains("Link \"Rendimento\"#7"));
+        let n = open_failed_note("Spotify", &snap);
+        assert!(n.contains("ask the user") && n.contains("can't find an app called \"Spotify\""));
+    }
 
     #[test]
     fn a_done_summary_quotes_what_should_be_on_screen() {
