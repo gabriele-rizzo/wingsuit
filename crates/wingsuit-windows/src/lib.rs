@@ -114,6 +114,34 @@ impl Backend {
         }
     }
 
+    /// The app a snapshot's window belongs to (as [`Backend::process_name`]).
+    pub fn app_name(&self, snap: &WindowSnapshot) -> String {
+        self.process_name(&snap.window)
+    }
+
+    /// Names of the selected rows in the window's lists, trees and grids (the
+    /// processes picked in Task Manager). Read on demand: only for an action
+    /// that would end them.
+    pub fn selected_items(&self, snap: &WindowSnapshot) -> Vec<String> {
+        fn walk(n: &wingsuit_core::UiNode, snap: &WindowSnapshot, out: &mut Vec<String>) {
+            if let Some(el) = snap.elements.get(&n.id) {
+                if matches!(n.role.as_str(), "List" | "Tree" | "DataGrid" | "Table") {
+                    if let Ok(p) = el.get_pattern::<uiautomation::patterns::UISelectionPattern>() {
+                        out.extend(p.get_selection().unwrap_or_default().iter().filter_map(|e| e.get_name().ok()));
+                    }
+                } else if matches!(n.role.as_str(), "ListItem" | "TreeItem" | "DataItem")
+                    && el.get_pattern::<UISelectionItemPattern>().and_then(|p| p.is_selected()).unwrap_or(false)
+                {
+                    out.push(n.name.clone());
+                }
+            }
+            n.children.iter().for_each(|c| walk(c, snap, out));
+        }
+        let mut out = Vec::new();
+        walk(&snap.snapshot.root, snap, &mut out);
+        out
+    }
+
     /// The text value of an element in a snapshot (e.g. a browser's address bar).
     pub fn element_value(&self, snap: &WindowSnapshot, id: usize) -> Option<String> {
         let el = snap.elements.get(&id)?;
