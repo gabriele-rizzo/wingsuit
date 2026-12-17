@@ -75,6 +75,16 @@ pub fn plan(utterance: &str, snap: &Snapshot) -> Option<Plan> {
     None
 }
 
+/// "close the tab", "close this tab", "chiudi la scheda" (no tab named).
+fn closes_tab(words: &[String]) -> bool {
+    let [verb, rest @ ..] = words else { return false };
+    if !matches!(verb.as_str(), "close" | "chiudi") {
+        return false;
+    }
+    let rest: Vec<&str> = rest.iter().map(String::as_str).filter(|w| !ARTICLES.contains(w) && !matches!(*w, "this" | "that" | "current" | "questa" | "quella" | "corrente" | "attuale")).collect();
+    matches!(rest.as_slice(), ["tab"] | ["scheda"])
+}
+
 fn plan_parts(parts: &[String], cx: &Ctx) -> Option<Plan> {
     if parts.is_empty() || parts.len() > 8 {
         return None;
@@ -102,6 +112,12 @@ enum Verb {
 fn plan_one(text: &str, cx: &Ctx, inherited: Verb) -> Option<(Verb, Action, String)> {
     let words = strip_fillers(text);
     if words.is_empty() {
+        return None;
+    }
+    // "close the tab": the tab's own close button only shows on hover, so the
+    // only "Close" on screen is the window's, which closes every tab
+    // (Safari). Leave it to the model (cmd+w / ctrl+w).
+    if closes_tab(&words) {
         return None;
     }
     let phrase = words.join(" ");
@@ -2184,6 +2200,12 @@ mod tests {
         none(&dialog(), "click unlock"); // "Unblock" is a different word
         let only_clone = window("x", vec![at(el(1, "Button", "Clone"), 0, 0, 50, 20)]);
         none(&only_clone, "close");
+        // Safari: the only "Close" is the window's; it would close every tab.
+        let browser = window("x", vec![at(el(1, "Button", "Close"), 0, 0, 20, 20), at(el(2, "TabItem", "Example"), 30, 0, 200, 20)]);
+        for s in ["close the tab", "close this tab", "can you close the tab", "chiudi la scheda", "chiudi questa scheda"] {
+            none(&browser, s);
+        }
+        assert_eq!(run(&browser, "close"), ["click#1"]);
     }
 
     #[test]
