@@ -25,6 +25,17 @@ pub fn max_side() -> u32 {
     static SIDE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SIDE.get_or_init(|| std::env::var("WINGSUIT_VISION_MAX_SIDE").ok().and_then(|v| v.trim().parse().ok()).map(|v: u32| v.clamp(256, 4096)).unwrap_or(MAX_SIDE))
 }
+/// Grid spacing in screenshot pixels, when [`grid`] is on.
+pub const GRID_STEP: u32 = 100;
+
+/// Paint a labelled coordinate grid on screenshots (off: `WINGSUIT_VISION_GRID=0`).
+/// Vision evals, first clicks that missed: blue square 4/4 without it, 1/2
+/// with it; 12/12 tasks passed with it.
+pub fn grid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINGSUIT_VISION_GRID").is_none_or(|v| v != "0"))
+}
+
 /// A screenshot plus how its pixels map to the screen.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -110,6 +121,9 @@ pub fn capture(rect: Rect) -> Result<Frame> {
             rgb[o + 1] = (g / n) as u8;
             rgb[o + 2] = (b / n) as u8;
         }
+    }
+    if grid() {
+        wingsuit_core::grid::draw(&mut rgb, ow, oh, GRID_STEP);
     }
     let mut png = Vec::new();
     {

@@ -235,6 +235,15 @@ fn sounds_visual(text: &str) -> bool {
     text.split(|c: char| !c.is_alphanumeric()).any(|w| CUES.contains(&w.to_lowercase().as_str()))
 }
 
+/// What the screenshot grid is, when it's on.
+fn grid_note() -> String {
+    if vision::grid() {
+        format!(" A faint magenta grid is drawn every {} px, labelled with its x (top edge) and y (left edge) coordinate: read positions off it.", vision::GRID_STEP)
+    } else {
+        String::new()
+    }
+}
+
 /// Speech heard without the wake phrase longer than this is narration (a
 /// video, the TV), not an instruction: dropped without asking the model.
 const UNADDRESSED_MAX_WORDS: usize = 30;
@@ -255,6 +264,13 @@ const SMART_THINKING_CAP: u64 = 1500;
 /// The vision brain (fast model with screenshots) thinks a little more than
 /// the fast one: it reads an image.
 const VISION_THINKING_CAP: u64 = 400;
+
+/// The backup session shuts down after this long without speech or commands
+/// (`WINGSUIT_BACKUP_IDLE_MIN` changes it) and starts again when someone talks.
+fn backup_idle_after() -> Duration {
+    let min = std::env::var("WINGSUIT_BACKUP_IDLE_MIN").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(10.0);
+    Duration::from_secs_f64(min.max(0.5) * 60.0)
+}
 
 /// No first token from the fast brain after this long (usually ~1 s; seen:
 /// 9-10 s on a slow request): ask the backup session too.
@@ -412,6 +428,13 @@ pub(crate) struct Engine<'a> {
     backup: Option<Brain>,
     /// The vision brain's look-ahead for this command, if started.
     vision_ahead: Option<VisionAhead>,
+    /// How to start the backup again after an idle shut-off (model, system
+    /// prompt, effort); `None` = no backup.
+    backup_spec: Option<(String, String, Option<String>)>,
+    /// A backup session starting in the background.
+    backup_starting: Option<tokio::task::JoinHandle<Result<Brain>>>,
+    /// Last time someone spoke or a command ran (the backup idles off).
+    last_activity: Instant,
     /// The losing turn of a raced step, to count its tokens.
     backup_loser: Option<oneshot::Receiver<Result<TurnResult>>>,
     /// Someone can answer confirmations and questions (false in the eval:
@@ -428,11 +451,10 @@ impl<'a> Engine<'a> {
         let fast_model = agent.model.clone().unwrap_or_else(|| "haiku".into());
         let fast_system = format!("{}{}{SESSION_RULES}", prompt::SYSTEM, prompt::PLATFORM);
         let fast = Brain::start("fast", fast_model.clone(), fast_system.clone(), Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP);
+        let backup_spec = std::env::var_os("WINGSUIT_NO_BACKUP").is_none().then(|| (fast_model.clone(), fast_system.clone(), Some(agent.effort.clone())));
         let backup = async {
-            if std::env::var_os("WINGSUIT_NO_BACKUP").is_some() {
-                return None;
-            }
-            Brain::start("fast", fast_model, fast_system, Some(agent.effort.clone()), 12_000, FAST_THINKING_CAP).await.ok()
+            let (m, s, e) = backup_spec.clone()?;
+            Brain::start("fast", m, s, e, 12_000, FAST_THINKING_CAP).await.ok()
         };
         let (fast, backup) = tokio::join!(fast, backup);
         let fast = fast?;
@@ -452,7 +474,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_loser: None, vision_ahead: None, interactive })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, last_point: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -663,7 +685,7 @@ impl<'a> Engine<'a> {
         v.fields = (Vec::new(), read_all);
         v.screen = Some(snap.clone());
         m.push_str(&format!("Current snapshot:\n{}", snap.render(opts)));
-        m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
+        m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.{}", f.width, f.height, grid_note()));
         if let Some(a) = anchor {
             m.push_str(&a);
         }
@@ -683,6 +705,36 @@ impl<'a> Engine<'a> {
             v.record(&r.usage);
         }
         v.maybe_rotate(true).await;
+    }
+
+    /// Someone is talking or a command is starting: bring the backup session
+    /// back if it idled off (it starts in the background, ~1-2 s).
+    pub(crate) async fn backup_wake(&mut self) {
+        let idle = self.last_activity.elapsed();
+        self.last_activity = Instant::now();
+        // (Finished, so awaiting it doesn't wait.)
+        if let Some(h) = self.backup_starting.take_if(|h| h.is_finished()) {
+            match h.await {
+                Ok(Ok(b)) => self.backup = Some(b),
+                Ok(Err(e)) => log!("(backup session didn't start: {e:#})"),
+                Err(e) => log!("(backup session didn't start: {e})"),
+            }
+        }
+        if self.backup.is_none()
+            && self.backup_starting.is_none()
+            && let Some((m, s, e)) = self.backup_spec.clone()
+        {
+            log!("(backup session: starting again after {} min idle)", idle.as_secs() / 60);
+            self.backup_starting = Some(tokio::spawn(Brain::start("fast", m, s, e, 12_000, FAST_THINKING_CAP)));
+        }
+    }
+
+    /// Shut the backup session down after a long quiet spell.
+    pub(crate) fn backup_idle(&mut self) {
+        if self.backup.is_some() && self.last_activity.elapsed() > backup_idle_after() {
+            self.backup = None;
+            log!("(backup session off: idle for {} min)", self.last_activity.elapsed().as_secs() / 60);
+        }
     }
 
     /// Count the tokens of a raced step's losing turn once it has stopped.
@@ -854,7 +906,9 @@ impl<'a> Engine<'a> {
     /// Carry out one instruction. `voice` lets the user interrupt by talking.
     pub(crate) async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<CommandReport> {
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.backup_wake().await;
         let r = self.command_inner(text, t0, voice).await;
+        self.last_activity = Instant::now();
         // Planned ahead but not used (a reflex did it, or it didn't match).
         self.drop_speculation().await;
         self.drop_vision_ahead().await;
@@ -1204,7 +1258,7 @@ impl<'a> Engine<'a> {
                                 }
                             }
                             last_points.clear();
-                            m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.", f.width, f.height));
+                            m.push_str(&format!("\nScreenshot attached: {}x{} px of the window. Pixel actions use these coordinates.{}", f.width, f.height, grid_note()));
                             // A fresh session doesn't know where "it" is: say where
                             // the last action landed, in this screenshot's pixels.
                             if first_for_brain && let Some(note) = self.anchor_note(&f) {
@@ -2213,15 +2267,23 @@ pub async fn live_until(
     loop {
         let v = match stash.pop_front() {
             Some(v) => v,
-            None => match voice_rx.recv().await {
-                Some(v) => v,
-                None => break,
+            None => tokio::select! {
+                v = voice_rx.recv() => match v {
+                    Some(v) => v,
+                    None => break,
+                },
+                // Quiet for a while: the backup session may idle off.
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    engine.backup_idle();
+                    continue;
+                }
             },
         };
         match v {
             Voice::End => break,
             Voice::SpeechStart => {
                 emit(AgentEvent::Listening);
+                engine.backup_wake().await;
                 // Read the screen now (cheap) for previews and priming.
                 speech_snap = win::pick_window(&engine.backend, target).ok().and_then(|w| engine.backend.snapshot(&w).ok()).map(|s| {
                     if let Some(r) = win::focused_rect(&s.snapshot.root) {

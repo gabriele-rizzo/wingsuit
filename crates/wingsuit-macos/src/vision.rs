@@ -35,6 +35,15 @@ impl Frame {
 
 /// Capture `rect` (points) as a PNG no larger than [`max_side`]. Needs Screen
 /// Recording access for the app Wingsuit runs from.
+/// Grid spacing in screenshot pixels (see the Windows backend).
+pub const GRID_STEP: u32 = 100;
+
+/// The labelled screenshot grid (`WINGSUIT_VISION_GRID`): not painted on
+/// macOS yet (the screenshot comes from `screencapture`/`sips` as a PNG).
+pub fn grid() -> bool {
+    false
+}
+
 pub fn capture(rect: Rect) -> Result<Frame> {
     if rect.is_empty() {
         bail!("nothing to capture: the window has no area");

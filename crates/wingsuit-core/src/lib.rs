@@ -5,6 +5,7 @@
 //! - [`action`]: the one-action-per-line language the model answers in, so each
 //!   action can run as soon as its line has streamed in.
 
+pub mod grid;
 pub mod action;
 pub mod reflex;
 pub mod safety;
