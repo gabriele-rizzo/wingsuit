@@ -525,9 +525,11 @@ impl Backend {
                 // Web fields (Safari) can accept the new value without error and
                 // then not change (or change a moment later): check, and fall
                 // back to select-all + typing.
-                let ok = e.set_string("AXValue", text).is_ok() && wait_until(SET_WAIT, || e.string("AXValue").is_some_and(|v| v == *text));
+                // (Read first: a set that didn't take may still change the
+                // field, e.g. Chromium's address bar autocompleting it.)
+                let before = self.field_text(snap, target, e);
+                let ok = e.set_string("AXValue", text).is_ok() && wait_until(SET_WAIT, || e.string("AXValue").is_some_and(|v| set_took(before.as_deref(), &v, text)));
                 if !ok {
-                    let before = self.field_text(snap, target, e);
                     self.focus(snap, e, target)?;
                     input::key_combo(snap.window.pid, &["cmd".into(), "a".into()])?;
                     if text.is_empty() {
@@ -598,12 +600,24 @@ fn wait_until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 /// reads now (`replace`: after select-all). Lenient: fields reformat what's
 /// typed, so any change counts; only a field that didn't change at all (and
 /// doesn't already read the text) means the keys went somewhere else.
+/// A field that reads the text after typing has it, even when it reads more:
+/// a browser address bar completes what's typed inline ("search.google.com/
+/// search-console" reads "…/search-console?resource_id=…", the same before
+/// and after a retype, and was reported as typed somewhere else).
 /// Unreadable values can't be checked and pass.
 fn landed(before: Option<&str>, after: Option<&str>, text: &str, replace: bool) -> bool {
     let (Some(before), Some(after)) = (before, after) else { return true };
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let (before, after, text) = (norm(before), norm(after), norm(text));
-    after != before || if replace { after == text } else { after.contains(&text) }
+    after != before || (after.contains(&text) && (!replace || !text.is_empty() || after.is_empty()))
+}
+
+/// Whether a value set through accessibility took: the field reads the text,
+/// or (changed from `before`) starts with it, the rest being an inline
+/// completion. A field that didn't change and only starts with the text
+/// (setting "hello" on "hello world") didn't take.
+fn set_took(before: Option<&str>, now: &str, text: &str) -> bool {
+    now == text || (!text.is_empty() && before != Some(now) && now.to_lowercase().starts_with(&text.to_lowercase()))
 }
 
 impl Backend {
@@ -891,7 +905,7 @@ pub(crate) fn role_name(role: &str, subrole: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{landed, role_name};
+    use super::{landed, role_name, set_took};
 
     #[test]
     fn typing_that_went_elsewhere_is_caught() {
@@ -909,6 +923,27 @@ mod tests {
         // Unreadable fields aren't checked.
         assert!(landed(None, Some("a"), "b", false));
         assert!(landed(Some("a"), None, "b", false));
+    }
+
+    #[test]
+    fn an_inline_completion_counts_as_landed() {
+        // Chromium's address bar completes the URL: same value before and after a retype.
+        let full = "search.google.com/search-console?resource_id=sc-domain%3Abreef.app";
+        assert!(landed(Some(full), Some(full), "search.google.com/search-console", true));
+        assert!(landed(Some(""), Some(full), "search.google.com/search-console", true));
+        assert!(landed(Some(full), Some(full), "Search.Google.com/search-console", false));
+        // Still caught: the field reads something else entirely.
+        assert!(!landed(Some("example.com"), Some("example.com"), "search.google.com", true));
+    }
+
+    #[test]
+    fn a_set_value_with_an_inline_completion_took() {
+        let full = "search.google.com/search-console?resource_id=x";
+        assert!(set_took(Some(""), full, "search.google.com/search-console"));
+        assert!(set_took(Some("old"), "new", "new"));
+        // Unchanged and only starting with the text: the set didn't take.
+        assert!(!set_took(Some("hello world"), "hello world", "hello"));
+        assert!(!set_took(Some("abc"), "abc", "xyz"));
     }
 
     #[test]
