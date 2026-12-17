@@ -83,7 +83,8 @@ fn main() {
         }
     };
     let mut single = single;
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    // Closing the window keeps Wingsuit running in the tray: only Quit ends it.
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets).with_quit_mode(QuitMode::Explicit);
     // macOS: opened again from Finder or the Dock while running.
     app.on_reopen(|cx| {
         if cx.has_global::<Shared>() && cx.global::<Shared>().preview.is_none() {
@@ -147,7 +148,10 @@ fn main() {
         })
         .detach();
 
-        if !onboarded {
+        if onboarded {
+            // Straight to the tray (macOS: no Dock icon).
+            platform::window_hidden(cx);
+        } else {
             open_main_window(cx);
         }
     });
