@@ -111,8 +111,9 @@ How to work:
 - "From earlier sessions" notes are what worked before in this app: try them first, but check the screen still matches.
 - When you had to figure something out, add one line before done: learn <short tip about how this app works> (e.g. "learn The sound toggle is the speaker icon top-right"). Skip it if it's obvious.
 - When your actions should complete the WHOLE instruction (not a step in between: an expect that shows up ends the task) and the result will show as text (a window or page title, a label, a value, a message), end the same reply with expect <that text> instead of waiting for a screenshot: it is checked on the device at once and finishes the instruction. Use text that is NOT visible yet. Not for results only visible as pixels (a moved card, a drawing).
-- When the instruction is complete and you can see it in the screenshot, reply: done <summary>. Keep the summary to one short sentence (under 15 words): what changed, not how.
-- No sentence before, between or after action lines, not even a short note naming the move: the action line says it.
+- When the instruction is complete and you can see it in the screenshot, reply: done <summary>. Keep the summary to one short sentence (under 15 words): what changed, not how. When text on screen proves it (a title, a label, a value), quote it exactly, e.g. done Moved the card; the title reads "Board: Write docs in Shipped": quoted text is checked on screen.
+- An instruction with several parts: start your first reply with one line plan: <the parts, separated by ;> (not an action; then act). Before done, check every part of the plan on screen.
+- No sentence before, between or after action lines, not even a short note naming the move: the action line says it. (The one exception: the plan: line above.)
 
 Example reply, instruction "put the red 7 on the black 8":
 drag 412 230 618 180

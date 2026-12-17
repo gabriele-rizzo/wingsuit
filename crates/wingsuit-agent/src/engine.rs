@@ -291,6 +291,13 @@ fn grid_note() -> String {
     s
 }
 
+/// Text a done summary quotes as visible ("the title now reads \"X\""):
+/// quoted runs of at least 3 characters.
+fn quoted_claims(summary: &str) -> Vec<String> {
+    let s = summary.replace(['\u{201c}', '\u{201d}'], "\"");
+    s.split('"').skip(1).step_by(2).map(str::trim).filter(|q| q.chars().count() >= 3).map(String::from).collect()
+}
+
 /// Speech heard without the wake phrase longer than this is narration (a
 /// video, the TV), not an instruction: dropped without asking the model.
 const UNADDRESSED_MAX_WORDS: usize = 30;
@@ -1153,6 +1160,8 @@ impl<'a> Engine<'a> {
 
         let mut stopped = false;
         let mut blocked: Option<String> = None;
+        // A done's quoted claims were checked once already this command.
+        let mut done_checked = false;
         // Did the last fast step get anything done?
         let mut fast_progress = true;
         // The fast brain gets one retry after a garbage reply; `fast_fresh`
@@ -1692,6 +1701,25 @@ impl<'a> Engine<'a> {
                 done = false;
                 step_log.push("(You replied done in the same reply as a pixel action, before seeing its effect. Check this screenshot: if the instruction is complete reply done, otherwise fix it.)".into());
             }
+            // A done that quotes on-screen text ("the title now reads \"X\"") is
+            // checked like an expect; a claim that isn't there goes back once.
+            if done && !done_checked && !self.agent.dry_run {
+                done_checked = true;
+                let since = last_action.unwrap_or_else(Instant::now);
+                let claims = summary.as_deref().map(quoted_claims).unwrap_or_default();
+                let missing: Vec<String> = claims
+                    .into_iter()
+                    .filter(|c| !typed.iter().any(|t| t.contains(c.as_str())))
+                    .filter(|c| win::verify(c, &snap.snapshot, watcher.as_ref(), &self.backend, &window, since).is_none())
+                    .collect();
+                if let Some(c) = missing.first() {
+                    log!("[end+{:>4} ms]   done says \"{c}\" is on screen, but it isn't: sending it back", ms(Instant::now()));
+                    done = false;
+                    step_log.push(format!(
+                        "(Your done quotes \"{c}\", but no title, element or field on screen contains that text. If the instruction really is complete and that text is only visible as pixels, reply done again without quoting it; otherwise it isn't done yet: fix it.)"
+                    ));
+                }
+            }
             if done {
                 finished = true;
                 break;
@@ -1804,6 +1832,12 @@ impl<'a> Engine<'a> {
         let ms = |t: Instant| t.saturating_duration_since(t0).as_millis();
         // After a pause point (confirmation or question) the rest of the reply waits.
         if *st.halted || crate::platform::stop::requested() {
+            return;
+        }
+        // "plan: open the menu; pick Relocate; choose Shipped": the smart brain's
+        // outline for a long instruction. Not an action.
+        if let Some(plan) = line.strip_prefix("plan:").or_else(|| line.strip_prefix("Plan:")) {
+            log!("[end+{:>4} ms]   plan: {}", ms(Instant::now()), plan.trim());
             return;
         }
         let Some(parsed) = parse_line(line) else { return };
@@ -2454,7 +2488,14 @@ pub async fn live_until(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, same_words, unfinished};
+    use super::{HOLD_CONNECTOR, HOLD_UNPUNCTUATED, XmlLines, is_stop, quoted_claims, same_words, unfinished};
+
+    #[test]
+    fn a_done_summary_quotes_what_should_be_on_screen() {
+        assert_eq!(quoted_claims("Clicked it; the title now reads \"Canvas: blue clicked\"."), ["Canvas: blue clicked"]);
+        assert_eq!(quoted_claims("Typed \u{201c}BANANA\u{201d} and \"ok\""), ["BANANA"]);
+        assert!(quoted_claims("Clicked the blue square.").is_empty());
+    }
 
     #[test]
     fn a_planned_step_is_used_only_for_the_same_words() {
