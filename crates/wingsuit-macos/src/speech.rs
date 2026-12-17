@@ -106,15 +106,40 @@ pub fn authorized() -> bool {
 /// Languages the recognizer knows (BCP 47, e.g. "it-IT"), sorted, each with
 /// whether it can run on-device right now (Wingsuit only uses those).
 pub fn languages() -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = supported_ids()
-        .into_iter()
-        .map(|id| {
-            let on_device = recognizer_for(&id).is_some_and(|r| unsafe { r.supportsOnDeviceRecognition() });
-            (id, on_device)
-        })
-        .collect();
+    let mut out: Vec<(String, bool)> = quietly(|| {
+        supported_ids()
+            .into_iter()
+            .map(|id| {
+                let on_device = recognizer_for(&id).is_some_and(|r| unsafe { r.supportsOnDeviceRecognition() });
+                (id, on_device)
+            })
+            .collect()
+    });
     out.sort();
     out
+}
+
+/// Run `f` with stderr pointed at /dev/null: asking a recognizer whether it
+/// runs on-device makes the framework log "No Assistant asset for language …"
+/// for every language that isn't installed (dozens of lines). Brief, so other
+/// threads' output lost in the meantime doesn't matter.
+fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    unsafe {
+        let saved = libc::dup(2);
+        let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        if saved >= 0 && null >= 0 {
+            libc::dup2(null, 2);
+        }
+        let out = f();
+        if saved >= 0 {
+            libc::dup2(saved, 2);
+            libc::close(saved);
+        }
+        if null >= 0 {
+            libc::close(null);
+        }
+        out
+    }
 }
 
 fn supported_ids() -> Vec<String> {
@@ -128,7 +153,7 @@ fn recognizer_for(id: &str) -> Option<Retained<SFSpeechRecognizer>> {
 
 /// Turn what the user typed ("it", "it_IT", "pt-br") into a supported locale id.
 /// A bare language prefers the user's own region, then the language's home
-/// region ("it" -> "it-IT"), then the first one alphabetically.
+/// region ("it" -> "it-IT", "en" -> "en-US"), then the first one alphabetically.
 fn resolve(language: &str, supported: &[String], region: Option<&str>) -> Option<String> {
     let want = language.trim().replace('_', "-").to_lowercase();
     if let Some(exact) = supported.iter().find(|s| s.to_lowercase() == want) {
@@ -138,7 +163,58 @@ fn resolve(language: &str, supported: &[String], region: Option<&str>) -> Option
     let mut same: Vec<&String> = supported.iter().filter(|s| s.to_lowercase().split('-').next() == Some(lang)).collect();
     same.sort();
     let with_region = |r: &str| same.iter().find(|s| s.to_lowercase().ends_with(&format!("-{}", r.to_lowercase()))).map(|s| (*s).clone());
-    region.and_then(with_region).or_else(|| with_region(lang)).or_else(|| same.first().map(|s| (*s).clone()))
+    region
+        .and_then(with_region)
+        .or_else(|| with_region(home_region(lang)))
+        .or_else(|| same.first().map(|s| (*s).clone()))
+}
+
+/// Where a language is "at home" when its code isn't also a region code
+/// ("en" would otherwise fall to "en-AE", the first alphabetically).
+fn home_region(lang: &str) -> &str {
+    match lang {
+        "en" => "us",
+        "ar" => "sa",
+        "ca" => "es",
+        "cs" => "cz",
+        "da" => "dk",
+        "el" => "gr",
+        "he" => "il",
+        "hi" => "in",
+        "ja" => "jp",
+        "ko" => "kr",
+        "ms" => "my",
+        "nb" => "no",
+        "sv" => "se",
+        "uk" => "ua",
+        "vi" => "vn",
+        "zh" | "wuu" | "yue" => "cn",
+        other => other,
+    }
+}
+
+/// The locale to use for `language`: among the supported ones, prefer those
+/// installed for on-device recognition (`--language en` on a Mac with only
+/// en-GB installed picks en-GB, not a missing en-US).
+fn pick(language: &str) -> Option<String> {
+    let supported = supported_ids();
+    let region = current_region();
+    let want = language.trim().replace('_', "-").to_lowercase();
+    // An exact tag the user asked for wins even if it isn't installed (the
+    // error then says what to install).
+    if want.contains('-') && supported.iter().any(|s| s.to_lowercase() == want) {
+        return resolve(language, &supported, region.as_deref());
+    }
+    let lang = want.split('-').next().unwrap_or_default();
+    let ready: Vec<String> = quietly(|| {
+        supported
+            .iter()
+            .filter(|s| s.to_lowercase().split('-').next() == Some(lang))
+            .filter(|s| recognizer_for(s).is_some_and(|r| unsafe { r.supportsOnDeviceRecognition() }))
+            .cloned()
+            .collect()
+    });
+    resolve(language, &ready, region.as_deref()).or_else(|| resolve(language, &supported, region.as_deref()))
 }
 
 /// The user's region from the current locale ("IT" from "en_IT").
@@ -166,7 +242,7 @@ impl Recognizer {
     pub fn new(language: Option<&str>, hints: &[&str]) -> Result<Self> {
         let inner = match language {
             Some(l) => {
-                let id = resolve(l, &supported_ids(), current_region().as_deref())
+                let id = pick(l)
                     .ok_or_else(|| anyhow!("macOS speech recognition doesn't support \"{l}\" (see `wingsuit voice languages`)"))?;
                 recognizer_for(&id).ok_or_else(|| anyhow!("couldn't create a speech recognizer for {id}"))?
             }
@@ -335,8 +411,24 @@ mod tests {
         assert_eq!(resolve("it", &s, None).as_deref(), Some("it-IT"));
         assert_eq!(resolve("it", &s, Some("CH")).as_deref(), Some("it-CH"));
         assert_eq!(resolve("en", &s, Some("GB")).as_deref(), Some("en-GB"));
-        assert_eq!(resolve("en", &s, Some("IT")).as_deref(), Some("en-GB"));
+        assert_eq!(resolve("en", &s, Some("IT")).as_deref(), Some("en-US"));
         assert_eq!(resolve("fr", &s, None).as_deref(), Some("fr-FR"));
         assert_eq!(resolve("de", &s, None), None);
+    }
+
+    #[test]
+    fn bare_language_goes_home_not_alphabetical() {
+        // What macOS really lists for English: "en" from an Italian region
+        // (locale en_IT) used to resolve to en-AE.
+        let s: Vec<String> = ["en-AE", "en-AU", "en-GB", "en-ID", "en-US", "zh-CN", "zh-TW", "ja-JP", "sv-SE"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(resolve("en", &s, Some("IT")).as_deref(), Some("en-US"));
+        assert_eq!(resolve("en", &s, None).as_deref(), Some("en-US"));
+        assert_eq!(resolve("en", &s, Some("AU")).as_deref(), Some("en-AU"));
+        assert_eq!(resolve("zh", &s, None).as_deref(), Some("zh-CN"));
+        assert_eq!(resolve("ja", &s, None).as_deref(), Some("ja-JP"));
+        assert_eq!(resolve("sv", &s, None).as_deref(), Some("sv-SE"));
+        // Only en-GB installed: picked among the installed ones.
+        let ready = vec!["en-GB".to_string()];
+        assert_eq!(resolve("en", &ready, Some("IT")).as_deref(), Some("en-GB"));
     }
 }
