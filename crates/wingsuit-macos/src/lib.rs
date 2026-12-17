@@ -398,19 +398,9 @@ impl Backend {
             Action::Key(keys) => input::key_combo(snap.window.pid, keys)?,
             Action::TypeText(text) => input::type_text(snap.window.pid, text)?,
             Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
-            Action::Say(t) => return Ok(Outcome::Say(t.clone())),
-            Action::Expect(t) => return Ok(Outcome::Expect(t.clone())),
-            Action::Expand(_) => return Ok(Outcome::Expand(target.ok_or_else(|| anyhow!("expand needs a target"))?)),
-            Action::Read(t) => return Ok(Outcome::Read(t.as_ref().and(target))),
-            // (The engine answers zoom with a close-up itself.)
-            Action::Look | Action::Zoom(..) => return Ok(Outcome::Look),
-            Action::Escalate => return Ok(Outcome::Escalate),
-            Action::Ask(q) => return Ok(Outcome::Ask(q.clone())),
-            Action::OpenApp(n) => return Ok(Outcome::OpenApp(n.clone())),
-            Action::SwitchTo(q) => return Ok(Outcome::SwitchTo(q.clone())),
-            Action::Learn(t) => return Ok(Outcome::Learn(t.clone())),
-            Action::Done(t) => return Ok(Outcome::Done(t.clone())),
-            Action::ClickAt(x, y) | Action::DoubleClickAt(x, y) | Action::RightClickAt(x, y) => {
+            Action::Say(_) | Action::Expect(_) | Action::Expand(_) | Action::Read(_) | Action::Look | Action::Zoom(..) | Action::Escalate | Action::Ask(_) | Action::OpenApp(_) | Action::SwitchTo(_) | Action::Learn(_) | Action::Done(_) => {
+                return Outcome::of_meta(action, target).unwrap_or(Ok(Outcome::Ok)).map_err(|e| anyhow!(e));
+            }            Action::ClickAt(x, y) | Action::DoubleClickAt(x, y) | Action::RightClickAt(x, y) => {
                 let (px, py) = at(*x, *y)?;
                 self.ensure_front(&snap.window)?;
                 let (button, count) = match action {

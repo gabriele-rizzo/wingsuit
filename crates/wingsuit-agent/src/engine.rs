@@ -610,7 +610,7 @@ impl<'a> Engine<'a> {
                 _ => {
                     let deadline = Instant::now() + Duration::from_millis(2500);
                     loop {
-                        let w = self.backend.foreground_window().ok().filter(|fg| self.backend.same_process(fg, window)).unwrap_or_else(|| window.clone());
+                        let w = crate::helpers::front_of_app(&self.backend, window);
                         let snap = self.backend.snapshot(&w).map_err(|e| e.to_string())?;
                         let target = match action.target() {
                             // Remembered steps carry names only.
@@ -1837,7 +1837,7 @@ impl<'a> Engine<'a> {
             if smart && !nothing_done {
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            let target_window = self.backend.foreground_window().ok().filter(|fg| self.backend.same_process(fg, &window)).unwrap_or_else(|| window.clone());
+            let target_window = crate::helpers::front_of_app(&self.backend, &window);
             snap = match self.backend.snapshot(&target_window) {
                 Ok(s) => s,
                 Err(_) => {
@@ -1981,18 +1981,11 @@ impl<'a> Engine<'a> {
             self.last_point.set(Some(p));
         }
         let result = if self.agent.dry_run {
+            // Nothing reaches the app: expand and zoom do nothing here.
             Ok(match &action {
-                Action::Done(t) => Outcome::Done(t.clone()),
-                Action::Expect(t) => Outcome::Expect(t.clone()),
-                Action::Say(t) => Outcome::Say(t.clone()),
-                Action::Escalate => Outcome::Escalate,
-                Action::Look => Outcome::Look,
-                Action::Ask(q) => Outcome::Ask(q.clone()),
-                Action::OpenApp(n) => Outcome::OpenApp(n.clone()),
-                Action::SwitchTo(q) => Outcome::SwitchTo(q.clone()),
-                Action::Learn(t) => Outcome::Learn(t.clone()),
                 Action::Read(_) => Outcome::Read(id),
-                _ => Outcome::Ok,
+                Action::Expand(_) | Action::Zoom(..) => Outcome::Ok,
+                _ => Outcome::of_meta(&action, id).and_then(Result::ok).unwrap_or(Outcome::Ok),
             })
         } else {
             self.backend.execute_with(snap, &action, id, frame)
