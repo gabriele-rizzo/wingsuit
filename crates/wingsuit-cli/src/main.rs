@@ -83,11 +83,11 @@ enum Command {
         /// Seconds per phase.
         #[arg(long, default_value_t = 2.5)]
         seconds: f32,
-        /// Play the wake ripple once instead (Windows).
+        /// Play the wake ripple once instead.
         #[arg(long)]
         ripple: bool,
     },
-    /// Show the live caption with sample text (no microphone, no model; Windows).
+    /// Show the live caption with sample text (no microphone, no model).
     CaptionDemo,
     /// Put the mouse cursor back if a crash left it hidden.
     RestoreCursor,
@@ -435,9 +435,32 @@ async fn main() -> Result<()> {
             eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
         Command::Demo { target, interval } => mac::demo(&target, interval),
-        Command::GlowDemo { seconds, .. } => {
+        Command::CaptionDemo => {
+            use wingsuit_macos::caption::{Caption, CaptionKind};
+            let c = Caption::start()?;
+            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            c.show("", CaptionKind::Partial);
+            pause(900);
+            for p in ["open", "open the", "open the calculator", "open the calculator and work out"] {
+                c.show(p, CaptionKind::Partial);
+                pause(450);
+            }
+            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Working);
+            pause(1600);
+            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Heard);
+            c.hide_after(std::time::Duration::from_millis(1200));
+            pause(1700);
+            Ok(())
+        }
+        Command::GlowDemo { seconds, ripple } => {
             use wingsuit_macos::glow::{Glow, GlowMode};
             let glow = Glow::start()?;
+            if ripple {
+                eprintln!("ripple");
+                glow.set(GlowMode::Ripple);
+                std::thread::sleep(wingsuit_macos::glow::RIPPLE + std::time::Duration::from_millis(300));
+                return Ok(());
+            }
             let phase = std::time::Duration::from_secs_f32(seconds);
             eprintln!("listening…");
             glow.set(GlowMode::Listening);
@@ -454,7 +477,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::RestoreCursor => Ok(()),
-        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, demo, glow-demo, ask, live, eval, listen or voice"),
+        _ => anyhow::bail!("not available on macOS yet: try tree, act, bench, demo, glow-demo, caption-demo, ask, live, eval, listen or voice"),
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
