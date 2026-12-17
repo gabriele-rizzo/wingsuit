@@ -674,6 +674,10 @@ impl<'a> Engine<'a> {
                         if wingsuit_core::safety::needs_confirmation(&action, target.and_then(|i| snap.snapshot.find(i))).is_some() {
                             return Err("a step needs your confirmation".into());
                         }
+                        if win::ends_wingsuit(&self.backend, &snap, &action, target, None) {
+                            self.say_cant_quit();
+                            return Err("a step would quit Wingsuit itself".into());
+                        }
                         if let Some(n) = target.and_then(|i| snap.snapshot.find(i)) {
                             self.look(n.rect);
                         }
@@ -688,6 +692,12 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Tell the user Wingsuit won't quit itself, and how they can.
+    fn say_cant_quit(&self) {
+        log!("wingsuit: {}", win::CANT_QUIT_MYSELF);
+        emit(AgentEvent::Say(win::CANT_QUIT_MYSELF.into()));
     }
 
     /// App memory key: process name, plus the website for browsers (from the
@@ -715,6 +725,12 @@ impl<'a> Engine<'a> {
             let id = a.target().and_then(|t| snap.snapshot.resolve(t).ok()).map(|r| r.id);
             if let Some(n) = id.and_then(|i| snap.snapshot.find(i)) {
                 self.look(n.rect);
+            }
+            if win::ends_wingsuit(&self.backend, snap, a, id, None) {
+                log!("[end+{:>4} ms]   x {} (refused: it would quit Wingsuit itself)", ms(Instant::now()), short_action(a));
+                self.say_cant_quit();
+                ok = false;
+                break;
             }
             first.get_or_insert(Instant::now());
             if self.agent.dry_run {
@@ -2016,6 +2032,15 @@ impl<'a> Engine<'a> {
         {
             log!("[end+{:>4} ms]   x {shown} (disabled)", ms(at));
             st.step_log.push(format!("{shown} -> FAILED: the element is disabled"));
+            return;
+        }
+        // Never quit Wingsuit itself: refused outright (no confirmation, --yes
+        // doesn't skip it), and the rest of the reply waits.
+        if win::ends_wingsuit(&self.backend, snap, &action, id, frame) {
+            log!("[end+{:>4} ms]   x {shown} (refused: it would quit Wingsuit itself)", ms(at));
+            self.say_cant_quit();
+            st.step_log.push(format!("{shown} -> {}", win::REFUSED_SELF));
+            *st.halted = true;
             return;
         }
         if !self.agent.yes

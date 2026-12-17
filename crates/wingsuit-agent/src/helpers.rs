@@ -30,6 +30,38 @@ pub fn front_of_app(backend: &Backend, window: &crate::platform::Window) -> crat
     backend.foreground_window().ok().filter(|fg| backend.same_process(fg, window)).unwrap_or_else(|| window.clone())
 }
 
+/// What the user hears when an action would quit Wingsuit itself.
+pub const CANT_QUIT_MYSELF: &str = if cfg!(target_os = "macos") {
+    "I can't quit Wingsuit myself: use Quit in its menu bar menu."
+} else {
+    "I can't quit Wingsuit myself: right-click its tray icon and choose Quit."
+};
+
+/// What the model is told when its action was refused.
+pub const REFUSED_SELF: &str = "REFUSED: that would quit Wingsuit, which is you. Wingsuit's own processes are never ended, with or without the user's OK: don't try another way; finish with done.";
+
+/// Whether `action` would end Wingsuit's own processes: quit its window,
+/// force-quit it in Activity Monitor / Task Manager, or kill it from a
+/// terminal. `id` is the resolved target; pixel clicks are checked against
+/// the element under the point. Normal actions cost nothing here: the app
+/// name and the selection are read only for quit-like actions.
+pub fn ends_wingsuit(backend: &Backend, snap: &crate::platform::WindowSnapshot, action: &wingsuit_core::Action, id: Option<usize>, frame: Option<&wingsuit_core::vision::Frame>) -> bool {
+    use wingsuit_core::safety::{SelfRisk, is_process_manager, names_wingsuit, self_risk};
+    let target = id.and_then(|i| snap.snapshot.find(i)).or_else(|| match (action, frame) {
+        (wingsuit_core::Action::ClickAt(x, y) | wingsuit_core::Action::DoubleClickAt(x, y), Some(f)) => snap.snapshot.node_at(f.to_screen(*x, *y)),
+        _ => None,
+    });
+    match self_risk(action, target, &snap.snapshot.root) {
+        None => false,
+        Some(SelfRisk::Always) => true,
+        Some(SelfRisk::Quits) => {
+            let app = backend.app_name(snap);
+            names_wingsuit(&app)
+                || is_process_manager(&app, &snap.snapshot.window_title) && backend.selected_items(snap).iter().any(|s| names_wingsuit(s))
+        }
+    }
+}
+
 pub fn norm(s: &str) -> String {
     s.split_whitespace()
         .collect::<Vec<_>>()
