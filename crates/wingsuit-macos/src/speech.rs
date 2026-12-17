@@ -20,6 +20,9 @@ use objc2_speech::{
     SFSpeechRecognizer, SFSpeechRecognizerAuthorizationStatus,
 };
 
+mod host;
+pub use host::{HOST_ARG, Hosted, run_host_if_requested};
+
 /// Sample rate of the audio fed to [`Session::feed`].
 pub const SAMPLE_RATE: f64 = 16_000.0;
 

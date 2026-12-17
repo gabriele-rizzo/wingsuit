@@ -26,6 +26,9 @@ pub fn init() {
     // The agent cursor, glow and caption are drawn by this same executable
     // started as the overlay host.
     wingsuit_macos::overlay::run_host_if_requested();
+    // ...or the speech recognizer for a second language: before
+    // become_responsible, so it stays under the app's speech permission.
+    wingsuit_macos::speech::run_host_if_requested();
     // Started from a terminal (development): macOS would ask the terminal for
     // the speech permission and kill us. Launched from Finder or the Dock,
     // launchd is the parent and the app is already responsible for itself.

@@ -400,6 +400,9 @@ async fn main() -> Result<()> {
     // macOS: this process may be the agent cursor/glow host (see wingsuit_macos::overlay).
     #[cfg(target_os = "macos")]
     wingsuit_macos::overlay::run_host_if_requested();
+    // ...or a speech recognizer for a second language (wingsuit_macos::speech::Hosted).
+    #[cfg(target_os = "macos")]
+    wingsuit_macos::speech::run_host_if_requested();
     let cli = Cli::parse();
     wingsuit_agent::events::install(None, true);
     #[cfg(target_os = "macos")]
