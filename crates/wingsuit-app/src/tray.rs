@@ -1,13 +1,13 @@
 //! The tray icon (macOS: menu-bar item) and its menu.
 //!
-//! The icon shows what Wingsuit is doing: the logo when idle, the glow's
-//! iridescent halftone hugging it while it listens (livelier while it
-//! works), its outline when paused, amber when something is wrong. The
-//! logo is drawn in "difference" colour against the taskbar
-//! (sampled from the screen) or menu bar (its appearance), so it reads on
-//! dark, light and accent-coloured bars; on macOS the idle and paused icons
-//! are template images, tinted by the system. Left click opens the window;
-//! right click the menu, whose first line says what's going on.
+//! The icon is the logo in one of four states: ready (the logo), listening
+//! (a dot at its top right; also while it works), paused (the logo at 45%)
+//! and error. On macOS every state is a one-colour template image the system
+//! tints for light and dark menu bars, the error a small "!" where the dot
+//! goes; on Windows the logo is white (dark on a light taskbar, sampled from
+//! the screen) with a coloured dot: mint listening, rose error. Left click
+//! opens the window; right click the menu, whose first line says what's
+//! going on.
 
 use std::time::Instant;
 
@@ -54,28 +54,20 @@ pub struct Tray {
     cursor: CheckMenuItem,
     confirm: CheckMenuItem,
     quit: MenuId,
-    shown: Option<(TrayState, (u8, u8, u8), u32)>,
+    shown: Option<(TrayState, (u8, u8, u8))>,
     text: String,
     taskbar: (u8, u8, u8),
     taskbar_checked: Option<Instant>,
-    start: Instant,
 }
 
 // ---- drawing ------------------------------------------------------------------
 
-/// The glow's palette.
-const PALETTE: [(f32, f32, f32); 6] =
-    [(139.0, 92.0, 246.0), (59.0, 130.0, 246.0), (34.0, 211.0, 238.0), (52.0, 211.0, 153.0), (251.0, 146.0, 60.0), (236.0, 72.0, 153.0)];
-
-fn palette(h: f32) -> (f32, f32, f32) {
-    let h = h.rem_euclid(1.0) * PALETTE.len() as f32;
-    let i = h.floor() as usize % PALETTE.len();
-    let j = (i + 1) % PALETTE.len();
-    let t = h - h.floor();
-    let t = t * t * (3.0 - 2.0 * t);
-    let (a, b) = (PALETTE[i], PALETTE[j]);
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
-}
+/// Listening's dot (Windows).
+const MINT: (f32, f32, f32) = (158.0, 230.0, 201.0);
+/// The error's dot (Windows).
+const ROSE: (f32, f32, f32) = (244.0, 163.0, 163.0);
+/// The logo on a light taskbar.
+const INK: (f32, f32, f32) = (28.0, 28.0, 28.0);
 
 /// Blend `c` over the pixel at `i` with coverage `a` (straight alpha).
 fn over(rgba: &mut [u8], i: usize, c: (f32, f32, f32), a: f32) {
@@ -91,137 +83,109 @@ fn over(rgba: &mut [u8], i: usize, c: (f32, f32, f32), a: f32) {
     rgba[i + 3] = (oa * 255.0).round() as u8;
 }
 
-/// The icon's size in pixels (macOS shows it at 16-18 pt: this is the 2x).
-const N: usize = 32;
-/// Halftone cell size, in pixels.
-const CELL: f32 = 2.4;
-const CELLS: usize = (N as f32 / CELL) as usize + 1;
+/// The icon's side in pixels: an 18 pt menu-bar image at 2x on macOS, the
+/// 32 px of a 200% tray on Windows.
+pub const N: usize = if cfg!(target_os = "macos") { 36 } else { 32 };
 
-/// The logo, rasterized once: big (idle, paused, error) and smaller with
-/// room for the halftone halo (listening, working), plus each halo cell's
-/// distance from the small logo's outside.
-struct Marks {
-    big: Vec<f32>,
-    /// Paused: the big logo's outline.
-    outline: Vec<f32>,
-    small: Vec<f32>,
-    halo: Vec<f32>,
+/// How the icon is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Style {
+    /// macOS: black on transparent; the system tints it.
+    Template,
+    /// Windows: the logo light or dark for a taskbar of this colour, with
+    /// coloured dots.
+    Color((u8, u8, u8)),
 }
 
-/// Logo heights in pixels: alone, and inside the halo.
-const BIG: f32 = 25.0;
-const SMALL: f32 = 19.0;
+/// Coverage (0..1) on the `N` x `N` canvas, laid out on an 18-unit grid
+/// as in design/export/tray: the logo 15 units tall in the middle, the dot
+/// (r 2.5) at (15, 3.5).
+struct Marks {
+    logo: Vec<f32>,
+    dot: Vec<f32>,
+    /// The error's "!" in the dot's place (macOS).
+    bang: Vec<f32>,
+}
 
 fn marks() -> &'static Marks {
     static MARKS: std::sync::OnceLock<Marks> = std::sync::OnceLock::new();
     MARKS.get_or_init(|| {
-        let c = N as f32 / 2.0;
-        let big = crate::logo::coverage(N, N, c, c, BIG);
-        let small = crate::logo::coverage(N, N, c, c, SMALL);
-        // Distance from (x, y) to the nearest pixel of `inside` (centres).
-        let near = |x: f32, y: f32, inside: &dyn Fn(usize) -> bool| {
-            (0..N * N).filter(|&i| inside(i)).map(|i| ((x - (i % N) as f32 - 0.5).powi(2) + (y - (i / N) as f32 - 0.5).powi(2)).sqrt()).fold(f32::MAX, f32::min)
+        let k = N as f32 / 18.0;
+        let logo = crate::logo::coverage(N, N, 9.0 * k, 9.0 * k, 15.0 * k);
+        // 4 x 4 samples per pixel.
+        let shape = |inside: &dyn Fn(f32, f32) -> bool| -> Vec<f32> {
+            (0..N * N)
+                .map(|i| {
+                    let (x, y) = ((i % N) as f32, (i / N) as f32);
+                    let mut hit = 0;
+                    for sy in 0..4 {
+                        for sx in 0..4 {
+                            let (ux, uy) = ((x + (sx as f32 + 0.5) / 4.0) / k, (y + (sy as f32 + 0.5) / 4.0) / k);
+                            hit += inside(ux, uy) as u32;
+                        }
+                    }
+                    hit as f32 / 16.0
+                })
+                .collect()
         };
-        // Outline: the logo's pixels that are near its outside.
-        let outline = (0..N * N)
-            .map(|i| {
-                let (x, y) = ((i % N) as f32 + 0.5, (i / N) as f32 + 0.5);
-                let d = near(x, y, &|j| big[j] < 0.5);
-                big[i] * (2.3 - d).clamp(0.0, 1.0)
-            })
-            .collect();
-        // The halo keeps out of the notch under the kite top: distances are
-        // to the small logo with each row filled between its ends.
-        let mut filled = vec![false; N * N];
-        for y in 0..N {
-            let row = &small[y * N..(y + 1) * N];
-            if let (Some(l), Some(r)) = (row.iter().position(|&a| a >= 0.5), row.iter().rposition(|&a| a >= 0.5)) {
-                filled[y * N + l..=y * N + r].fill(true);
-            }
-        }
-        let halo = (0..CELLS * CELLS)
-            .map(|i| {
-                let (x, y) = (((i % CELLS) as f32 + 0.5) * CELL, ((i / CELLS) as f32 + 0.5) * CELL);
-                near(x, y, &|j| filled[j])
-            })
-            .collect();
-        Marks { big, outline, small, halo }
+        let dot = shape(&|x, y| (x - 15.0).powi(2) + (y - 3.5).powi(2) <= 2.5f32.powi(2));
+        // A bold "!" 5 units tall standing on the dot's baseline (y 7): a
+        // stem narrowing downwards and a square point.
+        let bang = shape(&|x, y| {
+            let stem = (1.9..=5.3).contains(&y) && (x - 15.0).abs() <= 0.62 - 0.14 * (y - 1.9) / 3.4;
+            let point = (6.0..=7.1).contains(&y) && (x - 15.0).abs() <= 0.55;
+            stem || point
+        });
+        Marks { logo, dot, bang }
     })
 }
 
-/// The icon for `state` at time `t`, against a taskbar of colour `bg`.
-pub fn render(state: TrayState, t: f32, bg: (u8, u8, u8)) -> Vec<u8> {
-    let marks = marks();
+/// The icon for `state`, `N` x `N` straight RGBA.
+pub fn render(state: TrayState, style: Style) -> Vec<u8> {
+    let m = marks();
     let mut rgba = vec![0u8; N * N * 4];
-    let c = N as f32 / 2.0;
-    // Difference: white minus the taskbar.
-    let diff = (255.0 - bg.0 as f32, 255.0 - bg.1 as f32, 255.0 - bg.2 as f32);
-    // Halftone halo hugging the logo's shape (listening, working).
-    if matches!(state, TrayState::Listening | TrayState::Working) {
-        let working = state == TrayState::Working;
-        for gy in 0..CELLS {
-            for gx in 0..CELLS {
-                let d = marks.halo[gy * CELLS + gx];
-                if !(1.4..=6.5).contains(&d) {
-                    continue;
-                }
-                let (px, py) = ((gx as f32 + 0.5) * CELL, (gy as f32 + 0.5) * CELL);
-                let angle = (py - c).atan2(px - c) / std::f32::consts::TAU;
-                // A tight halo just outside the logo.
-                let halo = (-((d - 3.4) / 1.6).powi(2)).exp();
-                let speed = if working { 1.6 } else { 0.5 };
-                let wave = 0.6 + 0.4 * ((angle * 3.0 - t * speed) * std::f32::consts::TAU).sin();
-                let i = (halo * wave * if working { 1.0 } else { 0.85 }).min(1.0);
-                let r = 0.95 * i.sqrt();
-                if r < 0.3 {
-                    continue;
-                }
-                let col = palette(angle + t * if working { 0.25 } else { 0.08 });
-                for y in (py - 2.0) as i32..=(py + 2.0) as i32 {
-                    for x in (px - 2.0) as i32..=(px + 2.0) as i32 {
-                        if x < 0 || y < 0 || x >= N as i32 || y >= N as i32 {
-                            continue;
-                        }
-                        let dd = ((x as f32 + 0.5 - px).powi(2) + (y as f32 + 0.5 - py).powi(2)).sqrt();
-                        let a = (r - dd + 0.5).clamp(0.0, 1.0) * (0.55 + 0.45 * i);
-                        over(&mut rgba, (y as usize * N + x as usize) * 4, col, a);
-                    }
-                }
-            }
-        }
-    }
-    // The logo.
-    let (col, mark) = match state {
-        TrayState::Error => ((251.0, 191.0, 36.0), &marks.big),
-        TrayState::Paused => (diff, &marks.outline),
-        TrayState::Listening | TrayState::Working => (diff, &marks.small),
-        TrayState::Idle => (diff, &marks.big),
+    let logo = match style {
+        Style::Template => (0.0, 0.0, 0.0),
+        // Light on a dark taskbar, dark on a light one.
+        Style::Color(bg) if 0.299 * bg.0 as f32 + 0.587 * bg.1 as f32 + 0.114 * bg.2 as f32 > 150.0 => INK,
+        Style::Color(_) => (255.0, 255.0, 255.0),
     };
-    for (i, a) in mark.iter().enumerate() {
-        over(&mut rgba, i * 4, col, *a);
+    let fade = if state == TrayState::Paused { 0.45 } else { 1.0 };
+    for (i, a) in m.logo.iter().enumerate() {
+        over(&mut rgba, i * 4, logo, a * fade);
+    }
+    let badge = match (state, style) {
+        (TrayState::Listening | TrayState::Working, Style::Template) => Some((&m.dot, logo)),
+        (TrayState::Listening | TrayState::Working, Style::Color(_)) => Some((&m.dot, MINT)),
+        (TrayState::Error, Style::Template) => Some((&m.bang, logo)),
+        (TrayState::Error, Style::Color(_)) => Some((&m.dot, ROSE)),
+        _ => None,
+    };
+    if let Some((mark, c)) = badge {
+        for (i, a) in mark.iter().enumerate() {
+            over(&mut rgba, i * 4, c, *a);
+        }
     }
     rgba
 }
-/// Drawn as a template image: the system tints it (macOS idle and paused).
-fn template(state: TrayState) -> bool {
-    platform::TEMPLATE_ICONS && matches!(state, TrayState::Idle | TrayState::Paused)
+
+/// How icons are drawn here, against a bar of colour `bar`.
+fn style(bar: (u8, u8, u8)) -> Style {
+    if platform::TEMPLATE_ICONS { Style::Template } else { Style::Color(bar) }
 }
 
 /// The icon for `state` as it's handed to the system.
-fn icon(state: TrayState, t: f32, bar: (u8, u8, u8)) -> Result<Icon> {
-    // A template's colour doesn't matter, only its alpha: draw it black.
-    let bg = if template(state) { (255, 255, 255) } else { bar };
-    Ok(Icon::from_rgba(render(state, t, bg), N as u32, N as u32)?)
+fn icon(state: TrayState, bar: (u8, u8, u8)) -> Result<Icon> {
+    Ok(Icon::from_rgba(render(state, style(bar)), N as u32, N as u32)?)
 }
 
 /// Show `icon` on the tray, as a template image where that applies.
-fn set_icon(tray: &TrayIcon, icon: Icon, template: bool) {
+fn set_icon(tray: &TrayIcon, icon: Icon) {
     #[cfg(target_os = "macos")]
-    if template {
+    if platform::TEMPLATE_ICONS {
         let _ = tray.set_icon_templated(Some(icon));
         return;
     }
-    let _ = template;
     let _ = tray.set_icon(Some(icon));
 }
 
@@ -250,7 +214,7 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&quit)?;
         let taskbar = platform::bar_color();
-        let first = icon(TrayState::Idle, 0.0, taskbar)?;
+        let first = icon(TrayState::Idle, taskbar)?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             // Windows: left click opens the window, the menu is on the right
@@ -260,7 +224,7 @@ impl Tray {
             .with_icon(first)
             .build()?;
         // (macOS) As a template image.
-        set_icon(&icon, self::icon(TrayState::Idle, 0.0, taskbar)?, template(TrayState::Idle));
+        set_icon(&icon, self::icon(TrayState::Idle, taskbar)?);
         Ok(Self {
             icon,
             status,
@@ -275,24 +239,19 @@ impl Tray {
             text: String::new(),
             taskbar,
             taskbar_checked: Some(Instant::now()),
-            start: Instant::now(),
         })
     }
 
-    /// Show `state` and the status line `text` (call ~8 times a second:
-    /// listening and working animate).
+    /// Show `state` and the status line `text` (cheap when nothing changed).
     pub fn update(&mut self, state: TrayState, text: &str, toggles: Toggles) {
         if self.taskbar_checked.is_none_or(|t| t.elapsed().as_secs() >= 2) {
             self.taskbar = platform::bar_color();
             self.taskbar_checked = Some(Instant::now());
         }
-        let t = self.start.elapsed().as_secs_f32();
-        let animated = matches!(state, TrayState::Listening | TrayState::Working);
-        let frame = if animated { (t * 8.0) as u32 } else { 0 };
-        let key = (state, self.taskbar, frame);
+        let key = (state, self.taskbar);
         if self.shown != Some(key) {
-            if let Ok(i) = icon(state, t, self.taskbar) {
-                set_icon(&self.icon, i, template(state));
+            if let Ok(i) = icon(state, self.taskbar) {
+                set_icon(&self.icon, i);
             }
             self.shown = Some(key);
         }
@@ -351,82 +310,72 @@ mod tests {
     use super::*;
 
     /// Development: `WINGSUIT_ICON_DIR=... cargo test -p wingsuit-app dump_icons -- --ignored`
-    /// writes every state on a dark and a light menu bar (44 px: a 22 pt bar
-    /// at 2x) as `tray-<state>-<bar>.png`, and all of them in one strip at
-    /// 6x as `tray-strip-6x.png`.
+    /// writes every state as a template (on a light menu bar) and in colour
+    /// (on a dark and a light taskbar), 6x, in one strip: `tray-strip-6x.png`.
     #[test]
     #[ignore]
     fn dump_icons() {
         let dir = std::path::PathBuf::from(std::env::var("WINGSUIT_ICON_DIR").expect("WINGSUIT_ICON_DIR"));
-        let states = [TrayState::Idle, TrayState::Listening, TrayState::Working, TrayState::Paused, TrayState::Error];
-        let bars = [("dark", (40u8, 40u8, 44u8)), ("light", (236, 236, 238))];
-        let write = |name: &str, w: usize, h: usize, rgb: &[u8]| {
-            let file = std::fs::File::create(dir.join(name)).unwrap();
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
-            enc.set_color(png::ColorType::Rgb);
-            enc.write_header().unwrap().write_image_data(rgb).unwrap();
-        };
-        // One state on one bar, `z` times bigger.
-        let tile = |s: TrayState, bg: (u8, u8, u8), z: usize| {
-            let (w, h) = (44 * z, 44 * z);
-            let icon = render(s, 0.4, bg);
-            let mut px = vec![0u8; w * h * 3];
-            for y in 0..h {
-                for x in 0..w {
-                    let (ix, iy) = ((x / z) as i32 - 6, (y / z) as i32 - 6);
-                    let a = if (0..N as i32).contains(&ix) && (0..N as i32).contains(&iy) { (iy as usize * N + ix as usize) * 4 } else { usize::MAX };
-                    for (k, b) in [bg.0, bg.1, bg.2].into_iter().enumerate() {
-                        px[(y * w + x) * 3 + k] = if a == usize::MAX {
-                            b
-                        } else {
-                            let al = icon[a + 3] as f32 / 255.0;
-                            (icon[a + k] as f32 * al + b as f32 * (1.0 - al)).round() as u8
-                        };
+        let states = [TrayState::Idle, TrayState::Listening, TrayState::Paused, TrayState::Error];
+        let rows = [(Style::Template, (230u8, 230u8, 228u8)), (Style::Color((32, 32, 32)), (32, 32, 32)), (Style::Color((238, 238, 238)), (238, 238, 238))];
+        let (z, pad) = (6, 6);
+        let t = N + 2 * pad;
+        let (w, h) = (states.len() * t * z, rows.len() * t * z);
+        let mut px = vec![0u8; w * h * 3];
+        for (r, (style, bg)) in rows.iter().enumerate() {
+            for (c, s) in states.iter().enumerate() {
+                let icon = render(*s, *style);
+                for y in 0..t * z {
+                    for x in 0..t * z {
+                        let (ix, iy) = ((x / z) as i32 - pad as i32, (y / z) as i32 - pad as i32);
+                        let o = ((r * t * z + y) * w + c * t * z + x) * 3;
+                        for (k, b) in [bg.0, bg.1, bg.2].into_iter().enumerate() {
+                            px[o + k] = if (0..N as i32).contains(&ix) && (0..N as i32).contains(&iy) {
+                                let a = (iy as usize * N + ix as usize) * 4;
+                                let al = icon[a + 3] as f32 / 255.0;
+                                (icon[a + k] as f32 * al + b as f32 * (1.0 - al)).round() as u8
+                            } else {
+                                b
+                            };
+                        }
                     }
                 }
             }
-            px
-        };
-        let z = 6;
-        let (tw, th) = (44 * z, 44 * z);
-        let (w, h) = (states.len() * tw, bars.len() * th);
-        let mut strip = vec![0u8; w * h * 3];
-        for (row, (bar, bg)) in bars.iter().enumerate() {
-            for (col, s) in states.iter().enumerate() {
-                write(&format!("tray-{}-{bar}.png", format!("{s:?}").to_lowercase()), 44, 44, &tile(*s, *bg, 1));
-                let big = tile(*s, *bg, z);
-                for y in 0..th {
-                    let o = ((row * th + y) * w + col * tw) * 3;
-                    strip[o..o + tw * 3].copy_from_slice(&big[y * tw * 3..(y + 1) * tw * 3]);
-                }
-            }
         }
-        write("tray-strip-6x.png", w, h, &strip);
+        let file = std::fs::File::create(dir.join("tray-strip-6x.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
     }
+
     #[test]
-    fn the_logo_is_the_difference_from_the_taskbar() {
-        // A pixel in the kite top's middle: white on a black taskbar, black
-        // on a white one.
-        let at = (12 * 32 + 16) * 4;
-        let dark = render(TrayState::Idle, 0.0, (0, 0, 0));
-        assert_eq!(&dark[at..at + 4], &[255, 255, 255, 255]);
-        let light = render(TrayState::Idle, 0.0, (255, 255, 255));
-        assert_eq!(&light[at..at + 4], &[0, 0, 0, 255]);
-        // Paused is the logo's outline: the kite top's middle is empty, its
-        // edge is drawn.
-        let paused = render(TrayState::Paused, 0.0, (0, 0, 0));
-        assert_eq!(paused[at + 3], 0);
-        assert!(paused.chunks(4).filter(|p| p[3] > 128).count() > 60);
-        // Listening has coloured dots around the logo, none in the notch
-        // under its kite top.
-        let l = render(TrayState::Listening, 0.0, (0, 0, 0));
-        let coloured = |p: &[u8]| p[3] > 0 && !(p[0] == p[1] && p[1] == p[2]);
-        assert!(l.chunks(4).enumerate().any(|(i, p)| coloured(p) && { let (x, y) = (i % 32, i / 32); (x as i32 - 16).abs() > 10 || (y as i32 - 16).abs() > 10 }));
-        for y in 17..23 {
-            for x in 14..18 {
-                let p = &l[(y * 32 + x) * 4..(y * 32 + x) * 4 + 4];
-                assert!(!coloured(p), "({x}, {y}) {p:?}");
-            }
-        }
+    fn the_four_states() {
+        let k = N as f32 / 18.0;
+        let at = |icon: &[u8], x: f32, y: f32| {
+            let i = ((y * k) as usize * N + (x * k) as usize) * 4;
+            [icon[i], icon[i + 1], icon[i + 2], icon[i + 3]]
+        };
+        // The kite top's middle (9, 5) and where the dot goes (16, 2.5).
+        let ready = render(TrayState::Idle, Style::Template);
+        assert_eq!(at(&ready, 9.0, 5.0), [0, 0, 0, 255]);
+        assert_eq!(at(&ready, 16.0, 2.5)[3], 0);
+        let listening = render(TrayState::Listening, Style::Template);
+        assert_eq!(at(&listening, 16.0, 2.5), [0, 0, 0, 255]);
+        // Paused: the logo at 45%.
+        let paused = render(TrayState::Paused, Style::Template);
+        assert_eq!(at(&paused, 9.0, 5.0)[3], 115);
+        // Error (template): the "!" stem, not a dot beside it.
+        let error = render(TrayState::Error, Style::Template);
+        assert_eq!(at(&error, 15.0, 3.0)[3], 255);
+        assert_eq!(at(&error, 16.6, 2.5)[3], 0);
+        // Colour: white on a dark taskbar, dark on a light one, mint and
+        // rose dots.
+        let dark = Style::Color((32, 32, 32));
+        assert_eq!(at(&render(TrayState::Idle, dark), 9.0, 5.0), [255, 255, 255, 255]);
+        assert_eq!(at(&render(TrayState::Idle, Style::Color((240, 240, 240))), 9.0, 5.0), [28, 28, 28, 255]);
+        assert_eq!(at(&render(TrayState::Listening, dark), 16.0, 2.5), [158, 230, 201, 255]);
+        assert_eq!(at(&render(TrayState::Error, dark), 16.0, 2.5), [244, 163, 163, 255]);
+        // Working looks like listening.
+        assert_eq!(render(TrayState::Working, dark), render(TrayState::Listening, dark));
     }
 }

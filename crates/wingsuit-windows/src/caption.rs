@@ -1,11 +1,16 @@
-//! The live caption: a small pill at the top centre of the screen showing
-//! what Wingsuit hears while you talk (partials, then the final sentence),
-//! a question it asks, and nothing otherwise.
+//! The live caption: a pill at the top centre of the screen showing what
+//! Wingsuit hears while you talk, what it's doing, a question or a
+//! confirmation it waits for, how to stop it, and how it ended.
 //!
-//! A click-through, non-activating layered window on its own thread, like
-//! the glow. Text is drawn with GDI (grayscale antialiasing) into a buffer and
-//! its luminance used as coverage over the pill. Excluded from screen capture,
-//! so the vision brain's screenshots never contain it.
+//! Its states, layout and colours are `wingsuit_core::look`'s, shared with
+//! macOS (`wingsuit-macos/src/caption.rs`); text is Geist, bundled
+//! (`assets/fonts`). Its background is a light or dark tint following the
+//! system's theme (macOS blurs what's under it too; a per-pixel-alpha layered
+//! window can't take Windows' backdrop blur). A click-through,
+//! non-activating layered window on its own thread, like the glow. Text is drawn with GDI (grayscale
+//! antialiasing) into a buffer and its luminance used as coverage over the
+//! pill. Excluded from screen capture, so the vision brain's screenshots
+//! never contain it.
 
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
@@ -14,9 +19,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
-    CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_MEDIUM, GetDC, GetTextExtentPoint32W,
-    HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, AddFontMemResourceEx, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_NORMAL, GetDC,
+    GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext};
@@ -27,19 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::w;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use wingsuit_core::look::{self, Item, Layout, Rgb, Theme};
 
-/// What the caption is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaptionKind {
-    /// Still hearing: the text may change (dimmer, the dot shimmers).
-    Partial,
-    /// The sentence as heard (white).
-    Heard,
-    /// Heard and being carried out (white, the dot shimmers).
-    Working,
-    /// A question from Wingsuit (warm).
-    Asking,
-}
+pub use wingsuit_core::look::CaptionKind;
 
 enum Cmd {
     Show(String, CaptionKind),
@@ -93,18 +89,91 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-/// The glow's palette, for the dot.
-const PALETTE: [(f32, f32, f32); 6] =
-    [(139.0, 92.0, 246.0), (59.0, 130.0, 246.0), (34.0, 211.0, 238.0), (52.0, 211.0, 153.0), (251.0, 146.0, 60.0), (236.0, 72.0, 153.0)];
+/// Make Geist available to this process (once).
+fn register_font() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        const GEIST: &[u8] = include_bytes!("../../../assets/fonts/Geist-Regular.ttf");
+        let count = 0u32;
+        unsafe {
+            let _ = AddFontMemResourceEx(GEIST.as_ptr().cast(), GEIST.len() as u32, None, &count);
+        }
+    });
+}
 
-fn palette(h: f32) -> (f32, f32, f32) {
-    let h = h.rem_euclid(1.0) * PALETTE.len() as f32;
-    let i = h.floor() as usize % PALETTE.len();
-    let j = (i + 1) % PALETTE.len();
-    let t = h - h.floor();
-    let t = t * t * (3.0 - 2.0 * t);
-    let (a, b) = (PALETTE[i], PALETTE[j]);
-    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+/// The system's theme (the taskbar's: SystemUsesLightTheme).
+fn theme() -> Theme {
+    let mut light = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let r = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    if r.is_ok() && light != 0 { Theme::Light } else { Theme::Dark }
+}
+
+/// Geist, `size` px tall (em), for this DC.
+fn ui_font(size: f32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -size.round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY,
+            FF_DONTCARE.0 as u32,
+            w!("Geist"),
+        )
+    }
+}
+
+/// Signed distance from (`px`, `py`) to a rounded rectangle.
+fn rounded(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let qx = (px - cx).abs() - (w / 2.0 - r);
+    let qy = (py - cy).abs() - (h / 2.0 - r);
+    (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+/// Premultiplied colour, 0..1 per channel and alpha.
+#[derive(Clone, Copy, Default)]
+struct Px(f32, f32, f32, f32);
+
+impl Px {
+    fn of(c: Rgb, a: f32) -> Self {
+        let (r, g, b) = c.f32();
+        Px(r * a, g * a, b * a, a)
+    }
+
+    /// `self` over `under`.
+    fn over(self, under: Px) -> Px {
+        let k = 1.0 - self.3;
+        Px(self.0 + under.0 * k, self.1 + under.1 * k, self.2 + under.2 * k, self.3 + under.3 * k)
+    }
+
+    fn from_bgra(p: u32) -> Self {
+        let f = |sh: u32| ((p >> sh) & 0xFF) as f32 / 255.0;
+        Px(f(16), f(8), f(0), f(24))
+    }
+
+    fn bgra(self) -> u32 {
+        let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (c(self.3) << 24) | (c(self.0) << 16) | (c(self.1) << 8) | c(self.2)
+    }
 }
 
 struct Painter {
@@ -113,6 +182,7 @@ struct Painter {
     bitmap: HGDIOBJ,
     old_bitmap: HGDIOBJ,
     font: HFONT,
+    cap_font: HFONT,
     old_font: HGDIOBJ,
     pixels: *mut u32,
     /// Buffer size (the largest pill), physical px.
@@ -121,12 +191,17 @@ struct Painter {
     scale: f32,
     screen_w: i32,
     shown: bool,
+    /// The layout shown and what it was made from.
+    laid_out: Option<(String, CaptionKind, Theme, Layout)>,
+    theme: Theme,
+    theme_checked: Option<Instant>,
 }
 
 impl Painter {
     fn new() -> Result<Self> {
         unsafe {
             SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            register_font();
             let hinstance: HINSTANCE = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: w!("WingsuitCaption"), ..Default::default() };
             RegisterClassW(&class);
@@ -150,7 +225,7 @@ impl Painter {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
             }
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            let (bw, bh) = ((760.0 * scale) as i32, (44.0 * scale) as i32);
+            let (bw, bh) = ((look::MAX_W as f32 * scale).ceil() as i32, (look::H as f32 * scale).ceil() as i32);
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             ReleaseDC(None, screen);
@@ -170,129 +245,137 @@ impl Painter {
             let dib = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let bitmap: HGDIOBJ = dib.into();
             let old_bitmap = SelectObject(dc, bitmap);
-            let font = CreateFontW(
-                -(15.0 * scale).round() as i32,
-                0,
-                0,
-                0,
-                FW_MEDIUM.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                ANTIALIASED_QUALITY,
-                FF_DONTCARE.0 as u32,
-                w!("Segoe UI Variable Text"),
-            );
+            let font = ui_font(look::FONT as f32 * scale);
+            let cap_font = ui_font(look::CAP_FONT as f32 * scale);
             let old_font = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
             SetTextColor(dc, COLORREF(0x00FF_FFFF));
-            Ok(Self { hwnd, dc, bitmap, old_bitmap, font, old_font, pixels: bits.cast(), bw, bh, scale, screen_w: GetSystemMetrics(SM_CXSCREEN), shown: false })
+            Ok(Self {
+                hwnd,
+                dc,
+                bitmap,
+                old_bitmap,
+                font,
+                cap_font,
+                old_font,
+                pixels: bits.cast(),
+                bw,
+                bh,
+                scale,
+                screen_w: GetSystemMetrics(SM_CXSCREEN),
+                shown: false,
+                laid_out: None,
+                theme: theme(),
+                theme_checked: None,
+            })
         }
     }
 
-    fn text_width(&self, s: &[u16]) -> i32 {
+    /// Width and height of `s` in the selected font, px.
+    fn extent(&self, s: &str) -> SIZE {
+        let s: Vec<u16> = s.encode_utf16().collect();
         let mut size = SIZE::default();
         unsafe {
-            let _ = GetTextExtentPoint32W(self.dc, s, &mut size);
+            let _ = GetTextExtentPoint32W(self.dc, &s, &mut size);
         }
-        size.cx
+        size
     }
 
-    /// The text that fits in `max` px: the end of it, with "…" in front.
-    fn fit(&self, text: &str, max: i32) -> Vec<u16> {
-        let all: Vec<u16> = text.encode_utf16().collect();
-        if self.text_width(&all) <= max {
-            return all;
+    fn text_out(&self, x: i32, y: i32, s: &str) {
+        let s: Vec<u16> = s.encode_utf16().collect();
+        unsafe {
+            let _ = TextOutW(self.dc, x, y, &s);
         }
-        let words: Vec<&str> = text.split(' ').collect();
-        for start in 1..words.len() {
-            let s: Vec<u16> = format!("…{}", words[start..].join(" ")).encode_utf16().collect();
-            if self.text_width(&s) <= max {
-                return s;
-            }
-        }
-        // One huge word: its last characters.
-        let chars: Vec<char> = text.chars().collect();
-        for start in 1..chars.len() {
-            let s: Vec<u16> = format!("…{}", chars[start..].iter().collect::<String>()).encode_utf16().collect();
-            if self.text_width(&s) <= max {
-                return s;
-            }
-        }
-        Vec::new()
     }
 
-    /// Draw the pill with `text`; returns its width.
+    /// Draw the pill; returns its width in px.
     fn render(&mut self, text: &str, kind: CaptionKind, t: f32) -> i32 {
         let s = self.scale;
-        let (pad, dot_r, gap) = ((16.0 * s) as i32, 3.5 * s, (10.0 * s) as i32);
-        let max_text = self.bw - 2 * pad - (2.0 * dot_r) as i32 - gap;
-        let placeholder = text.trim().is_empty();
-        let shown = if placeholder { "Listening…".to_string() } else { text.trim().to_string() };
-        let line = self.fit(&shown, max_text);
-        let tw = self.text_width(&line);
-        let w = (2 * pad + (2.0 * dot_r) as i32 + gap + tw).min(self.bw).max((120.0 * s) as i32);
+        if self.theme_checked.is_none_or(|c| c.elapsed() > Duration::from_secs(1)) {
+            self.theme = theme();
+            self.theme_checked = Some(Instant::now());
+        }
+        let theme = self.theme;
+        if self.laid_out.as_ref().is_none_or(|(tx, k, th, _)| tx != text || *k != kind || *th != theme) {
+            let layout = look::layout(kind, text, theme, &|x| self.extent(x).cx as f64 / s as f64);
+            self.laid_out = Some((text.to_string(), kind, theme, layout));
+        }
+        let Some((_, _, _, layout)) = self.laid_out.clone() else { return 0 };
+        let colors = theme.colors();
+        let w = ((layout.w as f32 * s).round() as i32).min(self.bw);
         let h = self.bh;
         let px = unsafe { std::slice::from_raw_parts_mut(self.pixels, (self.bw * self.bh) as usize) };
         px.fill(0);
-        // Text first, white on black: its luminance is the coverage.
-        let tx = pad + (2.0 * dot_r) as i32 + gap;
-        let mut size = SIZE::default();
-        unsafe {
-            let _ = GetTextExtentPoint32W(self.dc, &line, &mut size);
-            let _ = TextOutW(self.dc, tx, (h - size.cy) / 2, &line);
+        // Text first, white on black: its luminance is the coverage. Each
+        // item's colour by where it is across.
+        let mut inks: Vec<(i32, i32, Rgb)> = Vec::new();
+        let (mut caps, mut glyph) = (Vec::new(), None);
+        for p in &layout.items {
+            let (x0, x1) = ((p.x as f32 * s).round() as i32, ((p.x + p.w) as f32 * s).round() as i32);
+            match &p.item {
+                Item::Text(tx, c) => {
+                    let size = self.extent(tx);
+                    self.text_out(x0, (h - size.cy) / 2, tx);
+                    inks.push((x0, x1 + 2, *c));
+                }
+                Item::Cap(label) => {
+                    unsafe { SelectObject(self.dc, self.cap_font.into()) };
+                    let size = self.extent(label);
+                    self.text_out(x0 + (x1 - x0 - size.cx) / 2, (h - size.cy) / 2, label);
+                    unsafe { SelectObject(self.dc, self.font.into()) };
+                    inks.push((x0, x1, colors.cap_text));
+                    caps.push((x0 as f32, (x1 - x0) as f32));
+                }
+                Item::Glyph(g) => glyph = Some((*g, x0)),
+            }
         }
-        let text_alpha = match (kind, placeholder) {
-            (_, true) => 0.45,
-            (CaptionKind::Partial, _) => 0.72,
-            _ => 1.0,
-        };
-        let text_rgb = if kind == CaptionKind::Asking { (253.0, 230.0, 138.0) } else { (250.0, 250.0, 250.0) };
-        let dot_rgb = match kind {
-            CaptionKind::Heard => (250.0, 250.0, 250.0),
-            CaptionKind::Asking => (253.0, 230.0, 138.0),
-            _ => palette(t * 0.35),
-        };
-        let (dcx, dcy) = (pad as f32 + dot_r, h as f32 / 2.0);
-        let radius = h as f32 / 2.0;
-        let bg = (11.0f32, 11.0f32, 13.0f32, 0.92f32);
+        let glyph = glyph.map(|(g, x0)| {
+            let (gw, gh, gpx) = look::paint_glyph(g, t, s);
+            (x0, (h - gh as i32) / 2, gw as i32, gh as i32, gpx)
+        });
+        let (fw, fh) = (w as f32, h as f32);
+        let radius = fh / 2.0;
+        let (cap_h, cap_r) = (look::CAP_H as f32 * s, look::CAP_R as f32 * s);
+        let cap_y = (fh - cap_h) / 2.0;
         for y in 0..h {
             for x in 0..w {
                 let i = (y * self.bw + x) as usize;
-                let cov_text = (px[i] & 0xFF) as f32 / 255.0 * text_alpha;
-                // Pill: rounded rectangle (a stadium), 1 px antialiased edge.
+                let text_cov = (px[i] & 0xFF) as f32 / 255.0;
                 let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-                let cx = fx.clamp(radius, w as f32 - radius);
-                let d = ((fx - cx).powi(2) + (fy - radius).powi(2)).sqrt();
-                let cov_pill = (radius - d + 0.5).clamp(0.0, 1.0);
-                if cov_pill <= 0.0 {
+                // The pill.
+                let cov = (0.5 - rounded(fx, fy, 0.0, 0.0, fw, fh, radius)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
                     px[i] = 0;
                     continue;
                 }
-                let dd = ((fx - dcx).powi(2) + (fy - dcy).powi(2)).sqrt();
-                let cov_dot = (dot_r - dd + 0.5).clamp(0.0, 1.0);
-                // Straight colour: background, then the dot, then the text over it.
-                let (mut r, mut g, mut b) = (bg.0, bg.1, bg.2);
-                let mix = |c: (f32, f32, f32), k: f32, r: &mut f32, g: &mut f32, b: &mut f32| {
-                    *r += (c.0 - *r) * k;
-                    *g += (c.1 - *g) * k;
-                    *b += (c.2 - *b) * k;
-                };
-                mix(dot_rgb, cov_dot, &mut r, &mut g, &mut b);
-                mix(text_rgb, cov_text, &mut r, &mut g, &mut b);
-                let a = bg.3 + (1.0 - bg.3) * cov_text.max(cov_dot);
-                let a = a * cov_pill;
-                px[i] = ((a * 255.0) as u32) << 24 | ((r * a) as u32) << 16 | ((g * a) as u32) << 8 | (b * a) as u32;
+                let mut c = Px::of(colors.solid.0, colors.solid.1 * cov);
+                // Key caps.
+                for (cx, cw) in &caps {
+                    let o = (0.5 - rounded(fx, fy, *cx, cap_y, *cw, cap_h, cap_r)).clamp(0.0, 1.0);
+                    if o > 0.0 {
+                        c = Px::of(colors.cap.0, colors.cap.1 * o * cov).over(c);
+                    }
+                }
+                // The glyph.
+                if let Some((gx, gy, gw, gh, gpx)) = &glyph
+                    && (*gx..gx + gw).contains(&x)
+                    && (*gy..gy + gh).contains(&y)
+                {
+                    c = Px::from_bgra(gpx[((y - gy) * gw + x - gx) as usize]).over(c);
+                }
+                if text_cov > 0.0
+                    && let Some((_, _, ink)) = inks.iter().find(|(a, b, _)| (*a..*b).contains(&x))
+                {
+                    c = Px::of(*ink, text_cov).over(c);
+                }
+                px[i] = c.bgra();
             }
         }
         w
     }
 
     fn present(&mut self, w: i32, alpha: f32) {
-        let top = (14.0 * self.scale) as i32;
+        let top = (look::TOP as f32 * self.scale) as i32;
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (alpha.clamp(0.0, 1.0) * 255.0) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
         let dst = POINT { x: (self.screen_w - w) / 2, y: top };
         let size = SIZE { cx: w, cy: self.bh };
@@ -324,6 +407,8 @@ impl Painter {
         let mut alpha = 0.0f32;
         let mut hide_at: Option<Instant> = None;
         let mut prev = Instant::now();
+        // What's on screen (no need to draw again while it's still).
+        let mut drawn: Option<(String, CaptionKind, i32)> = None;
         loop {
             let animating = visible || alpha > 0.0;
             let cmd = if animating {
@@ -338,19 +423,8 @@ impl Painter {
                     Err(_) => return,
                 }
             };
-            match cmd {
-                Some(Cmd::Show(t, k)) => {
-                    text = t;
-                    kind = k;
-                    visible = true;
-                    hide_at = None;
-                }
-                Some(Cmd::HideAfter(d)) => hide_at = Some(Instant::now() + d),
-                Some(Cmd::Quit) => return,
-                None => {}
-            }
-            // Drain anything else queued: only the latest text matters.
-            while let Ok(c) = rx.try_recv() {
+            // Anything else queued too: only the latest text matters.
+            for c in cmd.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                 match c {
                     Cmd::Show(t, k) => {
                         text = t;
@@ -376,9 +450,14 @@ impl Painter {
             }
             if alpha <= 0.0 {
                 self.hide();
+                drawn = None;
                 continue;
             }
-            let w = self.render(&text, kind, start.elapsed().as_secs_f32());
+            let w = match &drawn {
+                Some((t, k, w)) if *t == text && *k == kind && !kind.animated() => *w,
+                _ => self.render(&text, kind, start.elapsed().as_secs_f32()),
+            };
+            drawn = Some((text.clone(), kind, w));
             self.present(w, alpha);
             unsafe {
                 let mut msg = MSG::default();
@@ -396,6 +475,7 @@ impl Drop for Painter {
         unsafe {
             SelectObject(self.dc, self.old_font);
             let _ = DeleteObject(self.font.into());
+            let _ = DeleteObject(self.cap_font.into());
             SelectObject(self.dc, self.old_bitmap);
             let _ = DeleteObject(self.bitmap);
             let _ = DeleteDC(self.dc);
@@ -403,4 +483,3 @@ impl Drop for Painter {
         }
     }
 }
-

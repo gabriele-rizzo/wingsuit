@@ -10,9 +10,47 @@ pub mod words {
     pub const TRAY: &str = "menu bar";
     pub const COMPUTER: &str = "Mac";
     /// Where the menu-bar item is.
-    pub const TRAY_WHERE: &str = "top-right, the white dot";
+    pub const TRAY_WHERE: &str = "at the top right";
     /// Something to say on the "Try it" step.
     pub const TRY_SAYING: &str = "\"open Safari\" or \"press clear\" in Calculator";
+    /// The back button's shortcut, as told to screen readers.
+    pub const BACK_SHORTCUT: &str = "Meta+[";
+    /// The Return key on a key cap.
+    pub const RETURN: &str = "\u{21b5}";
+}
+
+/// The window's back and next buttons, in Liquid Glass (macOS 26+; older
+/// macOS: None, and the app draws its own).
+pub mod nav {
+    pub use wingsuit_macos::glass::{Press, take_press};
+
+    pub struct Nav(wingsuit_macos::glass::Nav);
+
+    impl Nav {
+        pub fn attach(window: &gpui_kit::Window) -> Option<Nav> {
+            // (Development: WINGSUIT_NO_GLASS=1 shows the buttons Windows gets.)
+            if std::env::var_os("WINGSUIT_NO_GLASS").is_some() {
+                return None;
+            }
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let handle = HasWindowHandle::window_handle(window).ok()?;
+            match handle.as_raw() {
+                // (The window's own view, alive as long as the window.)
+                RawWindowHandle::AppKit(h) => unsafe { wingsuit_macos::glass::Nav::attach(h.ns_view.as_ptr()) }.map(Nav),
+                _ => None,
+            }
+        }
+
+        /// Development: to the front ("front") or a real click ("back", "next").
+        pub fn send_test_input(&self, what: &str) {
+            self.0.send_test_input(what);
+        }
+
+        /// Back shown or not; next: (label, key, enabled), None hides it.
+        pub fn set(&self, back: bool, next: Option<(&str, Option<&str>, bool)>) {
+            self.0.set(back, next);
+        }
+    }
 }
 
 /// Idle and paused menu-bar icons are template images (macOS tints them for

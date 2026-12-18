@@ -87,8 +87,14 @@ enum Command {
         #[arg(long)]
         ripple: bool,
     },
-    /// Show the live caption with sample text (no microphone, no model).
-    CaptionDemo,
+    /// Show the live caption with sample text in each of its states (no
+    /// microphone, no model).
+    CaptionDemo {
+        /// Show only this state for 6 s: partial, heard, working, asking,
+        /// confirm, stop-hint, done, failed, stopped.
+        #[arg(long)]
+        only: Option<String>,
+    },
     /// Put the mouse cursor back if a crash left it hidden.
     RestoreCursor,
     /// Measure snapshot speed and size for every visible top-level window.
@@ -445,22 +451,9 @@ async fn main() -> Result<()> {
             eval(tasks, only, tag, runs, voice, memory, keep_session, compare, label, out, list, agent).await
         }
         Command::Demo { target, interval } => mac::demo(&target, interval),
-        Command::CaptionDemo => {
-            use wingsuit_macos::caption::{Caption, CaptionKind};
-            let c = Caption::start()?;
-            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-            c.show("", CaptionKind::Partial);
-            pause(900);
-            for p in ["open", "open the", "open the calculator", "open the calculator and work out"] {
-                c.show(p, CaptionKind::Partial);
-                pause(450);
-            }
-            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Working);
-            pause(1600);
-            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Heard);
-            c.hide_after(std::time::Duration::from_millis(1200));
-            pause(1700);
-            Ok(())
+        Command::CaptionDemo { only } => {
+            let c = wingsuit_macos::caption::Caption::start()?;
+            caption_demo(&|t, k| c.show(t, k), &|d| c.hide_after(d), only.as_deref())
         }
         Command::GlowDemo { seconds, ripple } => {
             use wingsuit_macos::glow::{Glow, GlowMode};
@@ -502,22 +495,9 @@ async fn main() -> Result<()> {
         Command::Demo { target, interval } => win::demo(&target, interval),
         Command::Act { line, target } => win::act(&line, &target),
         Command::Watch { target, seconds, acts } => win::watch(&target, seconds, &acts),
-        Command::CaptionDemo => {
-            use wingsuit_windows::caption::{Caption, CaptionKind};
-            let c = Caption::start()?;
-            let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-            c.show("", CaptionKind::Partial);
-            pause(900);
-            for p in ["open", "open the", "open the calculator", "open the calculator and work out"] {
-                c.show(p, CaptionKind::Partial);
-                pause(450);
-            }
-            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Working);
-            pause(1600);
-            c.show("Open the calculator and work out 12 times 9.", CaptionKind::Heard);
-            c.hide_after(std::time::Duration::from_millis(1200));
-            pause(1700);
-            Ok(())
+        Command::CaptionDemo { only } => {
+            let c = wingsuit_windows::caption::Caption::start()?;
+            caption_demo(&|t, k| c.show(t, k), &|d| c.hide_after(d), only.as_deref())
         }
         Command::GlowDemo { seconds, ripple } => {
             use wingsuit_windows::glow::{Glow, GlowMode};
@@ -1601,4 +1581,42 @@ mod voice {
         let opts = win::RunOptions::from_args(agent, Some(speech_end));
         win::run(&text, target, provider, opts).await
     }
+}
+
+/// `caption-demo`: every state of the caption in turn, as a command goes
+/// (or only `only`, held for 6 s).
+#[cfg(any(windows, target_os = "macos"))]
+fn caption_demo(show: &dyn Fn(&str, wingsuit_core::look::CaptionKind), hide: &dyn Fn(std::time::Duration), only: Option<&str>) -> anyhow::Result<()> {
+    use wingsuit_core::look::CaptionKind as K;
+    let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let sample = |k: K| match k {
+        K::Partial => "open my last invoice and send",
+        K::Heard => "Open my last invoice and send it to Marco",
+        K::Working => "Opening Mail…",
+        K::Asking => "Which Marco: Rossi or Bianchi?",
+        K::Confirm => "Send this email to Marco?",
+        K::StopHint => "",
+        K::Done => "Sent to Marco Rossi",
+        K::Failed => "Couldn't find the Send button",
+        K::Stopped => "",
+    };
+    if let Some(name) = only {
+        let k = K::parse(name).ok_or_else(|| anyhow::anyhow!("no caption state \"{name}\""))?;
+        show(sample(k), k);
+        pause(6000);
+        return Ok(());
+    }
+    show("", K::Partial);
+    pause(900);
+    for p in ["open", "open my", "open my last invoice", "open my last invoice and send"] {
+        show(p, K::Partial);
+        pause(450);
+    }
+    for k in [K::Heard, K::Working, K::Asking, K::Confirm, K::StopHint, K::Done, K::Failed, K::Stopped] {
+        show(sample(k), k);
+        pause(1400);
+    }
+    hide(std::time::Duration::ZERO);
+    pause(500);
+    Ok(())
 }

@@ -19,6 +19,29 @@ pub enum State {
     Asking,
 }
 
+/// How a command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// It said why it couldn't.
+    Failed,
+    /// Stopped by the user.
+    Stopped,
+    /// Ended without finishing or saying why.
+    Unfinished,
+}
+
+/// One thing the user asked for (this session).
+#[derive(Debug, Clone)]
+pub struct Command {
+    pub text: String,
+    pub at: Instant,
+    /// None while it's being carried out.
+    pub outcome: Option<Outcome>,
+    /// What Wingsuit said about it.
+    pub note: Option<String>,
+}
+
 /// What the UI shows.
 #[derive(Debug, Clone)]
 pub struct Status {
@@ -27,6 +50,8 @@ pub struct Status {
     pub partial: Option<String>,
     pub last_action: Option<String>,
     pub question: Option<String>,
+    /// The commands heard, oldest first (the last 30).
+    pub history: VecDeque<Command>,
     pub log: VecDeque<String>,
     pub error: Option<String>,
     pub commands: u32,
@@ -40,11 +65,47 @@ impl Default for Status {
             partial: None,
             last_action: None,
             question: None,
+            history: VecDeque::new(),
             log: VecDeque::new(),
             error: None,
             commands: 0,
         }
     }
+}
+
+/// Sample status for `--preview demo`: a few commands, and a state that
+/// changes every 3 s (`t`: seconds).
+pub fn demo_status(t: f32) -> Status {
+    let at = |secs: u64| Instant::now().checked_sub(Duration::from_secs(secs)).unwrap_or_else(Instant::now);
+    let command = |text: &str, secs: u64, outcome: Outcome, note: Option<&str>| Command { text: text.into(), at: at(secs), outcome: Some(outcome), note: note.map(Into::into) };
+    let mut s = Status {
+        state: State::Idle,
+        commands: 4,
+        history: VecDeque::from([
+            command("Open my last invoice and send it to Marco", 840, Outcome::Done, Some("Sent to Marco Rossi")),
+            command("Turn on Wi-Fi", 300, Outcome::Done, Some("Wi-Fi is already on")),
+            command("Delete the draft", 95, Outcome::Stopped, None),
+            command("Press send", 20, Outcome::Failed, Some("Couldn't find the Send button")),
+        ]),
+        ..Default::default()
+    };
+    match (t / 3.0) as u32 % 4 {
+        1 => {
+            s.state = State::Listening;
+            s.partial = Some("open my last invoice and".into());
+        }
+        2 => {
+            s.state = State::Working;
+            s.heard = Some("Open my last invoice and send it to Marco".into());
+            s.last_action = Some("opened Mail".into());
+        }
+        3 => {
+            s.state = State::Asking;
+            s.question = Some("Which Marco: Rossi or Bianchi?".into());
+        }
+        _ => {}
+    }
+    s
 }
 
 /// `wingsuit.log` in Wingsuit's data folder (%APPDATA%\wingsuit,
@@ -162,6 +223,12 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
             // conversation also ends after this long quiet after a command.
             const QUIET_ENDS: Duration = Duration::from_secs(12);
             let mut quiet_since: Option<Instant> = None;
+            // This command: what Wingsuit said about it (shown when it ends),
+            // and whether the stop hint is up.
+            let mut said: Option<String> = None;
+            let mut hinted = false;
+            // Moving the mouse stops the agent only while its cursor shows.
+            let hint = if agent.no_overlay { "to stop" } else { "" };
             loop {
                 let ev = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await;
                 if quiet_since.is_some_and(|t| t.elapsed() >= QUIET_ENDS) {
@@ -212,9 +279,16 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                     }
                     AgentEvent::Heard(t) => {
                         cap(&|c| c.show(t, CaptionKind::Working));
+                        said = None;
+                        hinted = false;
                         s.heard = Some(t.clone());
                         s.partial = None;
+                        s.last_action = None;
                         s.commands += 1;
+                        s.history.push_back(Command { text: t.clone(), at: Instant::now(), outcome: None, note: None });
+                        while s.history.len() > 30 {
+                            s.history.pop_front();
+                        }
                         None
                     }
                     AgentEvent::Working(_) => {
@@ -223,10 +297,21 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                         None
                     }
                     AgentEvent::Acting(a) => {
+                        // Once it starts clicking: how to stop it.
+                        if !hinted {
+                            hinted = true;
+                            cap(&|c| c.show(hint, CaptionKind::StopHint));
+                        }
                         s.last_action = Some(a.clone());
                         None
                     }
-                    AgentEvent::Asking(q) | AgentEvent::Confirm(q) => {
+                    AgentEvent::Confirm(q) => {
+                        cap(&|c| c.show(q, CaptionKind::Confirm));
+                        s.state = State::Asking;
+                        s.question = Some(q.clone());
+                        None
+                    }
+                    AgentEvent::Asking(q) => {
                         cap(&|c| c.show(q, CaptionKind::Asking));
                         s.state = State::Asking;
                         s.question = Some(q.clone());
@@ -242,18 +327,40 @@ fn run(activation: Activation, agent: AgentConfig, stop: Arc<AtomicBool>, status
                         None
                     }
                     AgentEvent::Say(t) => {
+                        said = Some(t.clone());
                         s.log.push_back(format!("wingsuit: {t}"));
                         None
                     }
-                    AgentEvent::Finished { .. } => {
+                    AgentEvent::Finished { finished, stopped } => {
                         s.state = State::Idle;
                         s.question = None;
                         quiet_since = Some(Instant::now());
-                        if let Some(h) = &s.heard {
-                            let h = h.clone();
-                            cap(&|c| c.show(&h, CaptionKind::Heard));
+                        hinted = false;
+                        // How it ended: done (what it said, else what was
+                        // asked), stopped, or what went wrong; else (it let the
+                        // speech go) what was heard.
+                        let heard = s.heard.clone().unwrap_or_default();
+                        let said = said.take();
+                        let outcome = match (finished, stopped, &said) {
+                            (_, true, _) => Outcome::Stopped,
+                            (true, _, _) => Outcome::Done,
+                            (false, false, Some(_)) => Outcome::Failed,
+                            (false, false, None) => Outcome::Unfinished,
+                        };
+                        if let Some(c) = s.history.back_mut().filter(|c| c.outcome.is_none()) {
+                            c.outcome = Some(outcome);
+                            c.note = said.clone();
                         }
-                        cap(&|c| c.hide_after(Duration::from_millis(1500)));
+                        let (text, kind) = match outcome {
+                            Outcome::Stopped => (String::new(), CaptionKind::Stopped),
+                            Outcome::Done => (said.unwrap_or(heard), CaptionKind::Done),
+                            Outcome::Failed => (said.unwrap_or_default(), CaptionKind::Failed),
+                            Outcome::Unfinished => (heard, CaptionKind::Heard),
+                        };
+                        cap(&|c| {
+                            c.show(&text, kind);
+                            c.hide_after(Duration::from_millis(if kind == CaptionKind::Failed { 3000 } else { 1800 }));
+                        });
                         None
                     }
                     AgentEvent::FollowUpEnded => {

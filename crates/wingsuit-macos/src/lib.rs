@@ -11,6 +11,7 @@ pub mod apps;
 pub mod ax;
 pub mod caption;
 pub mod events;
+pub mod glass;
 pub mod glow;
 pub mod input;
 pub mod speech;

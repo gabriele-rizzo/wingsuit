@@ -28,4 +28,6 @@ windows = { workspace = true, features = ["Win32_UI_Input_KeyboardAndMouse", "Wi
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wingsuit-macos = { path = "../wingsuit-macos" }
+# The window's view, for the glass buttons.
+raw-window-handle = "0.6"
 libc = "0.2"

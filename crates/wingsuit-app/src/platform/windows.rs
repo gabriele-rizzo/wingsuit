@@ -14,9 +14,41 @@ pub mod words {
     pub const TRAY: &str = "tray";
     pub const COMPUTER: &str = "PC";
     /// Where the tray icon is.
-    pub const TRAY_WHERE: &str = "bottom-right, the white dot";
+    pub const TRAY_WHERE: &str = "at the bottom right";
     /// Something to say on the "Try it" step.
     pub const TRY_SAYING: &str = "\"open the start menu\" or \"press clear\" in Calculator";
+    /// The back button's shortcut, as told to screen readers.
+    pub const BACK_SHORTCUT: &str = "Alt+ArrowLeft";
+    /// The Return key on a key cap.
+    pub const RETURN: &str = "Enter";
+}
+
+/// The window's back and next buttons: Windows has no glass to put under
+/// them, so the app draws them itself (`attach` is None).
+pub mod nav {
+    // (Never sent here: the app's own buttons handle their clicks.)
+    #[allow(dead_code)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Press {
+        Back,
+        Next,
+    }
+
+    pub fn take_press() -> Option<Press> {
+        None
+    }
+
+    pub struct Nav;
+
+    impl Nav {
+        pub fn attach(_window: &gpui_kit::Window) -> Option<Nav> {
+            None
+        }
+
+        pub fn set(&self, _back: bool, _next: Option<(&str, Option<&str>, bool)>) {}
+
+        pub fn send_test_input(&self, _what: &str) {}
+    }
 }
 
 /// Tray icons are drawn in full colour (no template images on Windows).

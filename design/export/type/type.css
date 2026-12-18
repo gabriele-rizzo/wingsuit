@@ -1,0 +1,21 @@
+/* Wingsuit type: Geist for the interface, Geist Mono for live text, keys and labels,
+   Montserrat for the wordmark only. All three are free under the SIL Open Font License.
+   Web: https://fonts.google.com/specimen/Geist  ·  /Geist+Mono  ·  /Montserrat */
+
+@import url("https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Montserrat:wght@600&display=swap");
+
+:root {
+  --font-ui: "Geist", system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  --font-wordmark: "Montserrat", sans-serif;
+}
+
+.display  { font: 500 40px/46px var(--font-ui); letter-spacing: -0.02em; }
+.title    { font: 500 22px/28px var(--font-ui); }
+.body     { font: 400 14px/21px var(--font-ui); }
+.small    { font: 400 12px/17px var(--font-ui); }
+.label    { font: 400 11px/15px var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; }
+.live     { font: 400 15px/22px var(--font-mono); }   /* home status, transcript */
+.caption  { font: 400 13px/18px var(--font-mono); }   /* on-screen caption pill */
+.key      { font: 400 12px/16px var(--font-mono); }   /* key caps */
+.wordmark { font: 600 1em/1 var(--font-wordmark); letter-spacing: -0.02em; }
