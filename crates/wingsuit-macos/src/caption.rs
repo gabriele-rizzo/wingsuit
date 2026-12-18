@@ -100,6 +100,9 @@ mod view {
 
     /// The system's appearance.
     fn theme() -> Theme {
+        if let Some(t) = look::theme_override() {
+            return t;
+        }
         if crate::permissions::dark_mode() { Theme::Dark } else { Theme::Light }
     }
 

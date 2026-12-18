@@ -432,6 +432,16 @@ pub fn paint_glyph(g: Glyph, t: f32, scale: f32) -> (usize, usize, Vec<u32>) {
     (w, h, px)
 }
 
+/// Development: `WINGSUIT_CAPTION_THEME=light` (or `dark`) shows the
+/// caption in that theme whatever the system's is.
+pub fn theme_override() -> Option<Theme> {
+    match std::env::var("WINGSUIT_CAPTION_THEME").ok()?.trim() {
+        "light" => Some(Theme::Light),
+        "dark" => Some(Theme::Dark),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

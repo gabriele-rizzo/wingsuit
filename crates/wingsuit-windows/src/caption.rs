@@ -103,6 +103,9 @@ fn register_font() {
 
 /// The system's theme (the taskbar's: SystemUsesLightTheme).
 fn theme() -> Theme {
+    if let Some(t) = wingsuit_core::look::theme_override() {
+        return t;
+    }
     let mut light = 0u32;
     let mut size = size_of::<u32>() as u32;
     let r = unsafe {

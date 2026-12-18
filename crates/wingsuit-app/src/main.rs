@@ -74,13 +74,14 @@ struct Access {
     checked: Option<std::time::Instant>,
 }
 
-/// `--preview home`, `--preview demo` or `--preview 0`..`7` (an
+/// `--preview home`, `--preview demo`, `--preview access` (macOS took
+/// permissions back) or `--preview 0`..`7` (an
 /// onboarding step).
 fn preview_arg() -> Option<Page> {
     let args: Vec<String> = std::env::args().collect();
     let i = args.iter().position(|a| a == "--preview")?;
     match args.get(i + 1).map(String::as_str) {
-        Some("home") | Some("demo") | None => Some(Page::Home),
+        Some("home") | Some("demo") | Some("access") | None => Some(Page::Home),
         Some(n) => n.parse::<usize>().ok().map(|s| Page::Onboarding(s.min(STEPS.len() - 1))),
     }
 }
@@ -160,7 +161,7 @@ fn main() {
         let settings = AppSettings::load();
         let preview = preview_arg();
         if preview.is_some() {
-            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: !demo(), window: None, preview, instance: None, access: Access::default() });
+            cx.set_global(Shared { settings, service: Service::new(), tray: None, paused: !demo(), window: None, preview, instance: None, access: Access { page: std::env::args().any(|a| a == "access"), ..Access::default() } });
             open_main_window(cx);
             return;
         }
@@ -671,14 +672,9 @@ impl Render for MainView {
         }
         let access = cx.global::<Shared>().access.page;
         if access {
-            if let Some(nav) = &self.nav {
-                nav.set(None, None);
-            }
-            return root
-                .flex()
-                .flex_col()
-                .child(self.title_bar(Some("Access".to_string()), window, cx))
-                .child(div().flex_1().min_h_0().flex().flex_col().child(self.access(cx)));
+            let content = self.access(cx);
+            let bar = div().absolute().top_0().left_0().right_0().child(self.title_bar(None, window, cx));
+            return self.with_nav(root.child(content).child(bar), None, None, window, cx);
         }
         // Home: the page scrolls under a plain strip that keeps the window's
         // buttons clear of it.
@@ -788,36 +784,6 @@ fn column() -> Div {
     div().w_full().max_w(px(ui::COLUMN + 64.0)).mx_auto().px_8().flex().flex_col()
 }
 
-/// A page with a heading: an optional line above it ("Step 2 of 7"), the
-/// heading, a lead paragraph, then `content`, scrolling when it's taller
-/// than the window; `footer` stays at the bottom.
-#[cfg(target_os = "macos")]
-fn page(eyebrow: Option<String>, heading: &str, lead: &str, content: impl IntoElement, footer: Option<Div>) -> Div {
-    let mut head = div().flex().flex_col().gap_2();
-    if let Some(e) = eyebrow {
-        head = head.child(ui::label(&e));
-    }
-    head = head.child(ui::title(heading.to_string()));
-    if !lead.is_empty() {
-        head = head.child(ui::body(lead.to_string()));
-    }
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .child(div().flex_1().min_h_0().overflow_y_scrollbar().child(column().pt(px(36.0)).pb_8().gap_6().child(head).child(content)))
-        .children(footer)
-}
-
-/// A page's footer: a hairline, then `start` and `end` at the column's edges.
-#[cfg(target_os = "macos")]
-fn footer(start: impl IntoElement, end: impl IntoElement) -> Div {
-    div()
-        .flex_none()
-        .border_t_1()
-        .border_color(rgb(ui::LINE))
-        .child(column().child(div().h(px(60.0)).flex().items_center().justify_between().child(start).child(end)))
-}
 
 /// What the bottom-right button does on this page: its label, whether it
 /// can be pressed now, and what pressing it (or Return) does. It's the next
@@ -1316,7 +1282,7 @@ impl MainView {
     /// updated or rebuilt): what to turn on again. Listening resumes by
     /// itself once the required ones are on (see `check_access`).
     #[cfg(target_os = "macos")]
-    fn access(&mut self, cx: &mut Context<Self>) -> Div {
+    fn access(&mut self, cx: &mut Context<Self>) -> AnyElement {
         use platform::permissions::Permission;
         let access = &cx.global::<Shared>().access;
         let waiting = access.blocking.join(", ");
@@ -1332,28 +1298,24 @@ impl MainView {
         } else {
             div().flex().gap_3().items_center().child(ui::pill("Listening", Tone::Ok)).child(ui::body("Wingsuit works again; without Screen Recording it can't see the screen."))
         };
-        let bottom = (!blocked).then(|| {
-            footer(
-                div(),
-                Button::new("access-skip").primary().label("Continue without it").on_click(cx.listener(|_, _, _, cx| {
-                    cx.global_mut::<Shared>().access.page = false;
-                    cx.notify();
-                })),
-            )
+        // Bottom right: the first needed permission that's off, then (only
+        // the optional one left) going on without it.
+        let needed = [(Permission::Accessibility, "Accessibility"), (Permission::Microphone, "microphone"), (Permission::SpeechRecognition, "speech recognition")];
+        self.next = Some(match needed.into_iter().find(|(p, _)| !platform::permissions::granted(*p)) {
+            Some((p, name)) => NextStep::new(format!("Allow {name}"), move |v, _, _| v.ask(p)),
+            None => NextStep::new("Continue without it", |_, _, cx| cx.global_mut::<Shared>().access.page = false),
         });
-        page(
-            None,
+        stage(
             "Wingsuit needs access again",
             "macOS turned off some of Wingsuit's permissions, as it does when the app is updated. Turn them back on; Wingsuit starts listening again by itself.",
-            div().flex().flex_col().gap_4().child(ui::group(rows)).child(state),
-            bottom,
+            div().flex().flex_col().gap_4().child(ui::group(rows)).child(div().flex().justify_center().child(state)),
         )
     }
 
     /// Windows asks for no permissions: never shown.
     #[cfg(not(target_os = "macos"))]
-    fn access(&mut self, _cx: &mut Context<Self>) -> Div {
-        div()
+    fn access(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
     }
 
     /// macOS: one permission with its live status, or a button that shows
