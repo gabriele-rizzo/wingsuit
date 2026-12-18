@@ -3,6 +3,7 @@
 #
 #   scripts/bundle-macos.sh            # -> <target>/release/Wingsuit.app
 #   scripts/bundle-macos.sh --install  # ...and copy it to ~/Applications
+#                                      # (a running Wingsuit is restarted)
 #
 # Signed ad hoc by default: macOS then ties the permissions (Accessibility,
 # Screen Recording, ...) to this exact build, so a rebuilt app asks again.
@@ -41,9 +42,22 @@ codesign --force --sign "${WINGSUIT_SIGN_IDENTITY:--}" --identifier dev.wingsuit
 codesign --verify "$app"
 
 if [[ $install == 1 ]]; then
+    # A Wingsuit that's running keeps its old code: quit it now and open the
+    # new one afterwards (it holds the menu-bar icon, the mic and the agent).
+    running=0
+    if pgrep -xq Wingsuit; then
+        running=1
+        osascript -e 'tell application id "dev.wingsuit.app" to quit' >/dev/null 2>&1 || true
+        for _ in $(seq 1 30); do pgrep -xq Wingsuit || break; sleep 0.2; done
+        pkill -x Wingsuit 2>/dev/null || true
+    fi
     mkdir -p "$HOME/Applications"
     rm -rf "$HOME/Applications/Wingsuit.app"
     cp -R "$app" "$HOME/Applications/Wingsuit.app"
     app="$HOME/Applications/Wingsuit.app"
+    if [[ $running == 1 ]]; then
+        open "$app"
+        echo "restarted Wingsuit"
+    fi
 fi
 echo "$app"
