@@ -964,12 +964,20 @@ impl MainView {
                 .border_color(rgba(0xffffff1f))
                 .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(rgba(0xffffff24))).active(|s| s.bg(rgba(0xffffff30))))
         };
+        // A screen reader's press runs the button's code itself: gpui's own
+        // fallback clicks the middle of the button, which on macOS lands on
+        // the glass button above it, outside gpui.
+        let this = cx.entity().downgrade();
         bar = bar.child(if back {
+            let view = this.clone();
             button("nav-back", "Back".into(), true)
                 .w(px(NAV_HEIGHT))
                 .aria_keyshortcuts(words::BACK_SHORTCUT)
                 .when(shown, |b| b.child(Icon::new(IconName::ChevronLeft).size(px(18.0)).text_color(rgb(ui::TEXT))))
                 .on_click(cx.listener(|v, _, _, cx| v.back(cx)))
+                .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    let _ = view.update(cx, |v, cx| v.back(cx));
+                })
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -1003,7 +1011,9 @@ impl MainView {
             }
             // Greyed out ("Checking…"): nothing to press, and it says why.
             bar = bar.child(if next.enabled {
-                b.on_click(cx.listener(|v, _, window, cx| v.run_next(window, cx)))
+                b.on_click(cx.listener(|v, _, window, cx| v.run_next(window, cx))).on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                    let _ = this.update(cx, |v, cx| v.run_next(window, cx));
+                })
             } else {
                 b.aria_description("Not available yet")
             });
