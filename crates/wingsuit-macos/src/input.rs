@@ -147,11 +147,16 @@ pub fn click(x: f64, y: f64, button: Button, count: i64) -> Result<()> {
     Ok(())
 }
 
+/// How far one wheel notch scrolls.
+const PIXELS_PER_NOTCH: i32 = 100;
+
 /// Mouse wheel at a point: positive notches scroll up.
 pub fn scroll(x: f64, y: f64, notches: i32) -> Result<()> {
     use core_graphics::event::ScrollEventUnit;
     move_to(x, y)?;
-    let e = CGEvent::new_scroll_event(source()?, ScrollEventUnit::LINE, 1, notches * 3, 0, 0).map_err(|_| anyhow!("can't create a scroll event"))?;
+    // In pixels: Chromium browsers (Helium, Chrome) ignore posted line
+    // scrolls entirely. 100 px a notch, like a Windows wheel notch (3 lines).
+    let e = CGEvent::new_scroll_event(source()?, ScrollEventUnit::PIXEL, 1, notches * PIXELS_PER_NOTCH, 0, 0).map_err(|_| anyhow!("can't create a scroll event"))?;
     e.post(CGEventTapLocation::HID);
     std::thread::sleep(Duration::from_millis(30));
     Ok(())

@@ -1000,7 +1000,18 @@ impl<'a> Engine<'a> {
             if self.agent.dry_run {
                 continue;
             }
-            match self.backend.execute(snap, a, id) {
+            // A reflex's pixel action (the wheel) is in the window's own
+            // pixels: a frame of the window at 1:1, with no image.
+            let win = snap.snapshot.root.rect;
+            let frame = (!win.is_empty()).then(|| wingsuit_core::vision::Frame {
+                png: std::sync::Arc::from(Vec::new()),
+                rgb: None,
+                width: (win.right - win.left) as u32,
+                height: (win.bottom - win.top) as u32,
+                screen: win,
+            });
+            let result = if pixel_of(a).is_some() { self.backend.execute_with(snap, a, id, frame.as_ref()) } else { self.backend.execute(snap, a, id) };
+            match result {
                 // "turn on Wi-Fi" when it's already on: the reflex says so instead of clicking.
                 Ok(Outcome::Say(t)) => {
                     log!("wingsuit: {t}");

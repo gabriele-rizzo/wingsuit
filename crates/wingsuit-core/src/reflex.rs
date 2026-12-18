@@ -58,7 +58,7 @@ pub fn plan(utterance: &str, snap: &Snapshot) -> Option<Plan> {
     }
     // Whole-utterance patterns that need a particular screen: a browser's
     // address bar, a calculator's buttons.
-    if let Some(p) = url_plan(utterance, snap).or_else(|| calc_plan(utterance, snap)) {
+    if let Some(p) = url_plan(utterance, snap).or_else(|| calc_plan(utterance, snap)).or_else(|| scroll_plan(utterance, snap)) {
         return Some(p);
     }
     let parts = split_commands(utterance);
@@ -1551,6 +1551,49 @@ fn url_plan(utterance: &str, snap: &Snapshot) -> Option<Plan> {
     Some(Plan { actions: vec![Action::Set { target: t, text: url.to_string() }, Action::Key(vec!["enter".into()])], summary: format!("go to {url} (address bar)") })
 }
 
+/// "scroll down", "scroll up a little bit", "scroll down a lot", "scorri giù
+/// un po'": the mouse wheel in the middle of the page (the largest web
+/// document; else the window). The point is in the window's own pixels
+/// (`Snapshot::root`'s rect at 1:1: the engine gives the action a frame of
+/// it). Only these words: "scroll to the comments" goes to the model.
+fn scroll_plan(utterance: &str, snap: &Snapshot) -> Option<Plan> {
+    const ALLOWED: &[&str] = &[
+        "down", "up", "a", "little", "bit", "lot", "more", "further", "some", "much", "the", "page", "giu", "giù", "su", "un", "po", "poco", "pochino", "di", "più",
+        "piu", "tanto", "ancora",
+    ];
+    let words = strip_fillers(utterance);
+    let (first, rest) = words.split_first()?;
+    if !matches!(first.as_str(), "scroll" | "scorri") || !rest.iter().all(|w| ALLOWED.contains(&w.as_str())) {
+        return None;
+    }
+    let has = |ws: &[&str]| rest.iter().any(|w| ws.contains(&w.as_str()));
+    let up = has(&["up", "su"]);
+    let notches = if has(&["lot", "much", "tanto"]) {
+        10
+    } else if has(&["little", "bit", "po", "poco", "pochino"]) {
+        3
+    } else {
+        5
+    };
+    let win = snap.root.rect;
+    if win.is_empty() {
+        return None;
+    }
+    fn largest_document(n: &UiNode, best: &mut Option<crate::ui::Rect>) {
+        let area = |r: &crate::ui::Rect| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+        if n.role == "Document" && !n.rect.is_empty() && best.as_ref().is_none_or(|b| area(&n.rect) > area(b)) {
+            *best = Some(n.rect);
+        }
+        n.children.iter().for_each(|c| largest_document(c, best));
+    }
+    let mut doc = None;
+    largest_document(&snap.root, &mut doc);
+    let (cx, cy) = doc.unwrap_or(win).center();
+    let (x, y) = ((cx - win.left) as f32, (cy - win.top) as f32);
+    let dir = if up { "up" } else { "down" };
+    Some(Plan { actions: vec![Action::Scroll(x, y, if up { notches } else { -notches })], summary: format!("scroll {dir} {notches} notches at ({cx}, {cy})") })
+}
+
 /// A host with a dot and a real-looking top-level domain, optional scheme
 /// and path: "example.com", "https://github.com/rust-lang/rust". Not file
 /// names ("notes.txt").
@@ -1977,6 +2020,25 @@ mod tests {
             window_title: "New Tab - Google Chrome".into(),
             root: node(0, "Window", "New Tab - Google Chrome", vec![el(13, "Button", "Back"), el(17, "Edit", "Address and search bar"), el(28, "Button", "Gabriele")]),
             node_count: 4,
+        }
+    }
+
+    #[test]
+    fn scrolling_uses_the_wheel_in_the_page() {
+        let mut s = chrome();
+        let rect = |left, top, right, bottom| crate::ui::Rect { left, top, right, bottom };
+        s.root.rect = rect(100, 50, 1100, 850);
+        let mut page = node(40, "Document", "YouTube", vec![]);
+        page.rect = rect(100, 150, 1100, 850);
+        s.root.children.push(page);
+        let one = |u: &str| plan(u, &s).map(|p| p.actions).unwrap_or_else(|| panic!("no plan for {u:?}"));
+        // The page's middle (600, 500), in the window's pixels.
+        assert_eq!(one("OK, can you scroll down a little bit?"), [Action::Scroll(500.0, 450.0, -3)]);
+        assert_eq!(one("scroll down"), [Action::Scroll(500.0, 450.0, -5)]);
+        assert_eq!(one("scroll up a lot"), [Action::Scroll(500.0, 450.0, 10)]);
+        assert_eq!(one("scorri giù un po'"), [Action::Scroll(500.0, 450.0, -3)]);
+        for u in ["scroll to the comments", "scroll down and click the first video", "scrolling"] {
+            assert!(plan(u, &s).is_none_or(|p| !matches!(p.actions[..], [Action::Scroll(..)])), "should not scroll for {u:?}");
         }
     }
 
