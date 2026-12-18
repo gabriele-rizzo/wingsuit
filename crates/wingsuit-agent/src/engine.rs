@@ -1740,7 +1740,10 @@ impl<'a> Engine<'a> {
                             m.push_str(&format!("You already worked on this instruction (earlier screenshots are gone). Steps so far:\n{}\n", history.join("\n")));
                         } else {
                             let how = if vision_steps > 0 { "it could see the screen too, but didn't get there" } else { "without seeing the screen" };
-                            m.push_str(&format!("A quicker assistant already tried ({how}):\n{}\n", history.join("\n")));
+                            m.push_str(&format!(
+                                "A quicker assistant already tried ({how}):\n{}\nSome of it may have worked: check the screen before redoing a step, and never repeat one that adds, saves, sends, posts or toggles something unless you can see it didn't take.\n",
+                                history.join("\n")
+                            ));
                         }
                     }
                 } else {
@@ -2445,7 +2448,11 @@ impl<'a> Engine<'a> {
             },
             None => None,
         };
-        let shown = id.and_then(|i| snap.snapshot.find(i)).map(|n| format!("{line} -> {}", label(n))).unwrap_or_else(|| line.to_string());
+        let shown = id
+            .and_then(|i| snap.snapshot.find(i))
+            .map(|n| format!("{line} -> {}", label(n)))
+            .or_else(|| pixel_hit(&action, frame, &snap.snapshot).map(|n| format!("{line} (on {})", label(n))))
+            .unwrap_or_else(|| line.to_string());
         // A disabled control does nothing: say so instead of "ok" (Haiku once
         // "cleared" the calculator with the disabled "Clear all memory").
         if matches!(action, Action::Click(_) | Action::DoubleClick(_) | Action::RightClick(_) | Action::Type { .. } | Action::Set { .. })
@@ -2722,6 +2729,24 @@ fn short_action(a: &Action) -> String {
 fn debug_replies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("WINGSUIT_DEBUG_REPLIES").is_some())
+}
+
+/// The named control a pixel click lands on, when the tree shows it: the
+/// step history then says what was clicked ("click_at 522 273 (on MenuItem
+/// \"Save to Watch later\")"), so a brain taking over knows what's done
+/// instead of redoing it. Big containers (a page, a pane) say nothing.
+fn pixel_hit<'s>(a: &Action, frame: Option<&wingsuit_core::vision::Frame>, snap: &'s Snapshot) -> Option<&'s wingsuit_core::UiNode> {
+    let (x, y) = match *a {
+        Action::ClickAt(x, y) | Action::DoubleClickAt(x, y) | Action::RightClickAt(x, y) => (x, y),
+        _ => return None,
+    };
+    let n = snap.node_at(frame?.to_screen(x, y))?;
+    (!n.name.trim().is_empty() && !is_container(&n.role)).then_some(n)
+}
+
+/// Roles that cover a whole area rather than one control.
+fn is_container(role: &str) -> bool {
+    matches!(role, "Window" | "Pane" | "Group" | "Document" | "WebArea" | "ScrollArea" | "Application" | "Custom" | "Tab" | "TabList" | "List" | "Table" | "Tree" | "Toolbar" | "MenuBar")
 }
 
 fn pixel_of(a: &Action) -> Option<(f32, f32)> {
@@ -3393,6 +3418,12 @@ mod tests {
         assert_eq!(x.feed("412 230"), None);
         assert_eq!(x.feed("</invoke>").as_deref(), Some("click_at 412 230"));
     }
+    #[test]
+    fn is_container_spares_controls() {
+        assert!(super::is_container("Document") && super::is_container("Pane") && super::is_container("Group"));
+        assert!(!super::is_container("MenuItem") && !super::is_container("Button") && !super::is_container("Hyperlink"));
+    }
+
     #[test]
     fn a_kept_session_hears_the_commands_it_missed() {
         // The smart brain typed x² (command 2); the vision brain then did
