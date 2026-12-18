@@ -244,6 +244,23 @@ fn is_cancel(text: &str) -> bool {
     hits > 0
 }
 
+/// The recap of `recent` (numbered commands) for a brain whose session last
+/// took part in command `told`, during command `now`: every entry when
+/// `all` (a fresh session), else only those after `told`.
+fn recap(recent: &VecDeque<(u64, String)>, now: u64, told: u64, all: bool) -> Option<String> {
+    let missed = |n: u64| n > told && n < now;
+    let lines: Vec<String> = recent.iter().filter(|(n, _)| all || missed(*n)).map(|(_, r)| format!("- {r}")).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let head = if all {
+        "Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):"
+    } else {
+        "Since your last turn, these commands were handled without you (most recent last; the screen may have changed, and follow-ups like \"no, actually…\" or \"another one\" refer to the latest):"
+    };
+    Some(format!("{head}\n{}\n", lines.join("\n")))
+}
+
 /// What the model is told about speech heard without the wake phrase. It comes
 /// seconds after the user's last command, so it is usually their next one:
 /// "Pawn 2G6" in a chess game, "Can you close all of these?" after a search
@@ -643,6 +660,10 @@ struct Brain {
     current_cap: u64,
     /// The cap is lifted for the current command (it kept needing more).
     cap_lifted: bool,
+    /// The last command (`Engine::commands`) this brain's session took part
+    /// in: later ones in `recent` were handled by the other brains, and it
+    /// hears about them before its next turn.
+    told: u64,
 }
 
 impl Brain {
@@ -667,7 +688,7 @@ impl Brain {
                 }
             }
         });
-        Ok(Self { name, tx, interrupter, screen: None, fields: (Vec::new(), false), context: 0, last_turn: None, budget, cap, current_cap: cap, cap_lifted: false })
+        Ok(Self { name, tx, interrupter, screen: None, fields: (Vec::new(), false), context: 0, last_turn: None, budget, cap, current_cap: cap, cap_lifted: false, told: 0 })
     }
 
     /// The task really needs reasoning (cut off twice): allow 4x for this
@@ -755,7 +776,9 @@ pub(crate) struct Engine<'a> {
     memory: crate::memory::Memory,
     /// Recent commands and how they ended, recapped for the smart brain (its
     /// session starts fresh for every command).
-    recent: VecDeque<String>,
+    recent: VecDeque<(u64, String)>,
+    /// Commands so far (numbers the entries in `recent`).
+    commands: u64,
     /// The command being run was heard without the wake phrase (see Voice::Final),
     /// and the user hasn't answered a question of ours since: only then may the
     /// model reply `ignore`.
@@ -836,7 +859,7 @@ impl<'a> Engine<'a> {
         let overlay = if agent.no_overlay { None } else { crate::platform::overlay::Overlay::start().ok() };
         // Esc (or grabbing the mouse) stops the running command.
         crate::platform::stop::watch_keys();
-        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), heard_unaddressed: false, answers: Vec::new(), last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None, answer_hint: "type it".into() })
+        Ok(Self { agent, target: target.clone(), backend, overlay, fast, smart, vision, total: Usage::default(), memory, recent: VecDeque::new(), commands: 0, heard_unaddressed: false, answers: Vec::new(), last_point: std::cell::Cell::new(None), zoom_at: std::cell::Cell::new(None), spec: None, spec_discarded: false, last_command_end: None, backup, backup_spec, backup_starting: None, last_activity: Instant::now(), backup_loser: None, vision_ahead: None, interactive, watcher: None, answer_hint: "type it".into() })
     }
 
     pub(crate) fn total_usage(&self) -> &Usage {
@@ -1003,7 +1026,7 @@ impl<'a> Engine<'a> {
         m.push_str(&format!("Instruction: {text}\n"));
         m.push_str(&answers_note(&self.answers));
         if self.heard_unaddressed {
-            m.push_str(&unaddressed_note(self.recent.back().map(String::as_str)));
+            m.push_str(&unaddressed_note(self.recent.back().map(|(_, r)| r.as_str())));
         }
         // (Wingsuit's own windows aren't in the list.)
         let others: Vec<String> = open_windows
@@ -1024,6 +1047,15 @@ impl<'a> Engine<'a> {
             if others.is_empty() { "none".to_string() } else { others.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ") }
         ));
         m
+    }
+
+    /// What a brain hears of earlier commands with its first message of this
+    /// one: all of `recent` when its session is fresh (`all`), else the ones
+    /// handled since its last turn (`told`) by the other brains, which its
+    /// kept session never saw: without them "make an integral" after "log of
+    /// x" went to the x² it had typed itself.
+    fn recap(&self, told: u64, all: bool) -> Option<String> {
+        recap(&self.recent, self.commands, told, all)
     }
 
     /// Whether every field's text is shown for this instruction.
@@ -1060,14 +1092,14 @@ impl<'a> Engine<'a> {
         let discarded = self.spec_discarded;
         let mut m = self.intro(text, snap, open_windows, app);
         self.spec_discarded = discarded;
-        let recent = (!self.recent.is_empty()).then(|| self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n"));
         let anchor = self.anchor_note(&f);
+        let commands = self.commands;
         let v = self.vision.as_mut().expect("vision");
         v.maybe_rotate(!keep_session).await;
-        if v.last_turn.is_none()
-            && let Some(recent) = recent
-        {
-            m.push_str(&format!("Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{recent}\n"));
+        let (told, fresh) = (v.told, v.last_turn.is_none());
+        v.told = commands;
+        if let Some(recap) = recap(&self.recent, commands, told, fresh) {
+            m.push_str(&recap);
         }
         let opts = RenderOptions { field_text: if read_all { wingsuit_core::FieldText::All } else { wingsuit_core::FieldText::Focused }, ..Default::default() };
         v.fields = (Vec::new(), read_all);
@@ -1321,6 +1353,7 @@ impl<'a> Engine<'a> {
 
     /// Carry out one instruction. `voice` lets the user interrupt by talking.
     pub(crate) async fn command(&mut self, text: &str, t0: Instant, voice: Option<(&mut mpsc::UnboundedReceiver<Voice>, &mut VecDeque<Voice>)>) -> Result<CommandReport> {
+        self.commands += 1;
         BUSY.store(true, std::sync::atomic::Ordering::SeqCst);
         self.backup_wake().await;
         let r = self.command_inner(text, t0, voice).await;
@@ -1691,11 +1724,16 @@ impl<'a> Engine<'a> {
                 let mut m = String::new();
                 if first_for_brain {
                     m.push_str(&intro);
-                    if smart && !restart && fresh_session && !self.recent.is_empty() {
-                        m.push_str(&format!(
-                            "Earlier commands in this conversation (most recent last; for follow-ups like \"another one\" or \"undo that\"):\n{}\n",
-                            self.recent.iter().map(|r| format!("- {r}")).collect::<Vec<_>>().join("\n")
-                        ));
+                    // (A restart already has this command's steps; the fast
+                    // brain gets no recap in a fresh session, only what it
+                    // missed in a kept one.)
+                    let commands = self.commands;
+                    let told = std::mem::replace(&mut self.brain_mut(smart, heavy).told, commands);
+                    if !restart
+                        && (smart || !fresh_session)
+                        && let Some(recap) = self.recap(told, fresh_session)
+                    {
+                        m.push_str(&recap);
                     }
                     if smart && !history.is_empty() {
                         if restart {
@@ -2328,7 +2366,7 @@ impl<'a> Engine<'a> {
         };
         if !outcome.contains(wingsuit_core::action::IGNORED) {
             let asked: String = self.answers.iter().map(|(_, a)| format!(" (answered: \"{a}\")")).collect();
-            self.recent.push_back(format!("\"{text}\"{asked} -> {}", win::short(&outcome, 200)));
+            self.recent.push_back((self.commands, format!("\"{text}\"{asked} -> {}", win::short(&outcome, 200))));
         }
         if self.recent.len() > 4 {
             self.recent.pop_front();
@@ -3138,7 +3176,7 @@ pub async fn live_until(
 mod tests {
     use super::{
         Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, broken_limit, XmlLines, answers_note, is_cancel, is_drawing, is_stop, lifted_cap, listen_answer, needs_reasoning, smart_escalated, ESCALATED_SMART_THINKING_CAP, SMART_THINKING_CAP, open_failed_note, quoted_claims, reflex_before_launch,
-        reports_failure, same_words, unaddressed_note, unfinished, with_answers,
+        recap, reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
@@ -3355,6 +3393,27 @@ mod tests {
         assert_eq!(x.feed("412 230"), None);
         assert_eq!(x.feed("</invoke>").as_deref(), Some("click_at 412 230"));
     }
+    #[test]
+    fn a_kept_session_hears_the_commands_it_missed() {
+        // The smart brain typed x² (command 2); the vision brain then did
+        // "log of x" (3) and answered the integral question (4); now "make
+        // an integral" (5).
+        let recent: VecDeque<(u64, String)> =
+            [(1, "\"type y=x\" -> done"), (2, "\"make the x squared\" -> done"), (3, "\"log of x\" -> done"), (4, "\"integral from 1 to infinity\" -> diverges")]
+                .into_iter()
+                .map(|(n, r)| (n, r.to_string()))
+                .collect();
+        let missed = recap(&recent, 5, 2, false).unwrap();
+        assert!(missed.starts_with("Since your last turn"));
+        assert!(missed.contains("log of x") && missed.contains("infinity"));
+        assert!(!missed.contains("squared") && !missed.contains("y=x"));
+        // Nothing missed: nothing said. A fresh session hears everything.
+        assert_eq!(recap(&recent, 5, 4, false), None);
+        assert_eq!(recap(&VecDeque::new(), 1, 0, true), None);
+        let all = recap(&recent, 5, 4, true).unwrap();
+        assert!(all.starts_with("Earlier commands") && all.contains("y=x") && all.contains("infinity"));
+    }
+
     #[test]
     fn limits_the_done_breaks() {
         let did = |s: &str| vec![s.to_string()];
