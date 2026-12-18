@@ -12,10 +12,12 @@
 //! On each command the app's tips and the recipes of similar instructions are
 //! added to the model's context, so it doesn't have to explore again.
 //!
-//! An app (or website) can also be marked **Needs vision**: the fast brain had
-//! to hand a task over because the accessibility tree doesn't show what
-//! matters (a game board, a canvas). Next time commands there go straight to
-//! the smart brain instead of losing 2-4 s on fast steps that can't work.
+//! Each app (or website) also keeps **effort odds** per kind of command (its
+//! verb: "move", "close"): how likely the fast brain is to hand it over
+//! (needs screenshots), and the vision brain after it (needs the smart
+//! brain). When that's likely, commands start on the higher rung instead of
+//! losing 2-5 s on a step that can't work. See [`Odds`] for why this can't
+//! run away.
 
 use std::path::PathBuf;
 
@@ -150,13 +152,156 @@ fn adds_limit(new: &str, old: &str) -> bool {
     a.iter().any(|w| !b.contains(w)) || b.iter().any(|w| !a.contains(w))
 }
 
+/// How often a lower rung handed a kind of command over: a discounted count
+/// of handovers (`yes`) and of commands it finished itself (`no`).
+///
+/// Only what a lower rung showed counts. A command that started higher says
+/// nothing about whether the lower one would have managed, so it isn't
+/// counted: starting high can't make starting high more likely (no feedback
+/// loop from its own choice). What it does instead is fade the evidence
+/// ([`Odds::skipped`]), so the lower rung gets tried again now and then and
+/// a place that got easier goes back to the fast path.
+///
+/// Bounded: every observation first scales the old counts by [`KEEP`], so
+/// they never add up past 1 / (1 - KEEP) (about 7 commands' worth) and the
+/// odds stay in 0..1, however long a place keeps being hard.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Odds {
+    yes: f32,
+    no: f32,
+}
+
+/// How much of the old evidence an observation keeps.
+const KEEP: f32 = 0.85;
+/// How much evidence is kept each time a rung is skipped because of it: a
+/// place that is always hard still tries the lower rung about one command in
+/// ten.
+const FORGET: f32 = 0.88;
+/// What a place with no history is assumed to need, and how many commands'
+/// worth that assumption weighs.
+const PRIOR: f32 = 0.25;
+const PRIOR_WEIGHT: f32 = 2.0;
+/// Start on the higher rung from these odds.
+pub const LIKELY: f32 = 0.5;
+
+impl Odds {
+    /// The odds a command needs the higher rung, starting from `prior`.
+    fn p_from(self, prior: f32) -> f32 {
+        (self.yes + prior * PRIOR_WEIGHT) / (self.yes + self.no + PRIOR_WEIGHT)
+    }
+
+    fn observe(&mut self, needed: bool) {
+        self.yes *= KEEP;
+        self.no *= KEEP;
+        if needed {
+            self.yes += 1.0;
+        } else {
+            self.no += 1.0;
+        }
+    }
+
+    fn skipped(&mut self) {
+        self.yes *= FORGET;
+        self.no *= FORGET;
+    }
+
+    fn is_empty(self) -> bool {
+        self.yes + self.no < 0.01
+    }
+}
+
+/// The two handovers a command can need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rung {
+    /// The fast brain (accessibility tree) handed over: it needs screenshots.
+    Screenshots,
+    /// The vision brain handed over: it needs the smart brain.
+    Smart,
+}
+
+/// Where a command should start: the odds of each handover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Start {
+    pub screenshots: f32,
+    pub smart: f32,
+}
+
+/// One kind of command's odds ("" is the whole app or site).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Effort {
+    kind: String,
+    screenshots: Odds,
+    smart: Odds,
+}
+
+impl Effort {
+    fn odds(&mut self, rung: Rung) -> &mut Odds {
+        match rung {
+            Rung::Screenshots => &mut self.screenshots,
+            Rung::Smart => &mut self.smart,
+        }
+    }
+}
+
+/// Words before the verb that say nothing about the task.
+const FILLER: &[&str] = &[
+    "can", "could", "would", "will", "you", "please", "hey", "hi", "ok", "okay", "wingsuit", "now", "just", "then", "and", "so", "go", "ahead", "the", "a", "an", "i", "want", "to", "me",
+    "let", "s", "lets", "puoi", "per", "favore", "ehi",
+];
+
+/// The kind of a command: its first word that isn't filler, usually the verb
+/// ("Can you move the knight to c6?" is "move").
+pub fn kind(instruction: &str) -> String {
+    instruction
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .find(|w| !w.is_empty() && !FILLER.contains(&w.as_str()) && !w.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 struct AppNotes {
     tips: Vec<String>,
     /// (instruction, steps)
     recipes: Vec<(String, String)>,
-    /// The accessibility tree isn't enough here: start with the smart brain.
-    vision: bool,
+    /// Effort odds: the whole app first (kind ""), then per kind.
+    effort: Vec<Effort>,
+}
+
+impl AppNotes {
+    fn effort(&mut self, kind: &str) -> &mut Effort {
+        let i = match self.effort.iter().position(|e| e.kind == kind) {
+            Some(i) => i,
+            None => {
+                self.effort.push(Effort { kind: kind.to_string(), ..Default::default() });
+                self.effort.len() - 1
+            }
+        };
+        &mut self.effort[i]
+    }
+
+    fn odds(&self, kind: &str) -> Option<&Effort> {
+        self.effort.iter().find(|e| e.kind == kind)
+    }
+}
+
+/// "screenshots 2.31/0.40, smart 1.00/0.85" (yes/no for each rung).
+fn parse_effort(line: &str) -> Option<Effort> {
+    let (kind, rest) = line.split_once(':')?;
+    let kind = if kind.trim() == "all" { String::new() } else { kind.trim().to_string() };
+    let mut e = Effort { kind, ..Default::default() };
+    for part in rest.split(',') {
+        let mut it = part.split_whitespace();
+        let (name, counts) = (it.next()?, it.next()?);
+        let (y, n) = counts.split_once('/')?;
+        let odds = Odds { yes: y.parse().ok()?, no: n.parse().ok()? };
+        match name {
+            "screenshots" => e.screenshots = odds,
+            "smart" => e.smart = odds,
+            _ => {}
+        }
+    }
+    Some(e)
 }
 
 pub struct Memory {
@@ -194,8 +339,12 @@ impl Memory {
                 let h = l.to_lowercase();
                 section = if h.contains("tip") {
                     "tips"
+                } else if h.contains("effort") {
+                    "effort"
                 } else if h.contains("vision") {
-                    notes.vision = true;
+                    // (Older files: "Needs vision" was a flag. It counts as
+                    // two handovers, which a few good commands outweigh.)
+                    notes.effort("").screenshots = Odds { yes: 2.0, no: 0.0 };
                     "vision"
                 } else {
                     "recipes"
@@ -205,6 +354,12 @@ impl Memory {
             let Some(item) = l.strip_prefix("- ") else { continue };
             match section {
                 "tips" => notes.tips.push(item.to_string()),
+                "effort" => {
+                    if let Some(e) = parse_effort(item) {
+                        notes.effort.retain(|old| old.kind != e.kind);
+                        notes.effort.push(e);
+                    }
+                }
                 "recipes" => {
                     if let Some(rest) = item.strip_prefix('"')
                         && let Some((instr, steps)) = rest.split_once("\":")
@@ -228,24 +383,48 @@ impl Memory {
         for (i, steps) in &notes.recipes {
             s.push_str(&format!("- \"{i}\": {steps}\n"));
         }
-        if notes.vision {
-            s.push_str("\n## Needs vision\nThe accessibility tree doesn't show what matters here, so commands start with the smart brain (screenshots). Delete this section to undo.\n");
+        let effort: Vec<&Effort> = notes.effort.iter().filter(|e| !(e.screenshots.is_empty() && e.smart.is_empty())).collect();
+        if !effort.is_empty() {
+            s.push_str("\n## Effort\nHow often each kind of command here was handed over (handed over/finished, recent ones count most): by the fast brain (it needed screenshots) and by the vision brain (it needed the smart brain). When a handover is likely, commands start higher. Delete this section to reset.\n");
+            for e in effort {
+                let kind = if e.kind.is_empty() { "all" } else { &e.kind };
+                s.push_str(&format!(
+                    "- {kind}: screenshots {:.2}/{:.2}, smart {:.2}/{:.2}\n",
+                    e.screenshots.yes, e.screenshots.no, e.smart.yes, e.smart.no
+                ));
+            }
         }
         let _ = std::fs::write(self.file(key), s);
     }
 
-    /// Commands in this app should start with the smart brain.
-    pub fn needs_vision(&self, key: &str) -> bool {
-        self.load(key).vision
+    /// The odds this instruction needs screenshots, and then the smart brain,
+    /// in this app: its kind's own record, starting from the app's.
+    pub fn start(&self, key: &str, instruction: &str) -> Start {
+        let n = self.load(key);
+        let whole = n.odds("").cloned().unwrap_or_default();
+        let own = n.odds(&kind(instruction)).cloned().unwrap_or_default();
+        let (screens, smart) = (whole.screenshots.p_from(PRIOR), whole.smart.p_from(PRIOR));
+        Start { screenshots: own.screenshots.p_from(screens), smart: own.smart.p_from(smart) }
     }
 
-    /// Remember that this app needs the smart brain.
-    pub fn mark_vision(&self, key: &str) {
+    /// A lower rung was given this command: whether it had to hand it over.
+    pub fn observe(&self, key: &str, instruction: &str, rung: Rung, needed: bool) {
+        self.update_rung(key, instruction, rung, |o| o.observe(needed));
+    }
+
+    /// The command started above `rung` because of the odds: the evidence fades.
+    pub fn skipped(&self, key: &str, instruction: &str, rung: Rung) {
+        self.update_rung(key, instruction, rung, Odds::skipped);
+    }
+
+    fn update_rung(&self, key: &str, instruction: &str, rung: Rung, f: impl Fn(&mut Odds)) {
         let mut n = self.load(key);
-        if !n.vision {
-            n.vision = true;
-            self.save(key, &n);
+        f(n.effort("").odds(rung));
+        let k = kind(instruction);
+        if !k.is_empty() {
+            f(n.effort(&k).odds(rung));
         }
+        self.save(key, &n);
     }
 
     pub fn learn_tip(&self, key: &str, tip: &str) {
@@ -407,18 +586,75 @@ mod tests {
     }
 
     #[test]
-    fn remembers_apps_that_need_vision() {
-        let dir = std::env::temp_dir().join(format!("wingsuit-memory-vision-{}", std::process::id()));
+    fn kinds_are_verbs() {
+        assert_eq!(kind("Can you move the night to C6?"), "move");
+        assert_eq!(kind("Hey Wingsuit, close the tab"), "close");
+        assert_eq!(kind("Take with upon"), "take");
+        assert_eq!(kind("Please, could you just open Safari"), "open");
+        assert_eq!(kind("puoi aprire il browser"), "aprire");
+    }
+
+    /// One app, one kind of command: (the commands that started high, the
+    /// odds after) for a run where the fast brain does or doesn't manage.
+    fn run(m: &Memory, needed: impl Fn(usize) -> bool, n: usize) -> (String, f32) {
+        let mut seq = String::new();
+        for i in 0..n {
+            if m.start("helium - chess.com", "move the knight to c6").screenshots >= LIKELY {
+                m.skipped("helium - chess.com", "move the knight to c6", Rung::Screenshots);
+                seq.push('S');
+            } else {
+                let y = needed(i);
+                m.observe("helium - chess.com", "move the knight to c6", Rung::Screenshots, y);
+                seq.push(if y { 'y' } else { 'n' });
+            }
+        }
+        (seq, m.start("helium - chess.com", "move the knight to c6").screenshots)
+    }
+
+    #[test]
+    fn effort_odds_stay_bounded_and_retry_the_fast_path() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-memory-effort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         let m = Memory::at(dir.clone());
-        assert!(!m.needs_vision("chrome - sudoku.com"));
+        // Nothing known: the fast brain goes first.
+        assert!(m.start("helium - chess.com", "move the knight to c6").screenshots < LIKELY);
+        // Always hard: it starts high after one handover, but never for good:
+        // the fast path is tried again about one command in ten, and the odds
+        // stay below 1 however long it goes on.
+        let (seq, p) = run(&m, |_| true, 200);
+        assert!(seq.starts_with("yS"), "{seq}");
+        let tries = seq.chars().filter(|&c| c == 'y').count();
+        assert!((15..=30).contains(&tries), "{tries} tries: {seq}");
+        assert!(p < 0.9, "{p}");
+        // It got easy (the page changed): one good try and the fast brain
+        // goes first again.
+        let (seq, _) = run(&m, |_| false, 30);
+        let first = seq.find('n').unwrap();
+        assert!(seq[first..].chars().all(|c| c == 'n'), "{seq}");
+        // Other kinds of command here lean on the app's record, but less.
+        let close = m.start("helium - chess.com", "close the dialog").screenshots;
+        assert!(close < 0.5, "{close}");
+        // Written to the file and read back.
+        assert_eq!(m.start("helium - chess.com", "move the bishop"), Memory::at(dir.clone()).start("helium - chess.com", "move the bishop"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn effort_survives_other_writes_and_reads_old_files() {
+        let dir = std::env::temp_dir().join(format!("wingsuit-memory-vision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Memory::at(dir.clone());
         m.learn_tip("chrome - sudoku.com", "Number keys fill the selected cell.");
-        m.mark_vision("chrome - sudoku.com");
-        assert!(m.needs_vision("chrome - sudoku.com"));
-        // Survives other writes, and the rest of the file is kept.
+        m.observe("chrome - sudoku.com", "make a new game", Rung::Screenshots, true);
+        m.observe("chrome - sudoku.com", "make a new game", Rung::Smart, true);
         m.learn_tip("chrome - sudoku.com", "The hint button is the light bulb.");
-        assert!(m.needs_vision("chrome - sudoku.com"));
+        let s = m.start("chrome - sudoku.com", "make a new game");
+        assert!(s.screenshots >= LIKELY && s.smart >= LIKELY, "{s:?}");
         assert_eq!(m.stats(), (1, 2, 0));
-        assert!(!m.needs_vision("chrome - youtube.com"));
+        // A file from before effort odds: "Needs vision" starts high.
+        std::fs::write(m.file("chrome - old.com"), "# chrome - old.com\n\n## Tips\n\n## Recipes\n\n## Needs vision\nThe accessibility tree doesn't show it.\n").unwrap();
+        assert!(m.start("chrome - old.com", "click play").screenshots >= LIKELY);
+        assert!(m.start("chrome - youtube.com", "click play").screenshots < LIKELY);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

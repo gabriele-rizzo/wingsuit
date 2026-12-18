@@ -473,6 +473,60 @@ fn grid_note() -> String {
     s
 }
 
+/// Words that forbid what follows ("without hints", "don't save").
+const NEGATIONS: &[&str] = &["without", "no", "don't", "dont", "never", "avoid", "except", "not", "senza", "non", "mai", "evita"];
+/// Words between a negation and what it forbids.
+const LIMIT_FILLER: &[&str] = &[
+    "using", "use", "any", "the", "a", "an", "to", "it", "my", "your", "of", "with", "do", "try", "trying", "usare", "nessun", "nessuna", "alcun", "il", "la", "lo", "i", "gli", "le", "un",
+    "una", "di",
+];
+
+/// A word reduced for comparing forms: "hints"/"hint", "closing"/"closed",
+/// "saving"/"saved".
+fn stem(w: &str) -> &str {
+    for suffix in ["ing", "ed", "es", "s"] {
+        if let Some(s) = w.strip_suffix(suffix)
+            && s.len() >= 3
+        {
+            return s;
+        }
+    }
+    w
+}
+
+fn lower_words(s: &str) -> Vec<String> {
+    s.replace('’', "'").split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A limit in `asked` that `did` (the done's summary, the steps taken)
+/// mentions breaking: (the limit as said, the word that breaks it). A mention
+/// right after a negation ("without a hint") keeps to it.
+fn broken_limit(asked: &str, did: &[String]) -> Option<(String, String)> {
+    let words = lower_words(asked);
+    let mut limits: Vec<(String, String)> = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if !NEGATIONS.contains(&w.as_str()) && !w.ends_with("n't") {
+            continue;
+        }
+        if let Some((j, target)) = words.iter().enumerate().skip(i + 1).find(|(_, t)| !LIMIT_FILLER.contains(&t.as_str())).filter(|(_, t)| t.len() >= 3) {
+            limits.push((words[i..=j].join(" "), stem(target).to_string()));
+        }
+    }
+    for line in did {
+        let said = lower_words(line);
+        for (k, w) in said.iter().enumerate() {
+            let negated = said[k.saturating_sub(3)..k].iter().any(|n| NEGATIONS.contains(&n.as_str()) || n.ends_with("n't"));
+            if negated {
+                continue;
+            }
+            if let Some((limit, _)) = limits.iter().find(|(_, s)| w.starts_with(s.as_str())) {
+                return Some((limit.clone(), w.clone()));
+            }
+        }
+    }
+    None
+}
+
 /// Text a done summary quotes as visible: a quote of 3+ characters right
 /// after "reads", "shows", "says", "displays", "title" or "now" ("the title
 /// now reads \"X\""). Other quotes name things ("replaced \"cat\" with
@@ -1158,7 +1212,7 @@ impl<'a> Engine<'a> {
             return;
         }
         let app = self.app_key(&window, &snap);
-        if self.agent.memory && (self.memory.needs_vision(&app) || self.memory.replayable(&app, text).is_some()) {
+        if self.agent.memory && (self.memory.start(&app, text).screenshots >= crate::memory::LIKELY || self.memory.replayable(&app, text).is_some()) {
             log!("[plan ahead] not needed: {app} uses vision, or this is replayed from memory");
             return;
         }
@@ -1385,11 +1439,16 @@ impl<'a> Engine<'a> {
         // fast brain tries first and escalates by itself if the page needs vision.)
         let chromium = window.get_classname().is_ok_and(|c| c.starts_with("Chrome_WidgetWin"));
         let mut smart = !chromium && blank_main_area(&snap.snapshot);
+        // How often commands like this one were handed over here (memory):
+        // likely enough, and they start a rung higher.
+        let odds = self.agent.memory.then(|| self.memory.start(&app, text));
+        let (mut skipped_fast, mut skipped_vision) = (false, false);
         if smart {
             log!("[end+{:>4} ms]   the window's main area is custom-drawn: using the smart brain (vision)", ms(Instant::now()));
-        } else if self.agent.memory && self.memory.needs_vision(&app) {
-            log!("[end+{:>4} ms]   {app} needs vision (remembered): using the smart brain", ms(Instant::now()));
+        } else if let Some(o) = odds.filter(|o| o.screenshots >= crate::memory::LIKELY) {
+            log!("[end+{:>4} ms]   in {app}, commands like this needed screenshots ({:.0}%): starting with them", ms(Instant::now()), o.screenshots * 100.0);
             smart = true;
+            skipped_fast = true;
         }
         let drawing = is_drawing(text);
         self.fast.restore_cap();
@@ -1400,6 +1459,14 @@ impl<'a> Engine<'a> {
         // With screenshots: the vision brain first, the smart one when it's
         // stuck, asks for it, or there is no vision brain.
         let mut heavy = self.vision.is_none() || needs_reasoning(text);
+        if smart
+            && !heavy
+            && let Some(o) = odds.filter(|o| o.smart >= crate::memory::LIKELY)
+        {
+            log!("[end+{:>4} ms]   in {app}, the vision brain handed commands like this over ({:.0}%): the smart brain starts", ms(Instant::now()), o.smart * 100.0);
+            heavy = true;
+            skipped_vision = true;
+        }
         if heavy && self.vision.is_some() && smart {
             log!("[end+{:>4} ms]   it needs reasoning: the smart brain starts (not the vision one)", ms(Instant::now()));
         }
@@ -1420,12 +1487,12 @@ impl<'a> Engine<'a> {
         // tree actions), and whether the next screenshot showed no change.
         let mut last_points: Vec<(f32, f32)> = Vec::new();
         let mut screen_unchanged = false;
-        // The fast brain handed over with `escalate`: if the smart brain then
-        // finishes, remember that this app needs vision.
-        let mut fast_escalated = false;
-        // The smart brain needed pixel actions: the tree doesn't show this app's
-        // content, so after the fast brain had a go, remember it needs vision.
+        // The smart brain needed pixel actions (the tree doesn't show this
+        // app's content).
         let mut pixels = false;
+        // The done was checked once against the limits the user set
+        // ("without hints").
+        let mut limits_checked = false;
         // The last step did nothing (no action ran): the screen is as before,
         // so the next smart step reuses the last screenshot instead of sending
         // (and paying for) a new one.
@@ -2091,6 +2158,21 @@ impl<'a> Engine<'a> {
                     ));
                 }
             }
+            // A limit the user set ("without using any hints", "don't save")
+            // that the done itself says was broken ("Used another hint") goes
+            // back once: it was replayed and claimed done twice on sudoku.com.
+            if done && !limits_checked && !self.agent.dry_run {
+                limits_checked = true;
+                let asked = with_answers(text, &self.answers);
+                let did: Vec<String> = summary.iter().cloned().chain(history.iter().cloned()).collect();
+                if let Some((limit, word)) = broken_limit(&asked, &did) {
+                    log!("[end+{:>4} ms]   done mentions \"{word}\", but the user said \"{limit}\": sending it back", ms(Instant::now()));
+                    done = false;
+                    step_log.push(format!(
+                        "(The user said \"{limit}\", and what you did or reported mentions \"{word}\". If that broke the user's limit, undo it if you can and do the task within the limit, or reply done saying plainly what you couldn't do within it. If you kept to the limit, reply done again.)"
+                    ));
+                }
+            }
             if done {
                 finished = true;
                 break;
@@ -2102,7 +2184,6 @@ impl<'a> Engine<'a> {
             if escalate && !smart {
                 log!("[end+{:>4} ms]   fast brain escalated: the smart brain (with vision) takes over", ms(Instant::now()));
                 smart = true;
-                fast_escalated = true;
             }
             // "set search display" + "expect Display" would find the typed text
             // itself: such an expectation can't confirm anything.
@@ -2168,9 +2249,24 @@ impl<'a> Engine<'a> {
         {
             log!("[end+{:>4} ms]   remembered how to do this in {app}", ms(Instant::now()));
         }
-        if self.agent.memory && finished && !ignored_or_failed && !self.agent.dry_run && (fast_escalated || (fast_steps > 0 && pixels)) && !self.memory.needs_vision(&app) {
-            self.memory.mark_vision(&app);
-            log!("[end+{:>4} ms]   remembered: {app} needs vision (next time the smart brain starts)", ms(Instant::now()));
+        // Effort odds. Only what a lower rung showed counts: the fast brain
+        // got the command and handed it over (or didn't); same for the vision
+        // brain. A command that started higher says nothing about the lower
+        // rung, so the odds can't feed on their own choice; skipping only
+        // fades them. Only finished commands: a misheard name or a question
+        // nobody answered says nothing about how hard the task was.
+        if self.agent.memory && finished && !ignored_or_failed && !self.agent.dry_run {
+            use crate::memory::Rung;
+            if skipped_fast {
+                self.memory.skipped(&app, text, Rung::Screenshots);
+            } else if fast_steps > 0 {
+                self.memory.observe(&app, text, Rung::Screenshots, smart);
+            }
+            if skipped_vision {
+                self.memory.skipped(&app, text, Rung::Smart);
+            } else if vision_steps > 0 {
+                self.memory.observe(&app, text, Rung::Smart, heavy);
+            }
         }
         let outcome = match (&summary, finished, stopped) {
             (Some(s), _, _) => s.clone(),
@@ -2989,7 +3085,7 @@ pub async fn live_until(
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, broken_limit, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
         reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
     use std::collections::VecDeque;
@@ -3192,5 +3288,22 @@ mod tests {
         assert_eq!(x.feed("<invoke name=\"click_at\">"), None);
         assert_eq!(x.feed("412 230"), None);
         assert_eq!(x.feed("</invoke>").as_deref(), Some("click_at 412 230"));
+    }
+    #[test]
+    fn limits_the_done_breaks() {
+        let did = |s: &str| vec![s.to_string()];
+        // sudoku.com: told not to, it used a hint and said so.
+        assert_eq!(
+            broken_limit("Solve the first number without using hands Solve the first number without using any hints", &did("Used another hint, which filled in an 8 at row 4, column 5.")),
+            Some(("without using any hints".into(), "hint".into()))
+        );
+        assert!(broken_limit("close the tab but don't save", &did("Saved and closed the tab.")).is_some());
+        // Kept to it, and said so.
+        assert_eq!(broken_limit("solve it without hints", &did("Filled in a 4 without a hint.")), None);
+        assert_eq!(broken_limit("close the window without saving", &did("Closed the window; the changes weren't saved.")), None);
+        // No limit.
+        assert_eq!(broken_limit("use a hint", &did("Used a hint.")), None);
+        // Steps count too.
+        assert!(broken_limit("move the file, don't delete anything", &["click \"Delete\"".to_string()]).is_some());
     }
 }
