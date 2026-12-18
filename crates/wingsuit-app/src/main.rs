@@ -500,7 +500,7 @@ impl MainView {
                 let alive = this
                     .update_in(cx, |v: &mut MainView, window, cx| {
                         match platform::nav::take_press() {
-                            Some(platform::nav::Press::Back) => v.back(cx),
+                            Some(platform::nav::Press::Back) => v.left_press(cx),
                             Some(platform::nav::Press::Next) => v.run_next(window, cx),
                             None => {}
                         }
@@ -665,45 +665,55 @@ impl Render for MainView {
             } else {
                 self.onboarding(step, cx)
             };
-            // Return presses the bottom-right button: its key cap says so.
-            if !self.focus.is_focused(window) {
-                window.focus(&self.focus, cx);
-            }
-            let back = step > 0;
-            let key = self.next.as_ref().filter(|n| n.enabled && !self.is_recording).map(|_| words::RETURN);
-            if let Some(nav) = &self.nav {
-                nav.set(back, self.next.as_ref().map(|n| (n.label.as_ref(), key, n.enabled)));
-            }
-            let bottom = self.bottom_bar(step, back, key, cx);
-            return root
-                .track_focus(&self.focus)
-                .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
-                    let k = &e.keystroke;
-                    if k.key == "enter" && !k.modifiers.modified() {
-                        v.run_next(window, cx);
-                        cx.stop_propagation();
-                    } else if (k.key == "[" && k.modifiers.platform) || (k.key == "left" && k.modifiers.alt) {
-                        v.back(cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(content)
-                // No bar: the page runs up under the window's buttons.
-                .child(div().absolute().top_0().left_0().right_0().child(self.title_bar(None, window, cx)))
-                .child(bottom);
-        }
-        if let Some(nav) = &self.nav {
-            nav.set(false, None);
+            let left = (step > 0).then_some(Left::Back);
+            let bar = div().absolute().top_0().left_0().right_0().child(self.title_bar(None, window, cx));
+            return self.with_nav(root.child(content).child(bar), Some(step), left, window, cx);
         }
         let access = cx.global::<Shared>().access.page;
-        let content = if access { self.access(cx).into_any_element() } else { self.home(cx).into_any_element() };
-        root.flex()
-            .flex_col()
-            .child(self.title_bar(Some(if access { "Access" } else { "Wingsuit" }.to_string()), window, cx))
-            .child(div().flex_1().min_h_0().flex().flex_col().child(content))
+        if access {
+            if let Some(nav) = &self.nav {
+                nav.set(None, None);
+            }
+            return root
+                .flex()
+                .flex_col()
+                .child(self.title_bar(Some("Access".to_string()), window, cx))
+                .child(div().flex_1().min_h_0().flex().flex_col().child(self.access(cx)));
+        }
+        // Home: the page scrolls under a plain strip that keeps the window's
+        // buttons clear of it.
+        let content = self.home(cx);
+        let bar = div().absolute().top_0().left_0().right_0().bg(rgb(ui::BG)).child(self.title_bar(None, window, cx));
+        self.with_nav(root.child(content).child(bar), None, Some(Left::Setup), window, cx)
     }
 }
 impl MainView {
+    /// `page` with the bottom buttons (`bottom_bar`, and the glass ones on
+    /// macOS) and their keys: Return presses the bottom-right one (its key
+    /// cap says so), Cmd+[ (Windows: Alt+Left) goes back a setup step.
+    fn with_nav(&mut self, page: Div, step: Option<usize>, left: Option<Left>, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if !self.focus.is_focused(window) && window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let key = self.next.as_ref().filter(|n| n.enabled && !self.is_recording).map(|_| words::RETURN);
+        if let Some(nav) = &self.nav {
+            nav.set(left.map(Left::symbol), self.next.as_ref().map(|n| (n.label.as_ref(), key, n.enabled)));
+        }
+        let bottom = self.bottom_bar(step, left, key, cx);
+        page.track_focus(&self.focus)
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, window, cx| {
+                let k = &e.keystroke;
+                if k.key == "enter" && !k.modifiers.modified() {
+                    v.run_next(window, cx);
+                    cx.stop_propagation();
+                } else if (k.key == "[" && k.modifiers.platform) || (k.key == "left" && k.modifiers.alt) {
+                    v.back(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(bottom)
+    }
+
     /// The window's title bar (the system's is hidden: `open_main_window`),
     /// 38px, a step lighter than the page with a hairline under it. At its
     /// start (after the traffic lights on macOS) the page's name in small grey
@@ -745,14 +755,8 @@ impl MainView {
             .when_some(name, |d, name| d.child(div().text_size(px(12.0)).text_color(rgb(0xb4b6b9)).child(name)));
         let mut end = div().flex().items_center().h_full().gap_1();
         if self.page == Page::Home && !cx.global::<Shared>().access.page {
-            let paused = cx.global::<Shared>().paused;
-            end = end
-                .child(bar_button("bar-pause", if paused { IconName::Play } else { IconName::Pause }, if paused { "Resume" } else { "Pause" }).on_click(cx.listener(|_, _, _, cx| {
-                    toggle_pause(cx);
-                    cx.notify();
-                })))
-                .child(bar_button("bar-setup", IconName::Settings, "Set up again").on_click(cx.listener(|v, _, _, cx| v.go(Page::Onboarding(0), cx))))
-                .child(bar_button("bar-log", IconName::FileText, "Open log").on_click(cx.listener(|_, _, _, _| platform::open_file(&service::log_path()))));
+            // (Pause and set up again are the bottom buttons.)
+            end = end.child(bar_button("bar-log", IconName::FileText, "Open log").on_click(cx.listener(|_, _, _, _| platform::open_file(&service::log_path()))));
         }
         // The last icon's glyph as far in from the right edge as the traffic
         // lights are from the left (14px; the button keeps about 7px round
@@ -844,6 +848,39 @@ impl NextStep {
     }
 }
 
+/// What the bottom-left button is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Setup: back one step.
+    Back,
+    /// Home: set Wingsuit up again.
+    Setup,
+}
+
+impl Left {
+    fn label(self) -> &'static str {
+        match self {
+            Left::Back => "Back",
+            Left::Setup => "Set up again",
+        }
+    }
+
+    /// Its glass button's SF Symbol (macOS).
+    fn symbol(self) -> &'static str {
+        match self {
+            Left::Back => "chevron.left",
+            Left::Setup => "gearshape",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Left::Back => IconName::ChevronLeft,
+            Left::Setup => IconName::Settings,
+        }
+    }
+}
+
 /// How far the bottom buttons sit from the window's edges, and how tall
 /// they are (the same as macOS's glass ones).
 const NAV_MARGIN: f32 = 16.0;
@@ -932,7 +969,7 @@ impl MainView {
     /// (Windows, older macOS), or invisible under the glass ones. Either way
     /// they're in the tree as buttons, with their label and key, and pressing
     /// them there does what clicking the glass does.
-    fn bottom_bar(&self, step: usize, back: bool, key: Option<&'static str>, cx: &mut Context<Self>) -> Div {
+    fn bottom_bar(&self, step: Option<usize>, left: Option<Left>, key: Option<&'static str>, cx: &mut Context<Self>) -> Div {
         let shown = self.nav.is_none();
         let mut bar = div()
             .absolute()
@@ -944,7 +981,7 @@ impl MainView {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().absolute().inset_0().flex().items_center().justify_center().child(Self::dashes(step)));
+            .children(step.map(|step| div().absolute().inset_0().flex().items_center().justify_center().child(Self::dashes(step))));
         // A translucent pill with a hairline: the glass buttons' stand-in.
         let button = |id: &'static str, label: SharedString, enabled: bool| {
             let b = div()
@@ -968,15 +1005,15 @@ impl MainView {
         // fallback clicks the middle of the button, which on macOS lands on
         // the glass button above it, outside gpui.
         let this = cx.entity().downgrade();
-        bar = bar.child(if back {
+        bar = bar.child(if let Some(left) = left {
             let view = this.clone();
-            button("nav-back", "Back".into(), true)
+            button("nav-back", left.label().into(), true)
                 .w(px(NAV_HEIGHT))
-                .aria_keyshortcuts(words::BACK_SHORTCUT)
-                .when(shown, |b| b.child(Icon::new(IconName::ChevronLeft).size(px(18.0)).text_color(rgb(ui::TEXT))))
-                .on_click(cx.listener(|v, _, _, cx| v.back(cx)))
+                .when(left == Left::Back, |b| b.aria_keyshortcuts(words::BACK_SHORTCUT))
+                .when(shown, |b| b.child(Icon::new(left.icon()).size(px(18.0)).text_color(rgb(ui::TEXT))))
+                .on_click(cx.listener(|v, _, _, cx| v.left_press(cx)))
                 .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                    let _ = view.update(cx, |v, cx| v.back(cx));
+                    let _ = view.update(cx, |v, cx| v.left_press(cx));
                 })
                 .into_any_element()
         } else {
@@ -1026,6 +1063,15 @@ impl MainView {
         match self.page {
             Page::Onboarding(s) => format!("step {s}"),
             Page::Home => "home".into(),
+        }
+    }
+
+    /// The bottom-left button: back one setup step, or (Home) set up again.
+    fn left_press(&mut self, cx: &mut Context<Self>) {
+        match self.page {
+            Page::Onboarding(_) => self.back(cx),
+            Page::Home if !cx.global::<Shared>().access.page => self.go(Page::Onboarding(0), cx),
+            Page::Home => {}
         }
     }
 
@@ -1379,10 +1425,8 @@ impl MainView {
                 Tone::Neutral,
                 ui::title("Wingsuit is taking a break"),
                 ui::body("It isn't listening: your shortcut and the wake word do nothing until you resume."),
-                Some(Button::new("now-resume").primary().label("Resume").on_click(cx.listener(|_, _, _, cx| {
-                    toggle_pause(cx);
-                    cx.notify();
-                }))),
+                // (Resume is the bottom-right button.)
+                None,
             )
         } else if home && !running && !demo() {
             (
@@ -1390,10 +1434,8 @@ impl MainView {
                 Tone::Error,
                 ui::title("Wingsuit stopped by itself"),
                 ui::body("The log says why. Starting it again usually does it."),
-                Some(Button::new("now-start").primary().label("Start again").on_click(cx.listener(|_, _, _, cx| {
-                    cx.global_mut::<Shared>().listen();
-                    cx.notify();
-                }))),
+                // (Start again is the bottom-right button.)
+                None,
             )
         } else {
             match status.state {
@@ -1492,7 +1534,7 @@ impl MainView {
     /// its settings by what they're about (how you talk to it, what it does
     /// while it works, what it remembers). Pause, set up again and
     /// the log are in the title bar.
-    fn home(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn home(&mut self, cx: &mut Context<Self>) -> Div {
         let shared = cx.global::<Shared>();
         let status = shared.service.status.lock().unwrap().clone();
         let agent = shared.settings.agent.clone();
@@ -1562,10 +1604,21 @@ impl MainView {
             Self::history(&status, 5)
         };
 
-        div().flex_1().min_h_0().overflow_y_scrollbar().child(
+        // Bottom right: what to do about Wingsuit's state (Resume, Start
+        // again), else Pause.
+        let (paused, running) = (cx.global::<Shared>().paused, cx.global::<Shared>().service.running());
+        self.next = Some(if paused {
+            NextStep::new("Resume", |_, _, cx| toggle_pause(cx))
+        } else if !running && !demo() {
+            NextStep::new("Start again", |_, _, cx| cx.global_mut::<Shared>().listen())
+        } else {
+            NextStep::new("Pause", |_, _, cx| toggle_pause(cx))
+        });
+
+        div().size_full().child(div().size_full().overflow_y_scrollbar().child(
             column()
-                .pt_8()
-                .pb_10()
+                .pt(px(BAR_HEIGHT + 20.0))
+                .pb(px(NAV_MARGIN * 2.0 + NAV_HEIGHT + 24.0))
                 .gap_8()
                 .child(self.now_card(&status, true, cx))
                 .child(ui::section("Recent", recent))
@@ -1579,6 +1632,6 @@ impl MainView {
                         model_name(&agent.smart_model)
                     ))),
                 ),
-        )
+        ))
     }
 }

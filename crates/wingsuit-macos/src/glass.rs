@@ -122,6 +122,18 @@ fn key_cap(key: &str, ink: Retained<NSColor>) -> Retained<NSImage> {
 
 /// The next button as last set: (label, key, enabled).
 type NextState = (String, Option<String>, bool);
+/// What `Nav::set` last showed: (left symbol, next, the view's bounds).
+type Shown = (Option<String>, Option<NextState>, CGRect);
+
+/// An SF Symbol in white (drawn in colour: a template greys out with the
+/// window).
+fn symbol(name: &str) -> Option<Retained<NSImage>> {
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+    let white = objc2_foundation::NSArray::from_retained_slice(&[NSColor::whiteColor()]);
+    let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(15.0, unsafe { NSFontWeightSemibold })
+        .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithPaletteColors(&white));
+    Some(image.imageWithSymbolConfiguration(&config).unwrap_or(image))
+}
 
 /// The two buttons, on one window's view.
 pub struct Nav {
@@ -129,7 +141,7 @@ pub struct Nav {
     back: Retained<NSButton>,
     next: Retained<NSButton>,
     _target: Retained<Target>,
-    shown: RefCell<Option<(bool, Option<NextState>, CGRect)>>,
+    shown: RefCell<Option<Shown>>,
 }
 
 impl Nav {
@@ -162,12 +174,6 @@ impl Nav {
             b
         };
         let back = make(1);
-        if let Some(chevron) = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str("chevron.left"), Some(&NSString::from_str("Back"))) {
-            let white = objc2_foundation::NSArray::from_retained_slice(&[NSColor::whiteColor()]);
-            let config = NSImageSymbolConfiguration::configurationWithPointSize_weight(15.0, unsafe { NSFontWeightSemibold })
-                .configurationByApplyingConfiguration(&NSImageSymbolConfiguration::configurationWithPaletteColors(&white));
-            back.setImage(Some(&chevron.imageWithSymbolConfiguration(&config).unwrap_or(chevron)));
-        }
         back.setImagePosition(NSCellImagePosition::ImageOnly);
         let next = make(2);
         next.setFont(Some(&label_font(15.0)));
@@ -175,18 +181,23 @@ impl Nav {
         Some(Nav { view, back, next, _target: target, shown: RefCell::new(None) })
     }
 
-    /// Shows the back button or not, and the next one with its label, key
-    /// and whether it can be clicked (None hides it). Cheap when nothing
-    /// changed: the app calls it on every frame.
-    pub fn set(&self, back: bool, next: Option<(&str, Option<&str>, bool)>) {
+    /// Shows the left button with an SF Symbol ("chevron.left") or not, and
+    /// the right one with its label, key and whether it can be clicked (None
+    /// hides it). Cheap when nothing changed: the app calls it on every frame.
+    pub fn set(&self, left: Option<&str>, next: Option<(&str, Option<&str>, bool)>) {
+        let left = left.map(str::to_string);
         let next: Option<NextState> = next.map(|(l, k, e)| (l.to_string(), k.map(str::to_string), e));
         let bounds = self.view.bounds();
-        if self.shown.borrow().as_ref().is_some_and(|(b, n, r)| *b == back && *n == next && r.size.width == bounds.size.width && r.size.height == bounds.size.height) {
+        let before = self.shown.borrow().as_ref().map(|(l, _, _)| l.clone());
+        if self.shown.borrow().as_ref().is_some_and(|(l, n, r)| *l == left && *n == next && r.size.width == bounds.size.width && r.size.height == bounds.size.height) {
             return;
         }
         let flipped = self.view.isFlipped();
         let y = if flipped { bounds.size.height - MARGIN - HEIGHT } else { MARGIN };
-        self.back.setHidden(!back);
+        if let Some(name) = left.as_deref().filter(|n| before.as_ref().is_none_or(|b| b.as_deref() != Some(*n))) {
+            self.back.setImage(symbol(name).as_deref());
+        }
+        self.back.setHidden(left.is_none());
         self.back.setFrame(CGRect::new(CGPoint::new(MARGIN, y), CGSize::new(HEIGHT, HEIGHT)));
         match &next {
             Some((label, key, enabled)) => {
@@ -207,7 +218,7 @@ impl Nav {
             }
             None => self.next.setHidden(true),
         }
-        *self.shown.borrow_mut() = Some((back, next, bounds));
+        *self.shown.borrow_mut() = Some((left, next, bounds));
     }
 }
 

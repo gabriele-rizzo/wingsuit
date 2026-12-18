@@ -46,9 +46,10 @@ pub mod nav {
             self.0.send_test_input(what);
         }
 
-        /// Back shown or not; next: (label, key, enabled), None hides it.
-        pub fn set(&self, back: bool, next: Option<(&str, Option<&str>, bool)>) {
-            self.0.set(back, next);
+        /// The left button's SF Symbol (None hides it); next: (label, key,
+        /// enabled), None hides it.
+        pub fn set(&self, left: Option<&str>, next: Option<(&str, Option<&str>, bool)>) {
+            self.0.set(left, next);
         }
     }
 }

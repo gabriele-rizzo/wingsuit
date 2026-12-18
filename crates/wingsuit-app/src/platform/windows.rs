@@ -45,7 +45,7 @@ pub mod nav {
             None
         }
 
-        pub fn set(&self, _back: bool, _next: Option<(&str, Option<&str>, bool)>) {}
+        pub fn set(&self, _left: Option<&str>, _next: Option<(&str, Option<&str>, bool)>) {}
 
         pub fn send_test_input(&self, _what: &str) {}
     }
