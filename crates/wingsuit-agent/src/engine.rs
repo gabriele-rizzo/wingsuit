@@ -289,6 +289,21 @@ fn with_answers(text: &str, answers: &[(String, String)]) -> String {
     answers.iter().fold(text.to_string(), |s, (_, a)| format!("{s} {a}"))
 }
 
+/// The smart brain gets [`ESCALATED_SMART_THINKING_CAP`]: it takes over from
+/// a brain that already tried this command (handed over, stalled, overthought,
+/// a done that changed nothing), or it starts because the task needs reasoning
+/// (the wording, or memory's odds). Not when it is just the first brain for a
+/// drawing or a custom-drawn window: those need eyes, not long thought.
+fn smart_escalated(needs_reasoning: bool, fast_steps: usize, vision_steps: usize) -> bool {
+    needs_reasoning || fast_steps + vision_steps > 0
+}
+
+/// The cap after a brain overthought twice: 4x its normal one, never below
+/// what it already had this command (a raised escalation cap).
+fn lifted_cap(normal: u64, current: u64) -> u64 {
+    (normal * 4).max(current)
+}
+
 /// The instruction needs reasoning (a puzzle): the vision brain hands such
 /// tasks over at once ("Solve the first number" on sudoku.com: ~1.5 s lost
 /// on its turn, again after the user's answer), so the smart one starts.
@@ -567,6 +582,19 @@ const SMART_THINKING_CAP: u64 = 1500;
 /// The vision brain (fast model with screenshots) thinks a little more than
 /// the fast one: it reads an image.
 const VISION_THINKING_CAP: u64 = 400;
+/// The smart brain's cap for a command that escalated to it (the fast or
+/// vision brain handed it over, stalled or overthought; memory or the wording
+/// says it needs reasoning). Those are the reasoning tasks: at 1500 Sonnet
+/// pressed sudoku.com's hint button instead of working out a number, and on
+/// chess the vision brain handed over "needing to think more" on most moves.
+/// ~5k tokens is room to work a cell or a move out (~30 s at worst), still
+/// short of the 6k-token, 45 s stalls the normal cap exists to stop.
+///
+/// Only the cap changes, not the effort: `--effort` is a flag of the claude
+/// process, so a higher effort would mean a fresh session (~1.5 s) at the very
+/// step that already waited for a handover. The cap is a plain per-turn
+/// setting and costs nothing until the model actually thinks longer.
+const ESCALATED_SMART_THINKING_CAP: u64 = 5000;
 
 /// The backup session shuts down after this long without speech or commands
 /// (`WINGSUIT_BACKUP_IDLE_MIN` changes it) and starts again when someone talks.
@@ -611,7 +639,9 @@ struct Brain {
     budget: u64,
     /// Normal thinking cap per turn.
     cap: u64,
-    /// The cap is raised for the current command (it kept needing more).
+    /// The cap in force for the current command (`cap` unless raised).
+    current_cap: u64,
+    /// The cap is lifted for the current command (it kept needing more).
     cap_lifted: bool,
 }
 
@@ -637,20 +667,35 @@ impl Brain {
                 }
             }
         });
-        Ok(Self { name, tx, interrupter, screen: None, fields: (Vec::new(), false), context: 0, last_turn: None, budget, cap, cap_lifted: false })
+        Ok(Self { name, tx, interrupter, screen: None, fields: (Vec::new(), false), context: 0, last_turn: None, budget, cap, current_cap: cap, cap_lifted: false })
     }
 
-    /// The task really needs reasoning (cut off twice): allow 4x for this command.
+    /// The task really needs reasoning (cut off twice): allow 4x for this
+    /// command (or keep a higher raised cap).
     fn lift_cap(&mut self) {
         self.cap_lifted = true;
-        let _ = self.tx.send(Req::ThinkingCap(Some(self.cap * 4)));
+        self.set_cap(lifted_cap(self.cap, self.current_cap));
+    }
+
+    /// At least `cap` for the rest of this command; `false` if it already was.
+    fn raise_cap(&mut self, cap: u64) -> bool {
+        if self.current_cap >= cap {
+            return false;
+        }
+        self.set_cap(cap);
+        true
     }
 
     fn restore_cap(&mut self) {
-        if self.cap_lifted {
-            self.cap_lifted = false;
-            let _ = self.tx.send(Req::ThinkingCap(Some(self.cap)));
+        self.cap_lifted = false;
+        if self.current_cap != self.cap {
+            self.set_cap(self.cap);
         }
+    }
+
+    fn set_cap(&mut self, cap: u64) {
+        self.current_cap = cap;
+        let _ = self.tx.send(Req::ThinkingCap(Some(cap)));
     }
 
     fn over_budget(&self) -> bool {
@@ -1458,7 +1503,8 @@ impl<'a> Engine<'a> {
         }
         // With screenshots: the vision brain first, the smart one when it's
         // stuck, asks for it, or there is no vision brain.
-        let mut heavy = self.vision.is_none() || needs_reasoning(text);
+        let reasoning = needs_reasoning(text);
+        let mut heavy = self.vision.is_none() || reasoning;
         if smart
             && !heavy
             && let Some(o) = odds.filter(|o| o.smart >= crate::memory::LIKELY)
@@ -1550,6 +1596,12 @@ impl<'a> Engine<'a> {
                 break;
             }
             let brain_name = self.brain(smart, heavy).name;
+            if brain_name == "smart"
+                && smart_escalated(reasoning || skipped_vision, fast_steps, vision_steps)
+                && self.smart.raise_cap(ESCALATED_SMART_THINKING_CAP)
+            {
+                log!("[end+{:>4} ms]   escalated: the smart brain may think up to {ESCALATED_SMART_THINKING_CAP} tokens a turn for this command", ms(Instant::now()));
+            }
             let opts = RenderOptions {
                 expanded: expanded.clone(),
                 read: read.clone(),
@@ -1990,7 +2042,7 @@ impl<'a> Engine<'a> {
                     continue;
                 }
                 let brain = self.brain_mut(smart, heavy);
-                log!("[end+{:>4} ms]   {brain_name} thought for over {} tokens without acting: cut off", ms(Instant::now()), if brain.cap_lifted { brain.cap * 4 } else { brain.cap });
+                log!("[end+{:>4} ms]   {brain_name} thought for over {} tokens without acting: cut off", ms(Instant::now()), brain.current_cap);
                 // Twice in one command: this task needs the reasoning.
                 if overthinks >= 2 && !brain.cap_lifted {
                     brain.lift_cap();
@@ -3085,7 +3137,7 @@ pub async fn live_until(
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, broken_limit, XmlLines, answers_note, is_cancel, is_drawing, is_stop, listen_answer, needs_reasoning, open_failed_note, quoted_claims, reflex_before_launch,
+        Answer, HOLD_COMMAND, HOLD_CONNECTOR, HOLD_UNPUNCTUATED, Voice, bare_command, broken_limit, XmlLines, answers_note, is_cancel, is_drawing, is_stop, lifted_cap, listen_answer, needs_reasoning, smart_escalated, ESCALATED_SMART_THINKING_CAP, SMART_THINKING_CAP, open_failed_note, quoted_claims, reflex_before_launch,
         reports_failure, same_words, unaddressed_note, unfinished, with_answers,
     };
     use std::collections::VecDeque;
@@ -3158,6 +3210,20 @@ mod tests {
         assert!(needs_reasoning("risolvi il puzzle"));
         assert!(!needs_reasoning("Make a new game"));
         assert!(!needs_reasoning("click the solver tab"));
+    }
+
+    #[test]
+    fn escalated_commands_give_the_smart_brain_more_room() {
+        // The smart brain as the first brain (a drawing, a custom-drawn window): normal cap.
+        assert!(!smart_escalated(false, 0, 0));
+        // Handed over by the fast or the vision brain, or a reasoning task: raised.
+        assert!(smart_escalated(false, 2, 0));
+        assert!(smart_escalated(false, 0, 1));
+        assert!(smart_escalated(true, 0, 0));
+        const { assert!(ESCALATED_SMART_THINKING_CAP > SMART_THINKING_CAP) };
+        // Overthinking twice still lifts the cap, never below the raised one.
+        assert_eq!(lifted_cap(SMART_THINKING_CAP, SMART_THINKING_CAP), SMART_THINKING_CAP * 4);
+        assert_eq!(lifted_cap(1000, ESCALATED_SMART_THINKING_CAP), ESCALATED_SMART_THINKING_CAP);
     }
 
     #[test]
